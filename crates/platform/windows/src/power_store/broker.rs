@@ -4,10 +4,10 @@
 //! graph (dynamic dependency). With that graph present, every WinGet COM call fails
 //! with "Package Microsoft.WindowsAppRuntime.2_… not found", so the UI process never
 //! talks to WinGet directly. The child never bootstraps WinUI and has no graph.
-use super::winget::{ManagerError, WinGetSource};
+use super::winget::{ManagerError, WinGetSource, start_unless_cancelled};
 use powerkit_core::power_store::{
-    InstallOptions, ManagerKind, OperationKind, OperationProgress, PackageDetails, PackageKey,
-    PackageSummary, ProgressStage, QueuedOperation, escape_field, unescape_field,
+    InstallOptions, InstalledTarget, ManagerKind, OperationKind, OperationProgress, PackageDetails,
+    PackageKey, PackageSummary, ProgressStage, QueuedOperation, escape_field, unescape_field,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
@@ -37,19 +37,20 @@ const KIND_OPERATION: &str = "operation";
 const KIND_CANCELLED: &str = "cancelled";
 
 pub fn list_installed() -> Result<Vec<PackageSummary>, ManagerError> {
-    request(&[VERB_INSTALLED]).map(|response| response.packages)
+    request(&[VERB_INSTALLED], None).map(|response| response.packages)
 }
 
 pub fn search_discover(
     query: &str,
     source: Option<&str>,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<PackageSummary>, ManagerError> {
     let source = source.unwrap_or("all");
-    request(&[VERB_SEARCH, query, source]).map(|response| response.packages)
+    request(&[VERB_SEARCH, query, source], Some(cancelled)).map(|response| response.packages)
 }
 
 pub fn details(key: &PackageKey) -> Result<PackageDetails, ManagerError> {
-    request(&[VERB_DETAILS, &key.id, &key.source])?
+    request(&[VERB_DETAILS, &key.id, &key.source], None)?
         .details
         .ok_or_else(|| ManagerError::Operation("PowerStore worker returned no details".into()))
 }
@@ -110,20 +111,32 @@ pub fn terminate_pid(pid: u32) -> bool {
     }
 }
 
-/// Worker arguments for an operation: verb, id, source, then the stored options
-/// (scope, architecture, version, extra installer arguments; empty when unset).
-fn operation_args(operation: &QueuedOperation) -> [&str; 7] {
+/// The installed version and scope are separate from the requested install options.
+fn operation_args(operation: &QueuedOperation) -> [&str; 9] {
     fn option(value: &Option<String>) -> &str {
         value.as_deref().unwrap_or_default()
     }
     [
-        operation.kind.as_str(),
+        // An older worker must reject operations which require target checks.
+        match operation.kind {
+            OperationKind::Install => "install",
+            OperationKind::Update => "checked-update",
+            OperationKind::Uninstall => "checked-uninstall",
+        },
         &operation.key.id,
         &operation.key.source,
         option(&operation.options.scope),
         option(&operation.options.architecture),
         option(&operation.options.version),
         option(&operation.options.extra_args),
+        operation
+            .installed
+            .as_ref()
+            .map_or("", |target| target.version.as_str()),
+        operation
+            .installed
+            .as_ref()
+            .map_or("", |target| option(&target.scope)),
     ]
 }
 
@@ -134,6 +147,10 @@ fn operation_from_args(kind: OperationKind, args: &[&str]) -> QueuedOperation {
         kind,
         key: PackageKey::new(ManagerKind::WinGet, arg(1), arg(0)),
         name: arg(0).to_string(),
+        installed: option(6).map(|version| InstalledTarget {
+            version,
+            scope: option(7),
+        }),
         options: InstallOptions {
             scope: option(2),
             architecture: option(3),
@@ -149,10 +166,12 @@ pub fn run_operation(
     cancel: &CancelHandle,
     mut on_progress: impl FnMut(OperationProgress),
 ) -> Result<(), ManagerError> {
-    let mut child = worker_command(&operation_args(operation))?
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(spawn_error)?;
+    let mut child = start_unless_cancelled(cancel.is_cancelled(), || {
+        worker_command(&operation_args(operation))?
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)
+    })?;
     if let Some(stdin) = child.stdin.take() {
         cancel.attach(stdin);
     }
@@ -198,11 +217,12 @@ fn spawn_error(error: std::io::Error) -> ManagerError {
 
 /// Blocks the calling worker thread until the child exits or the query limit passes,
 /// which ends the child and every process it started; never call on the UI thread.
-fn request(args: &[&str]) -> Result<Response, ManagerError> {
+fn request(args: &[&str], cancelled: Option<&AtomicBool>) -> Result<Response, ManagerError> {
     let stdout = super::cli_process::run_command_stdout(
         "PowerStore worker",
         worker_command(args)?,
         super::cli_process::QUERY_TIMEOUT,
+        cancelled,
     )?;
     parse_response(&stdout)
 }
@@ -236,6 +256,19 @@ struct Response {
 }
 
 fn execute(verb: &str, args: &[&str]) -> Result<Response, ManagerError> {
+    // Listen during COM activation and catalog lookup, before any mutation.
+    let operation = match verb {
+        "install" => Some(OperationKind::Install),
+        "checked-update" => Some(OperationKind::Update),
+        "checked-uninstall" => Some(OperationKind::Uninstall),
+        _ => None,
+    };
+    if let Some(kind) = operation {
+        let cancel = watch_cancel();
+        let source = WinGetSource::connect()?;
+        source.run_operation(&operation_from_args(kind, args), &cancel, report_progress)?;
+        return Ok(Response::default());
+    }
     let source = WinGetSource::connect()?;
     let arg = |index: usize| args.get(index).copied().unwrap_or_default();
     let packages = |packages| {
@@ -245,28 +278,19 @@ fn execute(verb: &str, args: &[&str]) -> Result<Response, ManagerError> {
         })
     };
     match verb {
-        VERB_INSTALLED => return packages(source.list_installed()?),
+        VERB_INSTALLED => packages(source.list_installed()?),
         VERB_SEARCH => {
             let catalog = Some(arg(1)).filter(|s| !s.is_empty());
-            return packages(source.search_discover(arg(0), catalog)?);
+            packages(source.search_discover(arg(0), catalog)?)
         }
-        VERB_DETAILS => {
-            return Ok(Response {
-                packages: Vec::new(),
-                details: Some(source.details(arg(0), arg(1))?),
-            });
-        }
-        _ => {}
+        VERB_DETAILS => Ok(Response {
+            packages: Vec::new(),
+            details: Some(source.details(arg(0), arg(1))?),
+        }),
+        _ => Err(ManagerError::Operation(format!(
+            "unknown PowerStore worker request: {verb}"
+        ))),
     }
-    let kind = OperationKind::parse(verb).ok_or_else(|| {
-        ManagerError::Operation(format!("unknown PowerStore worker request: {verb}"))
-    })?;
-    source.run_operation(
-        &operation_from_args(kind, args),
-        &watch_cancel(),
-        report_progress,
-    )?;
-    Ok(Response::default())
 }
 
 /// Any stdin line, or the pipe closing because the parent exited, requests cancellation.
@@ -438,6 +462,10 @@ mod tests {
     fn operation_options_survive_the_command_line() {
         let operation = QueuedOperation {
             kind: OperationKind::Update,
+            installed: Some(InstalledTarget {
+                version: "1.0".into(),
+                scope: Some("machine".into()),
+            }),
             key: PackageKey::new(ManagerKind::WinGet, "msstore", "9NBLGGH4NNS1"),
             name: "App".into(),
             options: InstallOptions {
@@ -448,10 +476,26 @@ mod tests {
             },
         };
         let args = operation_args(&operation);
-        assert_eq!(OperationKind::parse(args[0]), Some(OperationKind::Update));
+        assert_eq!(args[0], "checked-update");
+        assert!(OperationKind::parse(args[0]).is_none());
         let parsed = operation_from_args(OperationKind::Update, &args[1..]);
         assert_eq!(parsed.key, operation.key);
         assert_eq!(parsed.options, operation.options);
+        assert_eq!(parsed.installed, operation.installed);
+        assert!(
+            operation_from_args(OperationKind::Update, &args[1..7])
+                .installed
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cancelled_request_returns_before_starting_the_worker() {
+        let cancel = CancelHandle::default();
+        cancel.cancel();
+        let result =
+            start_unless_cancelled::<()>(cancel.is_cancelled(), || panic!("worker started"));
+        assert!(matches!(result, Err(ManagerError::Cancelled)));
     }
 
     #[test]

@@ -30,6 +30,9 @@ ileti yenileme durumunu gösterir. Liste değişirken filtreler aynı yerde kal�
 **Son denetim**, son başarılı denetimden beri geçen süreyi gösterir.
 Örneğin “5 dakika önce” yazısının üzerine geldiğinizde tam tarih ve saati
 görebilirsiniz.
+Denetim sürerken bir paket işlemi başarıyla tamamlanırsa PowerStore
+listeyi yeniden ister. Önceki yanıt geç gelse bile ekranda güncel sürümü
+görmeye devam edersiniz.
 
 | Denetim | Ne yapar |
 | --- | --- |
@@ -43,11 +46,17 @@ görebilirsiniz.
 Dar pencerede kaynak, kapsam ve sıralama seçeneklerine **Filtreler**
 menüsünden ulaşabilirsiniz. Bir simgenin üzerine gelerek komutun adını
 görebilirsiniz. **Filtreleri temizle** ile tüm listeye dönersiniz.
+Filtre kutusu ve geçmiş araması Türkçe harfleri tanır. Örneğin `izmir`
+yazarak `İzmir` adını, `ışık` yazarak `IŞIK` adını bulabilirsiniz.
+Arapça adları harekesiz de arayabilirsiniz. Paket kimliklerinin yazımı
+değişmez.
 
 **Denetlenemedi**, PowerStore'un güncelleme durumunu doğrulayamadığı
 paketleri gösterir. Bazı yöneticiler yanıt vermezse diğerlerinden gelen
 sonuçları kullanabilirsiniz. Yenileme başarısız olursa önceki liste ekranda
 kalır. Ayrıntılar için hata iletisindeki **Geçmiş** düğmesini seçin.
+PowerStore, npm veya pip'ten gelen güncelleme listesini okuyamazsa ilgili
+paketleri **Denetlenemedi** altında gösterir.
 
 ## Paket seçme, güncelleme ve kaldırma
 
@@ -71,9 +80,21 @@ ilk 500 paket görünür. Diğer paketlere ulaşmak için listeyi filtreleyin.
 - Ayrıntıları açmak için paket adını veya **⋯** menüsündeki **Ayrıntıları
   göster** komutunu seçin. Tek bir uygulamayı kaldırmak için **⋯** menüsündeki
   ya da paket ayrıntılarındaki **Kaldır…** komutunu kullanın.
-  Kaldırmayı onaylamadan önce paket adlarını ve kaynakları gözden geçirin.
-  Vazgeçerseniz sıraya işlem eklenmez. Microsoft Store uygulamaları ve
-  PowerKit buradan kaldırılamaz.
+  Kaldırmayı onaylamadan önce paket adlarını, kaynakları, kimlikleri,
+  yüklü sürümleri ve varsa kurulum kapsamlarını gözden geçirin. Vazgeçerseniz
+  sıraya işlem eklenmez. Microsoft Store uygulamaları ve PowerKit buradan
+  kaldırılamaz.
+
+PowerStore, sıra pakete geldiğinde yüklü sürümü ve kurulum kapsamını
+yeniden denetler. Bunlardan biri değişmişse eski onay geçersiz olur.
+Yeniden onay istenirse değişikliği inceleyin. Varsayılan kurulum kapsamı,
+hangi kopyanın kaldırılacağını belirlemez. PowerStore hangi kopya üzerinde
+işlem yapacağını belirleyemezse listeyi yenileyip tekrar deneyin.
+
+**Doğrulanmadı** etiketi, paketi Microsoft Store'un yönetip yönetmediğinin
+belirlenemediğini gösterir. Tekrar denetlemek için **Yenile** düğmesini
+seçin. Bu durum açıklığa kavuşana kadar paketi PowerStore üzerinden
+güncelleyemez veya kaldıramazsınız.
 
 ## Yeni yazılım bulma ve kurma
 
@@ -85,8 +106,8 @@ ilk 500 paket görünür. Diğer paketlere ulaşmak için listeyi filtreleyin.
    filtreler bu aramayı etkilemez.
 3. Ayrıntıları aynı panelde görmek için paket adını seçin. **Arama
    sonuçlarına dön** düğmesiyle sorgunuza, kaynağınıza ve seçimlerinize
-   dönersiniz. Yeni bir arama başlatınca önceki sonuçlar ve seçimleri
-   temizlenir.
+   dönersiniz. Yeni bir arama başlatınca önceki arama iptal edilir,
+   sonuçları ve seçimleri temizlenir. Sıraya aldığınız kurulumlar devam eder.
 4. Tek paket için **Kur** düğmesini seçin. Birden fazla paket için
    istediklerinizi işaretleyip **Seçilenleri kur** düğmesini seçin. Paneli
    kapattığınızda yüklü uygulamalar listesine dönersiniz. Sıraya alınan
@@ -137,15 +158,22 @@ Başlıktaki **İşlemler** düğmesini veya canlı işlem özetini seçin.
 - Kuyrukta başka paketler varsa **Bekleyenler** bölümünü genişletin. Tek bir
   paket için **Kuyruktan çıkar** komutunu seçin. **Bekleyenleri iptal et**,
   devam eden işlemi etkilemeden sırada bekleyen tüm işlemleri iptal eder.
-- **Geçmiş** son 200 işlemi saklar. Paket adı veya kimliğiyle arama
+- **Geçmiş** son 200 işlemi saklar. Kayıtlar kaydırdıkça görüntülenir.
+  Paket adı veya kimliğiyle arama
   yapabilir, işlem türüne ve sonuca göre filtreleyebilirsiniz. Kayıtlı metni
   okumak veya kopyalamak için **İşlem çıktısı** bölümünü açın. Her kayıtta
-  en fazla 4 KiB çıktı saklanır. Kısaltılan çıktılar işaretlenir. Yenileme ve
-  katalog araması hataları o oturum boyunca görünür.
+  en fazla 4 KiB çıktı saklanır. Kısaltılan çıktılar işaretlenir. Aynı
+  dakika içinde aynı hatayı veren iki denemenin çıktılarını ayrı ayrı
+  açabilirsiniz. Yenileme ve katalog araması hataları o oturum boyunca görünür.
 
 Hata iletisi siz **×** düğmesiyle kapatana kadar başlığın altında kalır.
 Yanındaki **Geçmiş** düğmesi ilgili kaydı açar. **Tüm geçmişi göster** ile
 tüm kayıtlara dönebilirsiniz.
+
+PowerStore kayıtlı geçmişi okuyamazsa mevcut dosyayı korur. Geçmişi veya
+yüklü uygulamalar listesini kaydederken oluşan hataları paket işleminin
+sonucundan ayrı bildirir. İşlemi tekrarlamadan önce listeyi yenileyip
+yüklü sürümü denetleyin.
 
 Başarısız bir işlem için **Yeniden dene** düğmesini seçin. PowerStore paketi
 ve kaynağı yeniden denetler. Onaylamadan önce geçerli kurulum seçeneklerini
@@ -174,11 +202,29 @@ Dişli düğmesiyle **PowerStore ayarları** panelini açın.
 PowerStore yeniden başlatıldığında görünüm tercihlerinizi hatırlar.
 Açık paneller, aramalar, seçimler ve bekleyen işlemler geçicidir.
 
+**Paket logolarını indir** seçeneğini kapattığınızda simge veritabanından
+gelen logolar hemen gizlenir. Bu veritabanı için bekleyen indirmeler durur.
+Başlamış bir indirme tamamlanabilir. Yerel simgeler ve WinGet'in sağladığı
+logo bağlantıları kullanılmaya devam eder.
+
+## Dışa ve içe aktarma
+
 Dışa aktarılan dosya `winget export` biçimindedir. `winget import` bu
 dosyadaki WinGet kayıtlarını okuyabilir. Diğer yöneticilerin paketleri ve
 kurulum seçenekleriniz ayrı bir bölümde saklanır. Yalnızca bir yöneticinin
-yeniden kurabileceği paketler dışa aktarılır. İçe aktarırken sadece kurmak
-istediğiniz paketleri işaretli bırakın.
+yeniden kurabileceği paketler dışa aktarılır. Bir paket yöneticisi hata
+bildirirse dosya eksik olabilir. Uyarıyı inceleyin ve yönetici yeniden
+yanıt verdiğinde dışa aktarmayı tekrarlayın.
+
+İçe aktarırken seçenekleri gözden geçirip yalnızca kurmak istediğiniz
+paketleri işaretli bırakın. PowerStore atlanan kayıtları bildirir.
+PowerKit bölümünün biçim sürümü desteklenmiyorsa içe aktarma durur.
+Zaten yüklü paketleri, kullanılamayan yöneticileri ve geçersiz seçenekleri
+önizlemede görebilirsiniz. Seçtiğiniz uygun paketleri kurabilirsiniz.
+
+PowerStore en fazla 512 paket için seçenek saklar. Yeni bir kayıt bu sınırı
+aşacaksa paket, istediğiniz seçeneklerle önizlemede kalır. Kaydetme
+başarısız olursa seçimlerinizi kaybetmeden yeniden deneyebilirsiniz.
 
 ## Bilmekte fayda var
 
@@ -197,3 +243,6 @@ tercihleri farklı pencere boyutlarında, dillerde ve metin ölçeklerinde
 henüz elle denenmedi. Bu akışlarla gerçek paket değişiklikleri, `msstore` kaynağından
 kurulum, yönetici izni isteyen yükleyiciler, Chocolatey ve vcpkg de henüz
 elle doğrulanmadı.
+Kuyrukta beklerken değişen kurulumlar, dosya hataları, içe aktarma sınırı
+ve logo tercihleri örnek verilerle sınandı. Bu değişiklikler gerçek paket
+yöneticileri ve indirmelerle henüz elle denenmedi.

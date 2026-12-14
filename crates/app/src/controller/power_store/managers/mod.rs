@@ -10,7 +10,9 @@
 //!
 //! Everything here runs on session worker threads. A manager the user
 //! switched off is located but never started.
-use super::{CatalogError, InstalledList, ManagerPresence, ManagerProbe, ManagerStatus};
+use super::{
+    CatalogError, InstalledList, ManagerIssue, ManagerPresence, ManagerProbe, ManagerStatus,
+};
 use powerkit_core::power_store::{
     ManagerKind, ManagerSettings, NO_MANAGERS_AVAILABLE, NO_SEARCH_ANSWER, OperationProgress,
     PackageDetails, PackageKey, PackageSummary, PowerStorePreferences, ProgressStage,
@@ -19,12 +21,12 @@ use powerkit_core::power_store::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchList {
     pub packages: Vec<PackageSummary>,
-    pub issues: Vec<String>,
+    pub issues: Vec<ManagerIssue>,
 }
 
 mod cargo_mgr;
@@ -34,30 +36,13 @@ mod npm;
 mod pip;
 mod powershell_mgr;
 mod probe;
+mod process;
+mod queries;
 mod scoop;
 mod vcpkg;
 
-/// Starting package-manager programs.
-pub trait Programs: Send + Sync {
-    /// The first program called `name` on the search path that the platform
-    /// can start directly.
-    fn find(&self, name: &str) -> Option<PathBuf>;
-    /// An environment variable as the programs would see it. Adapters read
-    /// the environment only through this, so a manager's home is found the
-    /// same way the manager finds it.
-    fn var(&self, name: &str) -> Option<std::ffi::OsString>;
-    /// Runs the program to its end and returns what it wrote to standard
-    /// output; a failed exit is an error carrying its error output. With a
-    /// `cancel` the run has no time limit and ends, with everything the
-    /// program started, when cancel is requested. Without one it is a query,
-    /// which the platform bounds in time.
-    fn run(
-        &self,
-        program: &Path,
-        args: &[&str],
-        cancel: Option<&Cancel>,
-    ) -> Result<String, CatalogError>;
-}
+pub use process::{Cancel, ProgramOutput, ProgramRun, Programs};
+use queries::{Job, QuerySlots, job};
 
 /// The platform's own package service, asked beside the command-line
 /// managers under one manager kind.
@@ -73,87 +58,39 @@ pub trait NativePackages: Send + Sync {
         &self,
         query: &str,
         source: Option<&str>,
+        cancelled: &AtomicBool,
     ) -> Result<Vec<PackageSummary>, CatalogError>;
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError>;
     /// How a listing that failed as unavailable is shown: missing, or
     /// present but too old to answer.
     fn presence_when_unavailable(&self, message: &str) -> ManagerPresence;
     /// Runs after a successful listing: the platform may prepare local logos
-    /// and returns the rows its own store delivers.
-    fn after_listing(&self, packages: &[PackageSummary]) -> BTreeSet<PackageKey>;
-}
-
-/// A request to stop a running operation. The session keeps one end; the
-/// platform attaches how to end the program once it has started one.
-#[derive(Clone, Default)]
-pub struct Cancel(Arc<CancelState>);
-#[derive(Default)]
-struct CancelState {
-    requested: AtomicBool,
-    stop: Mutex<Option<Box<dyn FnMut() + Send>>>,
-}
-impl Cancel {
-    /// Asks the operation to stop. A request made before a program runs is
-    /// remembered.
-    pub fn cancel(&self) {
-        self.0.requested.store(true, Ordering::SeqCst);
-        let mut stop = self
-            .0
-            .stop
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(stop) = stop.as_mut() {
-            stop();
-        }
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.requested.load(Ordering::SeqCst)
-    }
-    /// Attaches how to end the running program. If cancel was already
-    /// requested, `stop` runs at once.
-    pub fn attach(&self, mut stop: impl FnMut() + Send + 'static) {
-        let mut slot = self
-            .0
-            .stop
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if self.is_cancelled() {
-            stop();
-        }
-        *slot = Some(Box::new(stop));
-    }
-    /// The program ended; a later cancel has nothing to end.
-    pub fn detach(&self) {
-        *self
-            .0
-            .stop
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
-    }
+    /// and returns store-managed keys and keys whose ownership could not be verified.
+    fn after_listing(
+        &self,
+        packages: &[PackageSummary],
+    ) -> (BTreeSet<PackageKey>, BTreeSet<PackageKey>);
 }
 
 /// What an adapter sees while it answers one request: the programs port and
 /// the manager settings as they were when the request started.
 pub(crate) struct Cx<'a> {
     programs: &'a dyn Programs,
+    search_cancel: Option<&'a AtomicBool>,
     settings: BTreeMap<ManagerKind, ManagerSettings>,
-    update_errors: Mutex<Vec<String>>,
+    update_errors: Mutex<Vec<ManagerIssue>>,
 }
 impl Cx<'_> {
     /// An outdated query can fail after a successful installed listing.
     /// Keep those packages available to the user with no comparison result.
-    fn update_output(
-        &self,
-        kind: ManagerKind,
-        result: Result<String, CatalogError>,
-    ) -> Option<String> {
+    fn update_output<T>(&self, kind: ManagerKind, result: Result<T, CatalogError>) -> Option<T> {
         match result {
             Ok(text) => Some(text),
             Err(error) => {
                 self.update_errors
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(format!("{}: {error}", kind.as_str()));
+                    .push(ManagerIssue::new(kind, error));
                 None
             }
         }
@@ -168,9 +105,21 @@ impl Cx<'_> {
     pub(crate) fn var(&self, name: &str) -> Option<std::ffi::OsString> {
         self.programs.var(name)
     }
-    /// A query: bounded in time, not cancellable.
+    fn check_search(&self) -> Result<(), CatalogError> {
+        if ProgramRun::Query(self.search_cancel).is_cancelled() {
+            return Err(CatalogError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn query(&self, program: &Path, args: &[&str]) -> Result<ProgramOutput, CatalogError> {
+        self.check_search()?;
+        self.programs
+            .run(program, args, ProgramRun::Query(self.search_cancel))
+    }
+    /// The default CLI contract requires a zero exit code.
     pub(crate) fn run_output(&self, program: &Path, args: &[&str]) -> Result<String, CatalogError> {
-        self.programs.run(program, args, None)
+        self.query(program, args)?.into_stdout(program)
     }
     /// An operation: runs until it ends or `cancel` is requested.
     pub(crate) fn run_collect(
@@ -188,8 +137,13 @@ impl Cx<'_> {
         }
         // A missing handle still means "no time limit" for an operation.
         let unlimited = Cancel::default();
+        let cancel = cancel.unwrap_or(&unlimited);
+        if cancel.is_cancelled() {
+            return Err(CatalogError::Cancelled);
+        }
         self.programs
-            .run(program, args, Some(cancel.unwrap_or(&unlimited)))
+            .run(program, args, ProgramRun::Operation(cancel))?
+            .into_stdout(program)
     }
     pub(crate) fn is_enabled(&self, kind: ManagerKind) -> bool {
         self.settings(kind).enabled
@@ -257,18 +211,11 @@ const CLI_SOURCES: &[&str] = &[
     "vcpkg",
 ];
 
-/// One manager's answer. `Ok(None)` means switched off or program absent; an
-/// error means it is present but failed.
-type Answer = Result<Option<Vec<PackageSummary>>, CatalogError>;
-type Job<'a> = Box<dyn FnOnce() -> Answer + Send + 'a>;
-fn job<'a>(run: impl FnOnce() -> Answer + Send + 'a) -> Job<'a> {
-    Box::new(run)
-}
-
 /// Every package manager of the machine behind one set of questions.
 pub struct Managers {
     programs: Box<dyn Programs>,
     native: Box<dyn NativePackages>,
+    queries: QuerySlots,
     /// Preferences live on the main thread; workers read this copy, which
     /// the shell replaces at startup and after every manager edit.
     settings: RwLock<BTreeMap<ManagerKind, ManagerSettings>>,
@@ -278,6 +225,7 @@ impl Managers {
         Self {
             programs,
             native,
+            queries: QuerySlots::default(),
             settings: RwLock::new(BTreeMap::new()),
         }
     }
@@ -292,6 +240,7 @@ impl Managers {
     fn cx(&self) -> Cx<'_> {
         Cx {
             programs: &*self.programs,
+            search_cancel: None,
             update_errors: Mutex::default(),
             settings: self
                 .settings
@@ -306,7 +255,10 @@ impl Managers {
 
     /// Which managers are installed, without starting any of them.
     pub fn statuses(&self) -> Vec<ManagerStatus> {
-        let cx = &self.cx();
+        self.statuses_for(&self.cx())
+    }
+
+    fn statuses_for(&self, cx: &Cx<'_>) -> Vec<ManagerStatus> {
         let status = |kind, available: bool| ManagerStatus {
             kind,
             presence: if available {
@@ -341,7 +293,7 @@ impl Managers {
         let cx = &self.cx();
         let native = self.native.kind();
         let mut packages = Vec::new();
-        let mut statuses = self.statuses();
+        let mut statuses = self.statuses_for(cx);
         let mut any_ok = false;
         let mut issues = Vec::new();
         let mut last_error: Option<CatalogError> = None;
@@ -375,7 +327,8 @@ impl Managers {
             (ManagerKind::Vcpkg, job(|| vcpkg::list_installed(cx))),
         ]);
 
-        for (kind, answer) in gather(jobs) {
+        jobs.retain(|(kind, _)| cx.is_enabled(*kind));
+        for (kind, answer) in self.queries.gather(jobs, None) {
             match answer {
                 Ok(Some(rows)) => {
                     packages.extend(rows);
@@ -394,14 +347,14 @@ impl Managers {
                 Err(CatalogError::Unavailable(message)) if kind == native => {
                     let presence = self.native.presence_when_unavailable(&message);
                     set_presence(&mut statuses, kind, presence);
-                    issues.push(format!("{}: {message}", kind.as_str()));
+                    issues.push(ManagerIssue::new(kind, &message));
                     last_error = Some(CatalogError::Unavailable(message));
                 }
                 Err(error) => {
                     if kind != native {
                         set_presence(&mut statuses, kind, ManagerPresence::Available);
                     }
-                    issues.push(format!("{}: {error}", kind.as_str()));
+                    issues.push(ManagerIssue::new(kind, &error));
                     last_error = Some(error);
                 }
             }
@@ -410,12 +363,13 @@ impl Managers {
         let all_disabled = statuses.iter().all(|status| !cx.is_enabled(status.kind));
         if any_ok || all_disabled {
             issues.append(&mut cx.update_errors.lock().unwrap_or_else(|e| e.into_inner()));
-            let store_managed = self.native.after_listing(&packages);
+            let (store_managed, store_unverified) = self.native.after_listing(&packages);
             Ok(InstalledList {
                 issues,
                 packages,
                 managers: statuses,
                 store_managed,
+                store_unverified,
             })
         } else {
             Err(last_error
@@ -425,7 +379,22 @@ impl Managers {
 
     /// Packages matching `query`; `source` narrows the search to one source.
     pub fn search(&self, query: &str, source: Option<&str>) -> Result<SearchList, CatalogError> {
-        let cx = &self.cx();
+        self.search_current(query, source, &AtomicBool::new(false))
+    }
+
+    pub fn search_current(
+        &self,
+        query: &str,
+        source: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<SearchList, CatalogError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CatalogError::Cancelled);
+        }
+        let cx = &Cx {
+            search_cancel: Some(cancelled),
+            ..self.cx()
+        };
         let native = self.native.kind();
         let source = source.map(str::trim).filter(|value| !value.is_empty());
         let all = source.is_none_or(|value| value.eq_ignore_ascii_case("all"));
@@ -446,7 +415,11 @@ impl Managers {
         if cx.is_enabled(native) && (all || native_source.is_some()) {
             jobs.push((
                 native,
-                job(move || self.native.search(query, native_source).map(Some)),
+                job(move || {
+                    self.native
+                        .search(query, native_source, cancelled)
+                        .map(Some)
+                }),
             ));
         }
         // Scoop also answers for bucket names, which are not fixed sources.
@@ -505,7 +478,8 @@ impl Managers {
         let mut any_ok = false;
         let mut issues = Vec::new();
         let mut last_error: Option<CatalogError> = None;
-        for (kind, answer) in gather(jobs) {
+        jobs.retain(|(kind, _)| cx.is_enabled(*kind));
+        for (kind, answer) in self.queries.gather(jobs, Some(cancelled)) {
             match answer {
                 Ok(Some(rows)) => {
                     packages.extend(rows);
@@ -513,12 +487,14 @@ impl Managers {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    issues.push(format!("{}: {error}", kind.as_str()));
+                    issues.push(ManagerIssue::new(kind, &error));
                     last_error = Some(error);
                 }
             }
         }
-        if any_ok {
+        if cancelled.load(Ordering::Acquire) {
+            Err(CatalogError::Cancelled)
+        } else if any_ok {
             Ok(SearchList { packages, issues })
         } else {
             Err(last_error.unwrap_or_else(|| CatalogError::Failed(NO_SEARCH_ANSWER.into())))
@@ -526,6 +502,7 @@ impl Managers {
     }
 
     pub fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError> {
+        let _slot = self.queries.acquire(key.manager, None)?;
         let cx = &self.cx();
         if key.manager == self.native.kind() {
             if !cx.is_enabled(key.manager) {
@@ -557,6 +534,9 @@ impl Managers {
         cancel: &Cancel,
         on_progress: impl FnMut(OperationProgress),
     ) -> Option<Result<(), CatalogError>> {
+        if cancel.is_cancelled() {
+            return Some(Err(CatalogError::Cancelled));
+        }
         let cx = &self.cx();
         let kind = operation.key.manager;
         if kind == self.native.kind() {
@@ -583,6 +563,7 @@ impl Managers {
 
     /// Where a manager's program is and which version it reports.
     pub fn probe(&self, kind: ManagerKind) -> ManagerProbe {
+        let _slot = self.queries.acquire(kind, None);
         probe::probe(&self.cx(), kind)
     }
 }
@@ -592,30 +573,6 @@ fn native_disabled(kind: ManagerKind) -> CatalogError {
         "{} is turned off in PowerStore settings",
         kind.as_str()
     ))
-}
-
-/// Runs every job on its own scoped thread and returns the answers in input
-/// order, so the slowest manager sets the latency while the merge order stays
-/// fixed. A job that panics reports an error for its own manager only.
-fn gather(jobs: Vec<(ManagerKind, Job<'_>)>) -> Vec<(ManagerKind, Answer)> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .into_iter()
-            .map(|(kind, run)| (kind, scope.spawn(run)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|(kind, handle)| {
-                let answer = handle.join().unwrap_or_else(|_| {
-                    Err(CatalogError::Failed(format!(
-                        "{} worker stopped",
-                        kind.as_str()
-                    )))
-                });
-                (kind, answer)
-            })
-            .collect()
-    })
 }
 
 /// Scoop answers every bucket at once; a bucket name as the source keeps only

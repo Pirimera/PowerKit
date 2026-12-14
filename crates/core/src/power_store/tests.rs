@@ -26,12 +26,14 @@ fn check_interval_steps_stay_in_range() {
 fn own_package_is_blocked_from_update_queue() {
     let mut queue = OperationQueue::default();
     queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Update,
         key: key(OWN_PACKAGE_ID),
         name: "PowerKit".into(),
         options: InstallOptions::default(),
     });
     queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Install,
         key: key("Git.Git"),
         name: "Git".into(),
@@ -66,6 +68,7 @@ fn install_option_fields_follow_what_each_adapter_honors() {
 fn the_same_package_and_kind_is_queued_once() {
     let mut queue = OperationQueue::default();
     let update = |id: &str| QueuedOperation {
+        installed: None,
         kind: OperationKind::Update,
         key: key(id),
         name: id.into(),
@@ -74,30 +77,43 @@ fn the_same_package_and_kind_is_queued_once() {
     queue.push(update("Git.Git"));
     queue.push(update("Git.Git"));
     queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Uninstall,
         key: key("Git.Git"),
         name: "Git".into(),
         options: InstallOptions::default(),
     });
     assert_eq!(queue.len(), 2);
+    let git = key("Git.Git");
+    assert_eq!(queue.pending_for(&git), Some((1, OperationKind::Update)));
+    queue.remove_id(1).unwrap();
+    assert_eq!(queue.pending_for(&git), Some((2, OperationKind::Uninstall)));
+    queue.pop_front().unwrap();
+    assert_eq!(queue.pending_for(&git), None);
+    queue.push(update("Git.Git"));
+    queue.clear();
+    assert_eq!(queue.pending_for(&git), None);
 }
 
 #[test]
 fn remove_at_drops_a_waiting_queue_item() {
     let mut queue = OperationQueue::default();
     queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Install,
         key: key("A.A"),
         name: "A".into(),
         options: InstallOptions::default(),
     });
     queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Update,
         key: key("B.B"),
         name: "B".into(),
         options: InstallOptions::default(),
     });
     queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Uninstall,
         key: key("C.C"),
         name: "C".into(),
@@ -137,6 +153,35 @@ fn ignore_and_skip_filter_updates() {
     let updatable = filter_updatable(&packages, &filters);
     assert_eq!(updatable.len(), 1);
     assert_eq!(updatable[0].key.id, "Ready.App");
+}
+
+#[test]
+fn local_search_folds_display_text_but_preserves_package_keys() {
+    let packages = [PackageSummary {
+        key: key("Git.Tools-2"),
+        name: "İzmir IŞIK حُزْمَة".into(),
+        version: Some("1".into()),
+        available_version: None,
+        update_available: false,
+        scope: None,
+        install_date: None,
+        updated_at: None,
+        icon: None,
+    }];
+    for input in ["izmir", "ışık", "حزمة", "GIT.tools-٢", "WINGET"] {
+        let query = ListViewQuery {
+            filter_text: input.into(),
+            ..Default::default()
+        };
+        let matches = query_packages(
+            &packages,
+            ListMode::Installed,
+            &query,
+            &PowerStorePreferences::default(),
+        );
+        assert_eq!(matches.len(), 1, "{input}");
+        assert_eq!(matches[0].key, key("Git.Tools-2"));
+    }
 }
 
 #[test]
@@ -349,23 +394,48 @@ fn choco_limit_and_outdated_rows_parse() {
 }
 
 #[test]
+fn cli_json_distinguishes_empty_lists_from_partial_or_invalid_output() {
+    assert_eq!(parse_npm_list_json("{}"), Some(vec![]));
+    assert_eq!(parse_npm_list_json(r#"{"error":{"code":"EACCES"}}"#), None);
+    assert_eq!(parse_npm_list_json(r#"{"dependencies":[]}"#), None);
+    assert_eq!(parse_npm_search_json("[]"), Some(vec![]));
+    assert_eq!(parse_npm_search_json("["), None);
+    assert_eq!(parse_pip_list_json("[]"), Some(vec![]));
+    assert_eq!(parse_pip_list_json("[{}]"), None);
+    assert_eq!(parse_pip_outdated_json("[null]"), None);
+    assert_eq!(parse_npm_outdated_json("{}"), Some(vec![]));
+    assert_eq!(
+        parse_npm_outdated_json(r#"{"a":{"wanted":"2"},"b":{}}"#),
+        None
+    );
+    assert_eq!(
+        parse_npm_outdated_json(r#"{"a":[{"latest":"3"},{"latest":"3"}]}"#),
+        Some(vec![("a".into(), "3".into())])
+    );
+    assert_eq!(
+        parse_npm_outdated_json(r#"{"a":[{"latest":"3"},{"latest":"2"}]}"#),
+        None
+    );
+}
+
+#[test]
 fn developer_cli_parsers_accept_fixtures() {
     let npm_list = r#"{"dependencies":{"typescript":{"version":"5.4.0"}}}"#;
     assert_eq!(
-        parse_npm_list_json(npm_list),
+        parse_npm_list_json(npm_list).unwrap(),
         vec![("typescript".into(), "5.4.0".into())]
     );
     let npm_out = r#"{"typescript":{"current":"5.4.0","wanted":"5.4.5","latest":"5.5.0"}}"#;
     assert_eq!(
-        parse_npm_outdated_json(npm_out),
+        parse_npm_outdated_json(npm_out).unwrap(),
         vec![("typescript".into(), "5.5.0".into())]
     );
     let pip = r#"[{"name":"pip","version":"24.0"},{"name":"wheel","version":"0.43.0"}]"#;
-    assert_eq!(parse_pip_list_json(pip).len(), 2);
+    assert_eq!(parse_pip_list_json(pip).unwrap().len(), 2);
     let pip_out =
         r#"[{"name":"pip","version":"24.0","latest_version":"24.2","latest_filetype":"wheel"}]"#;
     assert_eq!(
-        parse_pip_outdated_json(pip_out),
+        parse_pip_outdated_json(pip_out).unwrap(),
         vec![("pip".into(), "24.0".into(), "24.2".into())]
     );
     let cargo = "ripgrep v14.1.0:\n    rg\nfd-find v10.1.0:\n    fd\n";

@@ -1,122 +1,166 @@
-//! Logo loader: finds local and database logos for rows that lack one, off the UI thread.
-
+//! In-memory fallback icons stay separate from package-manager metadata and disk inventory.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Progress of the background logo loader that follows every list load.
-pub(super) enum IconMessage {
-    /// Icon URLs found in the remote icon database for rows that had none.
-    Assign(Vec<(PackageKey, String)>),
-    /// One more logo finished decoding; the snapshot should be rebuilt.
+enum IconMessage {
+    Assign {
+        cancelled: Arc<AtomicBool>,
+        urls: BTreeMap<PackageKey, String>,
+    },
     Ready,
 }
 
-/// A row needs a logo when it has none, or its local `DisplayIcon` produced nothing.
-fn needs_icon(catalog: &dyn PackageCatalog, package: &PackageSummary) -> bool {
-    match package.icon.as_deref() {
-        None | Some("") => true,
-        Some(location) => !is_http_url(location) && catalog.cached_icon(location).is_none(),
+/// A stable channel lets an already-started manifest download notify a new
+/// view, even if the database preference changed while it was decoding.
+pub(super) struct Logos {
+    enabled: bool,
+    database: BTreeMap<PackageKey, String>,
+    cancelled: Arc<AtomicBool>,
+    sender: mpsc::Sender<IconMessage>,
+    receiver: Receiver<IconMessage>,
+}
+
+impl Default for Logos {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            enabled: false,
+            database: BTreeMap::new(),
+            cancelled: Arc::default(),
+            sender,
+            receiver,
+        }
     }
 }
 
-/// Keeps logos found earlier (database URLs) across a reload so rows do not flash back
-/// to initials while the loader runs again.
-pub(super) fn carry_icons(
-    catalog: &dyn PackageCatalog,
-    previous: &[PackageSummary],
-    fresh: &mut [PackageSummary],
-) {
-    let known: BTreeMap<&PackageKey, &String> = previous
-        .iter()
-        .filter_map(|package| package.icon.as_ref().map(|icon| (&package.key, icon)))
-        .collect();
-    for package in fresh {
-        if needs_icon(catalog, package)
-            && let Some(icon) = known.get(&package.key)
-        {
-            package.icon = Some((*icon).clone());
-        }
+impl Logos {
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Logos {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
 impl Session {
-    /// Starts the logo loader for rows that still lack a decoded logo: database lookup
-    /// (when enabled), then parallel downloads. Never blocks the UI thread.
-    pub(super) fn start_icon_load(&mut self) {
-        let wanted: Vec<PackageSummary> = self
-            .installed_packages
-            .iter()
-            .chain(&self.discover_packages)
-            .filter(|package| needs_icon(self.catalog.as_ref(), package))
-            .cloned()
-            .collect();
-        let downloads: Vec<String> = self
-            .installed_packages
-            .iter()
-            .chain(&self.discover_packages)
-            .filter_map(|package| package.icon.clone())
-            .filter(|location| is_http_url(location))
-            .collect();
-        if wanted.is_empty() && downloads.is_empty() {
-            return;
+    pub fn set_remote_icons(&mut self, enabled: bool) {
+        if self.logos.enabled != enabled {
+            self.logos.enabled = enabled;
+            self.logos.database.clear();
+            self.start_icon_load();
         }
-        let remote_icons = self.remote_icons;
-        let (sender, receiver) = mpsc::channel();
-        self.icon_receiver = Some(receiver);
+    }
+
+    pub(super) fn package_icon(&self, row: &PackageSummary) -> Option<Arc<[u8]>> {
+        if let Some(location) = row.icon.as_deref() {
+            let icon = self.catalog.cached_icon(location);
+            if icon.is_some() || is_http_url(location) {
+                return icon;
+            }
+        }
+        let url = self.logos.database.get(&row.key)?;
+        self.catalog.cached_icon(url)
+    }
+
+    pub(super) fn start_icon_load(&mut self) {
+        self.logos.cancel();
+        let mut wanted = Vec::new();
+        let mut downloads = Vec::new();
+        for row in self
+            .installed_packages
+            .iter()
+            .chain(&self.discover_packages)
+        {
+            if let Some(url) = row.icon.as_deref().filter(|url| is_http_url(url)) {
+                downloads.push(url.to_owned());
+            } else if self.logos.enabled
+                && row
+                    .icon
+                    .as_deref()
+                    .and_then(|path| self.catalog.cached_icon(path))
+                    .is_none()
+            {
+                // A local DisplayIcon may have failed to decode. Request a
+                // fallback without replacing the manager's original path.
+                let mut missing = row.clone();
+                missing.icon = None;
+                wanted.push(missing);
+            }
+        }
+        if wanted.is_empty() {
+            self.logos.database.clear();
+            if downloads.is_empty() {
+                return;
+            }
+        }
+        self.logos.cancelled = Arc::default();
+        let cancelled = self.logos.cancelled.clone();
+        let sender = self.logos.sender.clone();
         let catalog = self.catalog.clone();
         std::thread::spawn(move || {
-            let mut locations = downloads;
-            if remote_icons {
-                let assigned = catalog.resolve_icons(&wanted);
-                locations.extend(assigned.iter().map(|(_, url)| url.clone()));
-                if !assigned.is_empty() {
-                    let _ = sender.send(IconMessage::Assign(assigned));
+            if !wanted.is_empty() && !cancelled.load(Ordering::Acquire) {
+                let urls = catalog.resolve_icons(&wanted);
+                if cancelled.load(Ordering::Acquire) {
+                    return;
                 }
+                downloads.extend(urls.iter().map(|(_, url)| url.clone()));
+                let _ = sender.send(IconMessage::Assign {
+                    cancelled: cancelled.clone(),
+                    urls: urls.into_iter().collect(),
+                });
             }
-            catalog.fetch_icons(&locations, &|| {
-                let _ = sender.send(IconMessage::Ready);
-            });
+            if !downloads.is_empty() {
+                catalog.fetch_current_icons(&downloads, &cancelled, &|| {
+                    let _ = sender.send(IconMessage::Ready);
+                });
+            }
         });
     }
 
     pub(super) fn poll_icons(&mut self) -> bool {
-        let Some(receiver) = &self.icon_receiver else {
-            return false;
-        };
-        let mut messages = Vec::new();
-        loop {
-            match receiver.try_recv() {
-                Ok(message) => messages.push(message),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.icon_receiver = None;
-                    break;
+        let mut changed = false;
+        for message in self.logos.receiver.try_iter() {
+            match message {
+                IconMessage::Assign { cancelled, urls } => {
+                    if self.logos.enabled && !cancelled.load(Ordering::Acquire) {
+                        self.logos.database = urls;
+                        changed = true;
+                    }
                 }
-            }
-        }
-        let changed = !messages.is_empty();
-        for message in messages {
-            if let IconMessage::Assign(updates) = message {
-                self.assign_icons(&updates);
+                IconMessage::Ready => changed = true,
             }
         }
         changed
     }
+}
 
-    fn assign_icons(&mut self, updates: &[(PackageKey, String)]) {
-        let by_key: BTreeMap<&PackageKey, &String> =
-            updates.iter().map(|(key, url)| (key, url)).collect();
-        let catalog = self.catalog.clone();
-        let rows = self
-            .installed_packages
-            .iter_mut()
-            .chain(self.discover_packages.iter_mut())
-            .chain(self.updates.iter_mut().flatten());
-        for package in rows {
-            if needs_icon(catalog.as_ref(), package)
-                && let Some(url) = by_key.get(&package.key)
-            {
-                package.icon = Some((*url).clone());
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_database_assignment_is_discarded_even_after_reenabling() {
+        let mut session = Session::new(Arc::new(Arc::new(crate::testkit::FakeCatalog::default())));
+        let cancelled = session.logos.cancelled.clone();
+        session.set_remote_icons(true);
+        session.set_remote_icons(false);
+        session.set_remote_icons(true);
+        assert!(cancelled.load(Ordering::Acquire));
+        session
+            .logos
+            .sender
+            .send(IconMessage::Assign {
+                cancelled,
+                urls: BTreeMap::from([(
+                    PackageKey::new(ManagerKind::WinGet, "winget", "A"),
+                    "old".into(),
+                )]),
+            })
+            .unwrap();
+        assert!(!session.poll_icons());
+        assert!(session.logos.database.is_empty());
     }
 }

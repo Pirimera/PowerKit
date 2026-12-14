@@ -3,7 +3,9 @@
 use super::super::{Command, store_page::list_error_text, view_helpers::fill_item_width};
 use super::*;
 use powerkit_app::controller::power_store::{OperationLabel, Problem};
-use powerkit_core::power_store::{HistoryEntry, HistoryOutcome, MAX_HISTORY_LOG_BYTES};
+use powerkit_core::power_store::{
+    HistoryEntry, HistoryOutcome, MAX_HISTORY_LOG_BYTES, PackageTextQuery,
+};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const KINDS: [OperationKind; 3] = [
@@ -24,7 +26,7 @@ pub(in super::super) struct HistoryFilter {
     outcome: Option<HistoryOutcome>,
     // A new result may arrive while the user reads a log. Keep the record,
     // never its position in the filtered, newest-first list.
-    expanded: Option<HistoryEntry>,
+    expanded: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -32,7 +34,7 @@ pub(in super::super) enum HistoryEdit {
     Search(String),
     Kind(Option<OperationKind>),
     Outcome(Option<HistoryOutcome>),
-    ToggleOutput(HistoryEntry),
+    ToggleOutput(i64),
     Reset,
 }
 
@@ -42,8 +44,8 @@ impl HistoryFilter {
             HistoryEdit::Search(query) => self.query = query,
             HistoryEdit::Kind(kind) => self.kind = kind,
             HistoryEdit::Outcome(outcome) => self.outcome = outcome,
-            HistoryEdit::ToggleOutput(entry) => {
-                self.expanded = (self.expanded.as_ref() != Some(&entry)).then_some(entry);
+            HistoryEdit::ToggleOutput(id) => {
+                self.expanded = (self.expanded != Some(id)).then_some(id);
             }
             HistoryEdit::Reset => *self = Self::default(),
         }
@@ -53,16 +55,16 @@ impl HistoryFilter {
         !self.query.trim().is_empty() || self.kind.is_some() || self.outcome.is_some()
     }
 
-    fn entries<'a>(&self, history: &'a [HistoryEntry]) -> Vec<&'a HistoryEntry> {
-        let query = self.query.trim().to_lowercase();
+    fn entries<'a>(&self, history: &'a [HistoryEntry], head: i64) -> Vec<(i64, &'a HistoryEntry)> {
+        let query = PackageTextQuery::new(&self.query);
         history
             .iter()
-            .filter(|entry| {
+            .enumerate()
+            .map(|(i, entry)| (head - i as i64, entry))
+            .filter(|(_, entry)| {
                 self.kind.is_none_or(|kind| kind == entry.kind)
                     && self.outcome.is_none_or(|outcome| outcome == entry.outcome)
-                    && (query.is_empty()
-                        || entry.name.to_lowercase().contains(&query)
-                        || entry.key.id.to_lowercase().contains(&query))
+                    && (query.matches(&entry.name) || query.matches(&entry.key.id))
             })
             .collect()
     }
@@ -165,9 +167,10 @@ impl Shell {
     pub(super) fn activity_body(&self, context: &ViewContext<Self>) -> Vec<View> {
         let store = &self.snapshot.power_store;
         if let Some(problem) = &store.focus_problem {
-            return vec![match &problem.entry {
-                Some(entry) => self.history_row(context, entry, true),
-                None => self.problem_row(context, problem, true),
+            let scope = self.activity_scope(context);
+            return vec![match problem {
+                Problem::Operation(entry) => scope.history_row(entry, None),
+                _ => scope.problem_row(problem, true),
             }];
         }
 
@@ -196,7 +199,7 @@ impl Shell {
         let labels = self.snapshot.ui_language.store_drawer();
         let t = self.t();
         let filter = &self.store_history_filter;
-        let filtered = filter.entries(&store.history);
+        let filtered = filter.entries(&store.history, store.history_head);
         let mut rows = vec![drawer_section(
             GLYPH_HISTORY,
             t.power_store_history,
@@ -216,11 +219,16 @@ impl Shell {
             );
         } else if !filtered.is_empty() || !store.diagnostics.is_empty() {
             rows.push(self.history_summary(context, &filtered));
-            rows.extend(
-                filtered
-                    .into_iter()
-                    .map(|entry| self.history_row(context, entry, false)),
-            );
+            if !filtered.is_empty() {
+                let scope = self.activity_scope(context);
+                let entries = store.history.clone();
+                let head = store.history_head;
+                let ids = filtered.into_iter().map(|(id, _)| id as u64).collect();
+                rows.push(virtual_rows(ids, move |_, key| {
+                    let id = key as i64;
+                    scope.history_row(&entries[(head - id) as usize], Some(id))
+                }));
+            }
         }
         if !store.diagnostics.is_empty() && !filter.active() {
             rows.push(drawer_section(
@@ -229,12 +237,20 @@ impl Shell {
                 Some(store.diagnostics.len()),
                 false,
             ));
-            rows.extend(
-                store
-                    .diagnostics
-                    .iter()
-                    .map(|problem| self.problem_row(context, problem, false)),
-            );
+            let scope = self.activity_scope(context);
+            let problems = store.diagnostics.clone();
+            let ids = problems
+                .iter()
+                .enumerate()
+                .map(|(index, p)| {
+                    let mut hash = DefaultHasher::new();
+                    (index, p.message()).hash(&mut hash);
+                    hash.finish()
+                })
+                .collect();
+            rows.push(virtual_rows(ids, move |index, _| {
+                scope.problem_row(&problems[index], false)
+            }));
         }
         if store.history.is_empty() && store.diagnostics.is_empty() && !filter.active() {
             rows.push(compact_empty_row(t.power_store_history_empty));
@@ -355,7 +371,11 @@ impl Shell {
             ])
     }
 
-    fn history_summary(&self, context: &ViewContext<Self>, entries: &[&HistoryEntry]) -> View {
+    fn history_summary(
+        &self,
+        context: &ViewContext<Self>,
+        entries: &[(i64, &HistoryEntry)],
+    ) -> View {
         let t = self.t();
         let (succeeded, failed, cancelled) = history_counts(entries);
         let mut pills = Vec::new();
@@ -399,14 +419,28 @@ impl Shell {
             .children((summary, action))
     }
 
-    fn history_row(
-        &self,
-        context: &ViewContext<Self>,
-        entry: &HistoryEntry,
-        focused: bool,
-    ) -> View {
-        let t = self.t();
-        let labels = self.snapshot.ui_language.store_drawer();
+    fn activity_scope(&self, context: &ViewContext<Self>) -> ActivityScope {
+        ActivityScope {
+            language: self.snapshot.ui_language,
+            sender: context.sender(),
+            expanded: self.store_history_filter.expanded,
+            retry_checking: self.snapshot.power_store.retry_checking,
+        }
+    }
+}
+
+// Realized rows can outlive the view callback. Keep only the inputs they use.
+struct ActivityScope {
+    language: UiLanguage,
+    sender: LocalSender<Message>,
+    expanded: Option<i64>,
+    retry_checking: bool,
+}
+
+impl ActivityScope {
+    fn history_row(&self, entry: &HistoryEntry, record_id: Option<i64>) -> View {
+        let t = self.language.strings();
+        let labels = self.language.store_drawer();
         let (glyph, tone) = match entry.outcome {
             HistoryOutcome::Succeeded => (GLYPH_CHECK, PillTone::Success),
             HistoryOutcome::Cancelled => (GLYPH_CLOSE, PillTone::Muted),
@@ -480,17 +514,18 @@ impl Shell {
             ));
         let mut parts = vec![header, meta];
         let mut actions = Vec::new();
-        let expanded = focused || self.store_history_filter.expanded.as_ref() == Some(entry);
+        let expanded = record_id.is_none() || self.expanded == record_id;
         let has_output = !entry.log.trim().is_empty();
-        if has_output && !focused {
+        if has_output && let Some(id) = record_id {
             parts.push(output_summary(&entry.log));
             actions.push(
                 Button::new()
                     .automation_name(format!("{} · {}", labels.output, entry.name))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(context.message(Message::FilterStoreHistory(
-                        HistoryEdit::ToggleOutput(entry.clone()),
-                    )))
+                    .on_click(
+                        self.sender
+                            .message(Message::FilterStoreHistory(HistoryEdit::ToggleOutput(id))),
+                    )
                     .content(icon_label(
                         if expanded { "\u{E70E}" } else { "\u{E70D}" },
                         labels.output,
@@ -501,9 +536,12 @@ impl Shell {
             actions.push(
                 Button::new()
                     .automation_name(format!("{} · {}", labels.retry, entry.name))
-                    .is_enabled(!self.snapshot.power_store.retry_checking)
+                    .is_enabled(!self.retry_checking)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(context.message(Message::PowerStore(Action::Retry(entry.clone()))))
+                    .on_click(
+                        self.sender
+                            .message(Message::PowerStore(Action::Retry(entry.clone()))),
+                    )
                     .content(icon_label(GLYPH_SYNC, labels.retry)),
             );
         }
@@ -511,44 +549,46 @@ impl Shell {
             parts.push(equal_button_row(actions));
         }
         if expanded && has_output {
-            parts.push(self.output_details(context, &entry.log));
+            parts.push(self.output_details(&entry.log));
         }
         settings_ui::surface(settings_ui::stack(parts, 8.0))
     }
 
-    fn problem_row(&self, context: &ViewContext<Self>, problem: &Problem, focused: bool) -> View {
-        let t = self.t();
-        let log = list_error_text(t, &problem.message);
-        let details = self.output_details(context, log);
+    fn problem_row(&self, problem: &Problem, focused: bool) -> View {
+        let t = self.language.strings();
+        let log = list_error_text(t, problem.message());
+        let title = match problem {
+            Problem::Partial { sources, .. } => {
+                super::super::store_catalogue::partial_summary(t, sources.iter().copied())
+            }
+            _ if focused => self.language.store_drawer().diagnostics.to_owned(),
+            _ => log.to_owned(),
+        };
+        let details = self.output_details(log);
         if focused {
             settings_ui::surface(settings_ui::stack(
-                vec![
-                    drawer_section(
-                        GLYPH_ERROR,
-                        self.snapshot.ui_language.store_drawer().diagnostics,
-                        None,
-                        true,
-                    ),
-                    details,
-                ],
+                vec![drawer_section(GLYPH_ERROR, &title, None, true), details],
                 10.0,
             ))
         } else {
             Expander::new()
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .slots([
-                    SlotView::new(ExpanderSlot::Header, output_summary(log)),
+                    SlotView::new(ExpanderSlot::Header, output_summary(&title)),
                     SlotView::new(ExpanderSlot::Content, details),
                 ])
         }
     }
 
-    fn output_details(&self, context: &ViewContext<Self>, log: &str) -> View {
-        let labels = self.snapshot.ui_language.store_drawer();
+    fn output_details(&self, log: &str) -> View {
+        let labels = self.language.store_drawer();
         let mut details = vec![
             Button::new()
                 .style(ButtonStyle::Subtle)
-                .on_click(context.message(Message::PowerStore(Action::CopyLog(log.to_string()))))
+                .on_click(
+                    self.sender
+                        .message(Message::PowerStore(Action::CopyLog(log.to_string()))),
+                )
                 .content(icon_label(GLYPH_COPY, labels.copy_output)),
         ];
         if log_truncated(log) {
@@ -564,6 +604,28 @@ impl Shell {
         );
         inset_box(settings_ui::stack(details, 6.0))
     }
+}
+
+/// The drawer already owns the scroll viewer. Reuse its viewport for
+/// history and diagnostics instead of adding another scrolling surface.
+fn virtual_rows(keys: Vec<u64>, render: impl Fn(usize, u64) -> View + 'static) -> View {
+    let mut hash = DefaultHasher::new();
+    keys.hash(&mut hash);
+    let keys: std::rc::Rc<[u64]> = keys.into();
+    let item_keys = keys.clone();
+    let source = VirtualSource::new(
+        hash.finish(),
+        keys.len(),
+        move |i| keys[i],
+        move |i| {
+            fill_item_width(
+                Border::new()
+                    .padding(Thickness::new(0.0, 0.0, 0.0, 10.0))
+                    .content(render(i, item_keys[i])),
+            )
+        },
+    );
+    ItemsRepeater::new().virtual_source(source).into()
 }
 
 fn output_summary(log: &str) -> View {
@@ -638,13 +700,15 @@ fn outcome_text(t: &powerkit_core::locale::Strings, outcome: HistoryOutcome) -> 
     }
 }
 
-fn history_counts(entries: &[&HistoryEntry]) -> (usize, usize, usize) {
+fn history_counts(entries: &[(i64, &HistoryEntry)]) -> (usize, usize, usize) {
     entries
         .iter()
-        .fold((0, 0, 0), |(ok, fail, cancel), entry| match entry.outcome {
-            HistoryOutcome::Succeeded => (ok + 1, fail, cancel),
-            HistoryOutcome::Failed => (ok, fail + 1, cancel),
-            HistoryOutcome::Cancelled => (ok, fail, cancel + 1),
+        .fold((0, 0, 0), |(ok, fail, cancel), (_, entry)| {
+            match entry.outcome {
+                HistoryOutcome::Succeeded => (ok + 1, fail, cancel),
+                HistoryOutcome::Failed => (ok, fail + 1, cancel),
+                HistoryOutcome::Cancelled => (ok, fail, cancel + 1),
+            }
         })
 }
 
@@ -672,7 +736,7 @@ mod tests {
             entry(HistoryOutcome::Cancelled),
         ];
         assert_eq!(
-            history_counts(&entries.iter().collect::<Vec<_>>()),
+            history_counts(&HistoryFilter::default().entries(&entries, 0)),
             (2, 1, 1)
         );
     }
@@ -686,30 +750,51 @@ mod tests {
         let entries = [entry(HistoryOutcome::Succeeded), install, update];
         let mut filter = HistoryFilter::default();
         filter.apply(HistoryEdit::Search("  git.gIt ".into()));
-        assert_eq!(filter.entries(&entries).len(), 3);
+        assert_eq!(filter.entries(&entries, 0).len(), 3);
         filter.apply(HistoryEdit::Outcome(Some(HistoryOutcome::Failed)));
-        assert_eq!(filter.entries(&entries).len(), 2);
+        assert_eq!(filter.entries(&entries, 0).len(), 2);
         filter.apply(HistoryEdit::Kind(Some(OperationKind::Update)));
-        assert_eq!(filter.entries(&entries), vec![&entries[2]]);
+        assert_eq!(filter.entries(&entries, 0), vec![(-2, &entries[2])]);
         filter.apply(HistoryEdit::Search("TOOLKIT".into()));
-        assert_eq!(filter.entries(&entries), vec![&entries[2]]);
+        assert_eq!(filter.entries(&entries, 0), vec![(-2, &entries[2])]);
         filter.apply(HistoryEdit::Reset);
         assert!(!filter.active());
-        assert_eq!(filter.entries(&entries).len(), 3);
+        assert_eq!(filter.entries(&entries, 0).len(), 3);
     }
 
     #[test]
-    fn output_expansion_remains_attached_to_the_same_record() {
-        let mut first = entry(HistoryOutcome::Failed);
-        first.log = "First failure".into();
-        let mut other = first.clone();
-        other.log = "Second failure".into();
+    fn history_search_uses_the_installed_list_text_rules() {
+        let mut tr = entry(HistoryOutcome::Failed);
+        tr.name = "İzmir IŞIK".into();
+        let mut ar = entry(HistoryOutcome::Failed);
+        ar.name = "مُحرّر".into();
+        let entries = [tr, ar];
         let mut filter = HistoryFilter::default();
-        filter.apply(HistoryEdit::ToggleOutput(first.clone()));
-        assert_eq!(filter.expanded.as_ref(), Some(&first));
-        filter.apply(HistoryEdit::ToggleOutput(other.clone()));
-        assert_eq!(filter.expanded.as_ref(), Some(&other));
-        filter.apply(HistoryEdit::ToggleOutput(other));
+        for (query, i) in [("izmir", 0), ("ışık", 0), ("محرر", 1)] {
+            filter.apply(HistoryEdit::Search(query.into()));
+            assert_eq!(
+                filter.entries(&entries, 0),
+                vec![(-(i as i64), &entries[i])]
+            );
+        }
+        filter.apply(HistoryEdit::Search("GIT.GIT".into()));
+        assert_eq!(filter.entries(&entries, 0).len(), 2);
+    }
+
+    #[test]
+    fn identical_attempts_keep_separate_output_after_insert_and_filter() {
+        let failed = entry(HistoryOutcome::Failed);
+        let mut entries = vec![failed.clone(), failed];
+        let mut filter = HistoryFilter::default();
+        let ids = filter.entries(&entries, 0);
+        assert_ne!(ids[0].0, ids[1].0);
+        filter.apply(HistoryEdit::ToggleOutput(ids[1].0));
+        entries.insert(0, entry(HistoryOutcome::Succeeded));
+        filter.apply(HistoryEdit::Outcome(Some(HistoryOutcome::Failed)));
+        let filtered = filter.entries(&entries, 1);
+        assert_eq!(filter.expanded, Some(filtered[1].0));
+        assert_ne!(filter.expanded, Some(filtered[0].0));
+        filter.apply(HistoryEdit::ToggleOutput(filtered[1].0));
         assert!(filter.expanded.is_none());
     }
 

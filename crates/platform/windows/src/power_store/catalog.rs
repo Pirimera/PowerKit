@@ -36,8 +36,9 @@ impl NativePackages for WinGet {
         &self,
         query: &str,
         source: Option<&str>,
+        cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<PackageSummary>, CatalogError> {
-        Ok(broker::search_discover(query, source)?)
+        Ok(broker::search_discover(query, source, cancelled)?)
     }
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError> {
         Ok(broker::details(key)?)
@@ -45,7 +46,10 @@ impl NativePackages for WinGet {
     fn presence_when_unavailable(&self, message: &str) -> ManagerPresence {
         too_old(message)
     }
-    fn after_listing(&self, packages: &[PackageSummary]) -> BTreeSet<PackageKey> {
+    fn after_listing(
+        &self,
+        packages: &[PackageSummary],
+    ) -> (BTreeSet<PackageKey>, BTreeSet<PackageKey>) {
         // Local DisplayIcon files only; network logos load afterwards (see `Session`).
         icons::prefetch_local(packages);
         store_managed::store_managed_keys(packages)

@@ -328,7 +328,9 @@ impl App {
                 .reschedule(self.prefs.power_store.check_minutes),
             Then::RemoteIcons => self.apply_remote_icons(),
             Then::LowercaseExt(on) => self.media_renamer.set_lowercase_ext(on),
-            Then::InstallImport(packages) => self.enqueue_import(packages),
+            Then::InstallImport(packages) => self
+                .power_store
+                .commit_import(packages, &self.prefs.power_store),
         }
     }
 
@@ -670,16 +672,7 @@ impl App {
     fn apply_remote_icons(&mut self) {
         self.power_store
             .set_remote_icons(self.prefs.power_store.remote_icons);
-        // Reload so database-assigned logos appear or disappear immediately.
-        self.power_store.refresh_installed(true);
     }
-    fn enqueue_import(&mut self, packages: Vec<ExportPackage>) {
-        for package in packages {
-            self.power_store
-                .enqueue_import(package.key, &self.prefs.power_store);
-        }
-    }
-
     fn save_store_options(&mut self, key: PackageKey, options: InstallOptions, then: Then) -> Step {
         let step = self.store_edit(then, |prefs| prefs.set_options(key, options));
         if step == Step::Done {
@@ -853,24 +846,15 @@ impl App {
             StoreAction::SetImport(key, selected) => store.set_import(&key, selected),
             StoreAction::ClearImport => store.clear_import(),
             StoreAction::InstallImport => {
-                let packages = store.take_import_selection();
                 let mut prefs = self.prefs.clone();
-                let mut changed = false;
-                for package in packages
-                    .iter()
-                    .filter(|package| !package.options.is_empty())
-                {
-                    changed |= prefs
-                        .power_store
-                        .set_options(package.key.clone(), package.options.clone());
-                }
-                if changed {
+                let packages = store.plan_import(&mut prefs.power_store);
+                if prefs.power_store.options != self.prefs.power_store.options {
                     return Step::Save {
                         prefs: Box::new(prefs),
                         then: Then::InstallImport(packages),
                     };
                 }
-                self.enqueue_import(packages);
+                store.commit_import(packages, &self.prefs.power_store);
             }
             StoreAction::ClearHistory => store.clear_history(),
             StoreAction::CancelRunning(id) => store.cancel_running_id(id),
@@ -896,15 +880,7 @@ impl App {
     /// The answer to [`Ask::ImportFile`]: reads the list and opens the import
     /// selection, or says the file could not be used.
     pub fn import_from(&mut self, path: PathBuf) {
-        let parsed = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| powerkit_core::power_store::parse_import(&text));
-        match parsed {
-            Some(packages) => self.power_store.load_import(packages),
-            None => self
-                .power_store
-                .set_notice(Notice::ImportFailed(path.display().to_string())),
-        }
+        self.power_store.import_from(path);
     }
 
     // ---- what the UI and the tray show ----------------------------------
@@ -1547,10 +1523,52 @@ mod tests {
     fn an_unreadable_import_is_reported_and_opens_nothing() {
         let mut app = bench().app;
         app.import_from(PathBuf::from("no-such-powerkit-import.json"));
+        let start = Instant::now();
+        while app
+            .power_store
+            .snapshot(&app.prefs.power_store)
+            .notice
+            .is_none()
+        {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            app.power_store.poll(&app.prefs.power_store);
+            std::thread::yield_now();
+        }
         assert!(matches!(
             app.power_store.snapshot(&app.prefs.power_store).notice,
             Some(Notice::ImportFailed(_))
         ));
+    }
+
+    #[test]
+    fn an_import_keeps_the_review_and_starts_nothing_until_options_are_saved() {
+        let mut app = bench().app;
+        let package = ExportPackage {
+            key: PackageKey::new(ManagerKind::WinGet, "winget", "Pinned"),
+            options: InstallOptions {
+                version: Some("1.0".into()),
+                ..Default::default()
+            },
+        };
+        app.power_store.load_import(vec![package.clone()]);
+        // A failed persistence step never calls App::saved.
+        let failed = app.power_store(StoreAction::InstallImport);
+        assert!(matches!(failed, Step::Save { .. }));
+        let view = app.power_store.snapshot(&app.prefs.power_store);
+        assert!(view.import[0].selected);
+        assert_eq!(view.import[0].package, package);
+        assert!(view.op.running.is_none() && view.op.pending == 0);
+        assert!(app.prefs.power_store.options.is_empty());
+
+        let retry = app.power_store(StoreAction::InstallImport);
+        save(&mut app, retry);
+        let view = app.power_store.snapshot(&app.prefs.power_store);
+        assert!(view.import.is_empty());
+        assert!(view.op.running.is_some());
+        assert_eq!(
+            app.prefs.power_store.options.get(&package.key),
+            Some(&package.options)
+        );
     }
 
     #[test]

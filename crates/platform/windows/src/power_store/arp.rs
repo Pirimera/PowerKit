@@ -22,6 +22,7 @@ const UNINSTALL_WOW64: &str =
 #[derive(Clone, Debug, Default)]
 pub struct InstalledMeta {
     pub scope: Option<String>,
+    pub conflicting_scopes: bool,
     pub install_date: Option<String>,
     pub updated_at: Option<String>,
     /// Raw `DisplayIcon` value (`path[,index]`), possibly quoted.
@@ -49,15 +50,27 @@ impl RegistryIndex {
         display_name: &str,
         install_location: Option<&str>,
     ) -> InstalledMeta {
-        let from_registry = product_codes
+        let mut matches = product_codes
             .iter()
-            .find_map(|code| self.by_code.get(&code.to_lowercase()))
-            .or_else(|| {
-                let key = display_name.trim().to_lowercase();
-                (!key.is_empty()).then(|| self.by_name.get(&key)).flatten()
-            })
+            .filter_map(|code| self.by_code.get(&code.to_lowercase()));
+        let code_match = matches.next();
+        let mut from_registry = code_match
             .cloned()
+            .or_else(|| {
+                // A matching label can supply presentation metadata only.
+                self.by_name
+                    .get(&display_name.trim().to_lowercase())
+                    .cloned()
+            })
             .unwrap_or_default();
+        if code_match.is_none() {
+            from_registry.scope = None;
+        } else if matches
+            .any(|other| other.conflicting_scopes || other.scope != from_registry.scope)
+        {
+            from_registry.scope = None;
+            from_registry.conflicting_scopes = true;
+        }
 
         let (folder_created, folder_modified) = install_location
             .filter(|path| !path.trim().is_empty())
@@ -77,10 +90,23 @@ impl RegistryIndex {
             .or_else(|| install_date.clone());
         InstalledMeta {
             scope: from_registry.scope,
+            conflicting_scopes: from_registry.conflicting_scopes,
             install_date,
             updated_at,
             icon: from_registry.icon,
         }
+    }
+
+    fn index_code(&mut self, code: &str, entry: &InstalledMeta) {
+        self.by_code
+            .entry(code.to_lowercase())
+            .and_modify(|old| {
+                if old.scope != entry.scope {
+                    old.scope = None;
+                    old.conflicting_scopes = true;
+                }
+            })
+            .or_insert_with(|| entry.clone());
     }
 
     fn scan_hive(&mut self, hive: HKEY, subkey: &str, scope: &'static str) {
@@ -126,13 +152,12 @@ impl RegistryIndex {
                 clock::filetime_local_date(last_write).or_else(|| install_date.clone());
             let entry = InstalledMeta {
                 scope: Some(scope.to_string()),
+                conflicting_scopes: false,
                 install_date,
                 updated_at,
                 icon: read_reg_sz(root, &name_buf, &display_icon_name),
             };
-            self.by_code
-                .entry(code.to_lowercase())
-                .or_insert_with(|| entry.clone());
+            self.index_code(&code, &entry);
             if let Some(name) = display_name {
                 let normalized = name.trim().to_lowercase();
                 if !normalized.is_empty() {
@@ -188,6 +213,31 @@ pub fn parse_yyyymmdd(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_name_and_conflicting_product_codes_cannot_choose_a_scope() {
+        let mut registry = RegistryIndex::default();
+        let meta = |scope: &str| InstalledMeta {
+            scope: Some(scope.into()),
+            ..Default::default()
+        };
+        registry.by_name.insert("demo".into(), meta("machine"));
+        assert_eq!(registry.lookup(&[], "Demo", None).scope, None);
+        registry.index_code("A", &meta("user"));
+        assert_eq!(
+            registry
+                .lookup(&["a".into()], "Demo", None)
+                .scope
+                .as_deref(),
+            Some("user")
+        );
+        registry.index_code("B", &meta("machine"));
+        let multiple = registry.lookup(&["a".into(), "b".into()], "Demo", None);
+        assert!(multiple.conflicting_scopes && multiple.scope.is_none());
+        registry.index_code("a", &meta("machine"));
+        let duplicate = registry.lookup(&["A".into()], "Demo", None);
+        assert!(duplicate.conflicting_scopes && duplicate.scope.is_none());
+    }
 
     #[test]
     fn yyyymmdd_parses_valid_dates_and_rejects_junk() {

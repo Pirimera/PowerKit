@@ -750,10 +750,7 @@ fn menu(hwnd: HWND) {
                 s.app.prefs.sound,
                 language::resolve(s.app.prefs.language),
                 tray::PowerStoreMenu {
-                    updates: s
-                        .app
-                        .power_store
-                        .update_count(&s.app.prefs.power_store.filters),
+                    updates: s.app.power_store.update_count(&s.app.prefs.power_store),
                     checking: s.app.power_store.checking(),
                 },
                 s.app.media_renamer.tray_status(),

@@ -2,7 +2,15 @@
 //! Each list mode has its own worker channel and generation (see `Session`).
 
 use super::*;
-use std::path::Path;
+use std::sync::atomic::Ordering;
+/// Page, tray and timer share one read and at most one trailing request.
+#[derive(Default)]
+pub(super) struct InventoryRequests {
+    pub(super) checking: bool,
+    background: bool,
+    repeat: bool,
+    notify: bool,
+}
 
 pub(super) enum ListOutcome {
     /// The saved list of an earlier run, sent before the managers answer. Not final: the
@@ -15,9 +23,10 @@ pub(super) enum ListOutcome {
         mode: ListMode,
         generation: u64,
         packages: Vec<PackageSummary>,
-        issues: Vec<String>,
+        issues: Vec<ManagerIssue>,
         managers: Option<Vec<ManagerStatus>>,
         store_managed: BTreeSet<PackageKey>,
+        store_unverified: BTreeSet<PackageKey>,
     },
     Failed {
         mode: ListMode,
@@ -32,27 +41,74 @@ impl Session {
     /// Reloads installed packages. When `prefer_silent` is true and a previous list
     /// exists, keeps those rows on screen (`refreshing`) instead of `Status::Loading`.
     pub fn refresh_installed(&mut self, prefer_silent: bool) {
-        if self.installed_receiver.is_some()
-            && (matches!(self.installed_status, Status::Loading) || self.refreshing)
-        {
+        self.inventory.background = false;
+        if self.installed_receiver.is_some() {
+            self.invalidate_inventory();
             return;
         }
+        self.start_inventory(prefer_silent);
+    }
+
+    /// A scheduled check can use the current read unless it predates a mutation.
+    pub fn check_now(&mut self) {
+        self.inventory.checking = true;
+        if self.installed_receiver.is_none() {
+            // A check may be the first read of the session. Let the page join
+            // its loading state and display the disk cache immediately.
+            self.inventory.background = self.installed_status == Status::Ready;
+            self.start_inventory(true);
+        }
+    }
+
+    pub(super) fn invalidate_inventory(&mut self) {
+        if self.installed_receiver.is_some() && !self.inventory.repeat {
+            self.installed_generation += 1;
+            self.inventory.repeat = true;
+        }
+    }
+
+    pub(super) fn take_check_notification(
+        &mut self,
+        prefs: &PowerStorePreferences,
+    ) -> Option<usize> {
+        if !std::mem::take(&mut self.inventory.notify) {
+            return None;
+        }
+        let count = self.update_count(prefs).unwrap_or_default();
+        let increased = count > self.notified;
+        self.notified = count;
+        increased.then_some(count)
+    }
+
+    fn start_inventory(&mut self, prefer_silent: bool) {
         let silent = prefer_silent && !self.installed_packages.is_empty();
         self.installed_generation += 1;
         let generation = self.installed_generation;
         let (sender, receiver) = mpsc::channel();
         self.installed_receiver = Some(receiver);
-        let cache_path = if silent {
+        let cache_path = if self.inventory.background {
+            None
+        } else if silent {
             self.refreshing = true;
             None
         } else {
             self.refreshing = false;
             self.installed_status = Status::Loading;
-            self.installed_cache_path.clone()
+            // Never reintroduce old disk rows after a successful empty list.
+            if self.checked_utc.is_none() {
+                self.files.cache_path.clone()
+            } else {
+                None
+            }
         };
         let catalog = self.catalog.clone();
         std::thread::spawn(move || {
-            if let Some(cache) = cache_path.as_deref().and_then(read_installed_cache) {
+            if let Some(cache) = cache_path
+                .as_deref()
+                .and_then(|path| catalog.read_text(path).ok())
+                .and_then(|text| InstalledCache::parse(&text))
+                .filter(|cache| !cache.packages.is_empty())
+            {
                 let _ = sender.send(ListOutcome::Cached { generation, cache });
             }
             let outcome = match catalog.list_installed() {
@@ -63,6 +119,7 @@ impl Session {
                     issues: list.issues,
                     managers: Some(list.managers),
                     store_managed: list.store_managed,
+                    store_unverified: list.store_unverified,
                 },
                 Err(error) => ListOutcome::Failed {
                     mode: ListMode::Installed,
@@ -84,14 +141,26 @@ impl Session {
             return;
         }
         self.discover_generation += 1;
+        if self.discover_receiver.is_some() {
+            // The newest query is already on Session. Only it gets a worker
+            // once the previous query has stopped.
+            self.discover_cancel.store(true, Ordering::Release);
+            return;
+        }
+        self.start_discover_worker(trimmed);
+    }
+
+    fn start_discover_worker(&mut self, trimmed: String) {
         let generation = self.discover_generation;
+        self.discover_cancel = Default::default();
+        let cancelled = self.discover_cancel.clone();
         let source = self.discover_source.clone();
         let (sender, receiver) = mpsc::channel();
         self.discover_receiver = Some(receiver);
         self.discover_status = Status::Loading;
         let catalog = self.catalog.clone();
         std::thread::spawn(move || {
-            let outcome = match catalog.search(&trimmed, source.as_deref()) {
+            let outcome = match catalog.search_current(&trimmed, source.as_deref(), &cancelled) {
                 Ok(list) => ListOutcome::Done {
                     mode: ListMode::Discover,
                     generation,
@@ -99,6 +168,7 @@ impl Session {
                     issues: list.issues,
                     managers: None,
                     store_managed: BTreeSet::new(),
+                    store_unverified: BTreeSet::new(),
                 },
                 Err(error) => ListOutcome::Failed {
                     mode: ListMode::Discover,
@@ -116,7 +186,13 @@ impl Session {
     /// never hides an Installed load that is still running.
     pub(super) fn poll_list(&mut self) -> bool {
         let installed = self.poll_list_worker(ListMode::Installed);
+        if self.installed_receiver.is_none() && std::mem::take(&mut self.inventory.repeat) {
+            self.start_inventory(true);
+        }
         let discover = self.poll_list_worker(ListMode::Discover);
+        if self.discover_receiver.is_none() && self.discover_cancel.load(Ordering::Acquire) {
+            self.start_discover_worker(self.discover_query.trim().to_owned());
+        }
         installed || discover
     }
 
@@ -154,6 +230,12 @@ impl Session {
                 Err(TryRecvError::Empty) => return changed,
                 Err(TryRecvError::Disconnected) => {
                     *self.list_receiver_mut(mode) = None;
+                    if (mode == ListMode::Installed && self.inventory.repeat)
+                        || (mode == ListMode::Discover
+                            && self.discover_cancel.load(Ordering::Acquire))
+                    {
+                        return true;
+                    }
                     return self.list_worker_stopped(mode) || changed;
                 }
             }
@@ -165,7 +247,10 @@ impl Session {
         match outcome {
             ListOutcome::Cached { generation, cache } => {
                 // An update check may already have put a fresh list on screen.
-                if generation == self.installed_generation && self.installed_packages.is_empty() {
+                if generation == self.installed_generation
+                    && self.installed_packages.is_empty()
+                    && self.checked_utc.is_none()
+                {
                     self.apply_cached(cache);
                 }
             }
@@ -176,6 +261,7 @@ impl Session {
                 issues,
                 managers,
                 store_managed,
+                store_unverified,
             } => {
                 if generation != self.list_generation(mode) {
                     return;
@@ -186,6 +272,10 @@ impl Session {
                 self.set_issues(mode, issues);
                 match mode {
                     ListMode::Installed => {
+                        self.inventory.notify = self.inventory.checking;
+                        self.inventory.checking = false;
+                        self.inventory.background = false;
+                        self.store_unverified = store_unverified;
                         self.apply_installed(packages, store_managed);
                         self.refreshing = false;
                     }
@@ -207,10 +297,16 @@ impl Session {
                 if generation != self.list_generation(mode) {
                     return;
                 }
+                self.report_list_problem(mode, error.clone());
+                if mode == ListMode::Installed {
+                    self.inventory.checking = false;
+                    if std::mem::take(&mut self.inventory.background) {
+                        return;
+                    }
+                }
                 if let Some(managers) = managers {
                     self.managers = managers;
                 }
-                self.report_list_problem(mode, error.clone());
                 let status = if unavailable {
                     Status::Unavailable(error.clone())
                 } else {
@@ -225,6 +321,7 @@ impl Session {
                             self.notice = Some(Notice::RefreshFailed(error));
                         } else {
                             self.installed_packages.clear();
+                            self.installed_index.clear();
                             self.installed_status = status;
                             self.refreshing = false;
                             self.selected.clear();
@@ -244,7 +341,9 @@ impl Session {
     fn list_worker_stopped(&mut self, mode: ListMode) -> bool {
         let loading = match mode {
             ListMode::Installed => {
-                matches!(self.installed_status, Status::Loading) || self.refreshing
+                matches!(self.installed_status, Status::Loading)
+                    || self.refreshing
+                    || self.inventory.checking
             }
             ListMode::Discover => matches!(self.discover_status, Status::Loading),
         };
@@ -267,12 +366,7 @@ impl Session {
         mut packages: Vec<PackageSummary>,
         store_managed: BTreeSet<PackageKey>,
     ) {
-        self.overlay_history_dates(&mut packages);
-        carry_icons(
-            self.catalog.as_ref(),
-            &self.installed_packages,
-            &mut packages,
-        );
+        Self::overlay_history_dates(&self.history, &mut packages);
         let (now, checked_at) = self.catalog.now_local_stamp();
         self.save_installed_cache(&packages, &store_managed, &checked_at);
         self.installed_status = Status::Ready;
@@ -281,7 +375,10 @@ impl Session {
         self.check_age = Some(CheckAge::JustNow);
         self.from_cache = false;
         // An unchanged answer only confirms the rows already on screen.
-        if packages == self.installed_packages && store_managed == self.store_managed {
+        if self.updates.is_some()
+            && packages == self.installed_packages
+            && store_managed == self.store_managed
+        {
             return;
         }
         self.store_updates(&packages);
@@ -294,9 +391,22 @@ impl Session {
     /// Shows the saved list while the managers are still answering (`refreshing`).
     fn apply_cached(&mut self, cache: InstalledCache) {
         let mut packages = cache.packages;
-        self.overlay_history_dates(&mut packages);
+        Self::overlay_history_dates(&self.history, &mut packages);
         self.store_updates(&packages);
         self.store_managed = cache.store_managed;
+        self.store_unverified = packages
+            .iter()
+            .filter(|row| {
+                row.key.manager == ManagerKind::WinGet
+                    && row
+                        .key
+                        .id
+                        .get(..5)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("msix\\"))
+                    && !self.store_managed.contains(&row.key)
+            })
+            .map(|row| row.key.clone())
+            .collect();
         self.installed_packages = packages;
         self.installed_status = Status::Ready;
         self.checked_utc = self.catalog.cached_check_utc(&cache.checked_at);
@@ -307,32 +417,4 @@ impl Session {
         self.prune_selection();
         self.start_icon_load();
     }
-
-    /// Writes on a worker so a slow disk never stalls the UI thread.
-    fn save_installed_cache(
-        &self,
-        packages: &[PackageSummary],
-        store_managed: &BTreeSet<PackageKey>,
-        checked_at: &str,
-    ) {
-        let Some(path) = self.installed_cache_path.clone() else {
-            return;
-        };
-        let text = InstalledCache {
-            checked_at: checked_at.to_string(),
-            packages: packages.to_vec(),
-            store_managed: store_managed.clone(),
-        }
-        .serialize();
-        let catalog = self.catalog.clone();
-        std::thread::spawn(move || {
-            let _ = catalog.write_text(&path, &text);
-        });
-    }
-}
-
-/// `None` when nothing was saved yet, the file is unreadable or holds no rows.
-fn read_installed_cache(path: &Path) -> Option<InstalledCache> {
-    let text = std::fs::read_to_string(path).ok()?;
-    InstalledCache::parse(&text).filter(|cache| !cache.packages.is_empty())
 }

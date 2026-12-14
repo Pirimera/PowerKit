@@ -1,10 +1,13 @@
 //! PowerStore main workspace: sticky header, unified filter/action bar, sticky column
 //! header, scrollable installed table and operation confirmations.
+mod filters;
+mod row;
+
 use super::super::settings_ui;
 use super::manager_icon::manager_icon;
 use super::view_helpers::{button_row, fill_item_width, icon_button_width, icon_label, sized_icon};
 use super::{Command, Message, Shell};
-use powerkit_app::controller::power_store::{Action, DrawerView, Notice, Status};
+use powerkit_app::controller::power_store::{Action, DrawerView, Notice, Problem, Status};
 use powerkit_app::controller::power_store::{PackageRow, RowOperation};
 use powerkit_core::power_store::{
     LIST_WORKER_STOPPED, ManagerKind, NO_MANAGERS_AVAILABLE, NO_SEARCH_ANSWER, OperationKind,
@@ -137,6 +140,14 @@ fn entry_key(entry: TableEntry, packages: &[PackageRow]) -> String {
         TableEntry::Divider { updates: false, .. } => "grp-installed".to_string(),
         TableEntry::Row(index) => {
             let key = &packages[index].key;
+            if packages[index].ambiguous {
+                return format!(
+                    "ambiguous:{index}:{}|{}|{}",
+                    key.manager.as_str(),
+                    key.source,
+                    key.id
+                );
+            }
             format!("{}|{}|{}", key.manager.as_str(), key.source, key.id)
         }
         TableEntry::Truncated => "truncated".to_string(),
@@ -199,9 +210,8 @@ fn adaptive_label(glyph: &str, label: &str, compact: bool) -> View {
     }
 }
 
-/// WinUI can leave a dash in an unchecked box. Cover only the glyph, never
-/// the native input, so keyboard focus, pointer states and UI Automation work.
-/// The Fluent template puts a 20 DIP box and an 8 DIP gap before the content.
+/// Every package and source uses a binary native control. Its identity and
+/// keyboard focus survive changes of caption, selection or enabled state.
 pub(super) fn selection_box(
     name: &str,
     checked: bool,
@@ -209,13 +219,18 @@ pub(super) fn selection_box(
     on_change: Callback<bool>,
     caption: Option<View>,
 ) -> View {
+    // WinUI can leave a stale dash after clearing or recycling. Keep the
+    // native box, border and pointer states visible. Offset the content back
+    // across the Fluent template's gap to mask only its glyph, in DIPs.
     const BOX: f64 = 20.0;
     const GAP: f64 = 8.0;
     const INSET: f64 = 3.0;
+    const GLYPH: f64 = BOX - 2.0 * INSET;
+    const OFFSET: f64 = INSET - (BOX + GAP);
     let interior = Border::new()
-        .width(BOX - 2.0 * INSET)
-        .height(BOX - 2.0 * INSET)
-        .margin(Thickness::new(INSET - BOX - GAP, 0.0, 0.0, 0.0))
+        .width(GLYPH)
+        .height(GLYPH)
+        .margin(Thickness::new(OFFSET, 0.0, 0.0, 0.0))
         .corner_radius(CornerRadius::uniform(2.0))
         .background(ThemeBrush::SolidBackground)
         .horizontal_alignment(HorizontalAlignment::Left)
@@ -377,28 +392,21 @@ impl Shell {
         let t = self.t();
         let mut exact_time = None;
         let (text, error, dismiss) = if let Some(problem) = &store.problem {
-            let label = if let Some(kind) = problem.kind {
-                format!(
+            let label = match problem {
+                Problem::Operation(entry) => format!(
                     "{} · {} · {}",
-                    problem.name,
-                    power_store_operation_name(t, kind),
+                    entry.name,
+                    power_store_operation_name(t, entry.kind),
                     t.power_store_operation_failed
-                )
-            } else if !store.installed_issues.is_empty()
-                && problem.message == store.installed_issues.join("\n")
-            {
-                let sources = super::store_catalogue::issue_sources(&store.installed_issues);
-                if sources.is_empty() {
-                    t.power_store_partial_failure.to_string()
-                } else {
-                    format!("{} · {sources}", t.power_store_partial_failure)
+                ),
+                Problem::Partial { sources, .. } => {
+                    super::store_catalogue::partial_summary(t, sources.iter().copied())
                 }
-            } else {
-                format!(
+                Problem::Failed { message, .. } => format!(
                     "{} · {}",
                     t.power_store_failed,
-                    error_summary(list_error_text(t, &problem.message))
-                )
+                    error_summary(list_error_text(t, message))
+                ),
             };
             (label, true, Some(Action::DismissProblem))
         } else if let Some(notice) = &store.notice {
@@ -501,6 +509,14 @@ impl Shell {
                 target.key.source,
                 target.key.id
             )));
+            if let Some(installed) = &target.installed {
+                let mut description = format!("{} · {}", t.power_store_version, installed.version);
+                if let Some(scope) = installed.scope.as_deref() {
+                    description.push_str(" · ");
+                    description.push_str(t.power_store_scope_label(scope));
+                }
+                lines.push(settings_ui::caption(&description));
+            }
             if confirm.retry {
                 let opt = &target.options;
                 let scope = opt
@@ -510,7 +526,11 @@ impl Shell {
                 let manager = target.key.manager;
                 let installing = target.kind != OperationKind::Uninstall;
                 for (supported, label, value) in [
-                    (manager.supports_default_scope(), t.power_store_scope, scope),
+                    (
+                        installing && manager.supports_default_scope(),
+                        t.power_store_scope,
+                        scope,
+                    ),
                     (
                         installing && manager.supports_default_architecture(),
                         t.power_store_architecture,
@@ -647,447 +667,37 @@ impl Shell {
         )
     }
 
-    fn power_store_toolbar(&self, context: &ViewContext<Self>) -> View {
+    /// Only the header can be mixed. Hidden selections do not affect its state.
+    fn visible_selection_control(&self, context: &ViewContext<Self>) -> View {
         let store = &self.snapshot.power_store;
         let t = self.t();
-        let loading = matches!(store.status, Status::Loading) || store.refreshing;
-
-        // Scope filter ComboBox
-        let scope_labels = [
-            t.power_store_scope_all.to_string(),
-            t.power_store_scope_user.to_string(),
-            t.power_store_scope_machine.to_string(),
-        ];
-        let current_scope = store.query.scope;
-        let scope_combo = ComboBox::new()
-            .is_enabled(self.installed_interactive())
-            .width(FILTER_SCOPE_WIDTH)
-            .min_width(FILTER_SCOPE_WIDTH)
-            .items_source(scope_labels)
-            .selected_index(current_scope.index())
-            .on_selection_changed(context.callback(move |index: Option<usize>| {
-                let next = index.and_then(ScopeFilter::from_index).unwrap_or_default();
-                if next != current_scope {
-                    Message::PowerStore(Action::SetScopeFilter(next))
-                } else {
-                    Message::Noop
-                }
-            }));
-
-        // Every sort key in both directions; the arrow shows the direction.
-        let sort_labels: Vec<String> = SortKey::ALL
-            .iter()
-            .flat_map(|key| {
-                let label = power_store_sort_label(t, *key);
-                [format!("{label} ↑"), format!("{label} ↓")]
-            })
-            .collect();
-        let current_choice = sort_choice_index(store.query.sort_by, store.query.sort_ascending);
-        let sort_combo = ComboBox::new()
-            .is_enabled(self.installed_interactive())
-            .width(FILTER_SORT_WIDTH)
-            .min_width(FILTER_SORT_WIDTH)
-            .items_source(sort_labels)
-            .selected_index(current_choice)
-            .on_selection_changed(context.callback(move |index: Option<usize>| {
-                match index
-                    .filter(|index| *index != current_choice)
-                    .and_then(sort_choice_from_index)
-                {
-                    Some((key, ascending)) => Message::PowerStore(Action::SetSort(key, ascending)),
-                    None => Message::Noop,
-                }
-            }));
-
-        // Generous local filter input with leading search glyph and optional clear button
-        let has_filter_text = !store.query.filter_text.is_empty();
-        let clear_btn: View = if has_filter_text {
+        if store.selected_visible_count > 0 && !store.all_visible_selected {
             Button::new()
                 .is_enabled(self.installed_interactive())
-                .grid_column(2)
-                .width(icon_button_width(11.0, 32.0))
+                .grid_column(0)
+                .width(32.0)
                 .height(32.0)
                 .style(ButtonStyle::Subtle)
-                .on_click(
-                    context.message(Message::PowerStore(Action::SetFilterText(String::new()))),
+                .automation_name(t.power_store_partial)
+                .on_click(context.message(Message::PowerStore(Action::SetSelectAllVisible(true))))
+                .content(
+                    TextBlock::new()
+                        .text("−")
+                        .font_size(18.0)
+                        .font_weight(FontWeight::SEMI_BOLD),
                 )
-                .content(sized_icon(GLYPH_IGNORE, 11.0))
-                .tooltip(t.power_store_clear_filter)
+                .tooltip(t.power_store_partial)
         } else {
-            StackPanel::new().grid_column(2).into()
-        };
-        let search_box = Grid::new()
-            .grid_column(0)
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(6.0)
-            .children((
-                StackPanel::new()
-                    .grid_column(0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .margin(Thickness::new(4.0, 0.0, 2.0, 0.0))
-                    .opacity(0.6)
-                    .children((sized_icon(GLYPH_SEARCH, 13.0),)),
-                TextBox::new()
-                    .is_enabled(self.installed_interactive())
-                    .grid_column(1)
-                    .automation_name(t.power_store_filter_hint)
-                    .text(store.query.filter_text.clone())
-                    .placeholder_text(t.power_store_filter_hint)
-                    .on_text_changed(context.callback(Message::PowerStoreFilterText)),
-                clear_btn,
-            ));
-
-        let filters_row = if self.store_width >= 810.0 {
-            Grid::new()
-                .columns([
-                    GridLength::STAR,
-                    GridLength::Pixel(FILTER_SOURCE_MIN_WIDTH + 16.0),
-                    GridLength::Pixel(FILTER_SCOPE_WIDTH),
-                    GridLength::Pixel(FILTER_SORT_WIDTH),
-                ])
-                .column_spacing(8.0)
-                .children((
-                    search_box,
-                    StackPanel::new()
-                        .grid_column(1)
-                        .children((self.power_store_source_filter(context),)),
-                    scope_combo.grid_column(2),
-                    sort_combo.grid_column(3),
-                ))
-        } else {
-            let active =
-                store.query.sources.len() + usize::from(store.query.scope != ScopeFilter::All);
-            let label = if active > 0 {
-                format!("{} ({active})", t.power_store_filters)
-            } else {
-                t.power_store_filters.to_string()
-            };
-            let mut options = vec![scope_combo.into(), sort_combo.into()];
-            options.extend(self.power_store_source_options(context));
-            let flyout = ScrollViewer::new()
-                .max_height(280.0)
-                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                .content(settings_ui::stack(options, 6.0));
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .column_spacing(8.0)
-                .children((
-                    search_box,
-                    Button::new()
-                        .is_enabled(self.installed_interactive())
-                        .grid_column(1)
-                        .style(if active > 0 {
-                            ButtonStyle::Accent
-                        } else {
-                            ButtonStyle::Default
-                        })
-                        .content(icon_label(GLYPH_FILTER, &label))
-                        .flyout_with(Flyout::rich(flyout)),
-                ))
-        };
-        let actions = self.power_store_browse_bar(context, loading);
-        Border::new()
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(CornerRadius::uniform(8.0))
-            .padding(Thickness::xy(12.0, 9.0))
-            .content(
-                StackPanel::new().spacing(7.0).children((
-                    filters_row,
-                    Border::new()
-                        .height(1.0)
-                        .background(ThemeBrush::CardStroke)
-                        .opacity(0.55),
-                    Grid::new().height(34.0).children((actions,)),
-                )),
+            selection_box(
+                t.power_store_select_visible,
+                store.all_visible_selected,
+                self.installed_interactive() && store.packages.iter().any(|row| !row.ambiguous),
+                context
+                    .callback(|checked| Message::PowerStore(Action::SetSelectAllVisible(checked))),
+                None,
             )
-    }
-
-    fn power_store_browse_bar(&self, context: &ViewContext<Self>, loading: bool) -> View {
-        let store = &self.snapshot.power_store;
-        let t = self.t();
-        let current = store.query.status;
-        let options = [
-            t.power_store_status_all,
-            t.power_store_status_updates,
-            t.power_store_status_current,
-            t.power_store_status_pinned,
-            t.power_store_unchecked,
-        ];
-        let statuses: View = if self.store_width >= 890.0 && store.selected_count == 0 {
-            let pills = StatusFilter::ALL
-                .into_iter()
-                .zip(options)
-                .map(|(filter, label)| {
-                    let active = current == filter;
-                    KeyedView::new(
-                        filter.index(),
-                        Button::new()
-                            .is_enabled(self.installed_interactive())
-                            .style(if active {
-                                ButtonStyle::Accent
-                            } else {
-                                ButtonStyle::Subtle
-                            })
-                            .on_click(
-                                context
-                                    .message(Message::PowerStore(Action::SetStatusFilter(filter))),
-                            )
-                            .content(TextBlock::new().text(label).font_size(12.5).font_weight(
-                                if active {
-                                    FontWeight::SEMI_BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                },
-                            )),
-                    )
-                });
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(1.0)
-                .keyed_children(pills)
-        } else {
-            ComboBox::new()
-                .is_enabled(self.installed_interactive())
-                .items_source(options.map(str::to_owned))
-                .selected_index(current.index())
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_selection_changed(context.callback(move |choice: Option<usize>| {
-                    match choice.and_then(StatusFilter::from_index) {
-                        Some(filter) if filter != current => {
-                            Message::PowerStore(Action::SetStatusFilter(filter))
-                        }
-                        _ => Message::Noop,
-                    }
-                }))
-                .into()
-        };
-        if store.selected_count > 0 {
-            return self.power_store_selection_bar(context, statuses);
+            .tooltip(t.power_store_select_visible)
         }
-        let count = store.visible_updatable_count;
-        let update_label = format!("{} ({count})", t.power_store_update_visible);
-        let compact = self.store_width < 1020.0;
-        let mut actions = vec![
-            Button::new()
-                .style(ButtonStyle::Accent)
-                .is_enabled(self.installed_interactive() && count > 0)
-                .automation_name(update_label.clone())
-                .on_click(context.message(Message::PowerStore(Action::QueueVisibleUpdates)))
-                .content(if self.store_width < 710.0 {
-                    icon_label(GLYPH_UPDATE, &count.to_string())
-                } else {
-                    TextBlock::new().text(&update_label).into()
-                })
-                .tooltip(update_label),
-            Button::new()
-                .is_enabled(self.installed_interactive() && !loading)
-                .automation_name(t.power_store_refresh)
-                .on_click(context.message(Message::Command(Command::PowerStoreRefresh)))
-                .content(adaptive_label(GLYPH_SYNC, t.power_store_refresh, compact))
-                .tooltip(t.power_store_refresh),
-        ];
-        if !store.query.filter_text.is_empty()
-            || !store.query.sources.is_empty()
-            || store.query.scope != ScopeFilter::All
-            || current != StatusFilter::All
-        {
-            actions.push(
-                Button::new()
-                    .is_enabled(self.installed_interactive())
-                    .style(ButtonStyle::Subtle)
-                    .automation_name(t.power_store_reset_filters)
-                    .on_click(context.message(Message::PowerStore(Action::ResetFilters)))
-                    .content(sized_icon(GLYPH_CANCEL, 12.0))
-                    .tooltip(t.power_store_reset_filters),
-            );
-        }
-        action_line(statuses, actions)
-    }
-
-    fn power_store_selection_bar(&self, context: &ViewContext<Self>, statuses: View) -> View {
-        let store = &self.snapshot.power_store;
-        let t = self.t();
-        let compact = self.store_width < 945.0;
-        let stacked = self.store_width < 730.0 && store.selected_hidden_count > 0;
-        let selected = t.power_store_selection_counts(
-            store.selected_count,
-            store.selected_hidden_count,
-            stacked,
-        );
-        let left = TextBlock::new()
-            .text(&selected)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .font_size(if stacked { 11.5 } else { 13.0 })
-            .vertical_alignment(VerticalAlignment::Center)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .max_lines(if stacked { 2 } else { 1 });
-        let bulk = |label: &str, glyph: &str, count: usize, action: Action, style: ButtonStyle| {
-            let suffix = if matches!(action, Action::QueueSelected(OperationKind::Uninstall)) {
-                "…"
-            } else {
-                ""
-            };
-            let label = format!("{label} ({count}){suffix}");
-            Button::new()
-                .style(style)
-                .is_enabled(self.installed_interactive() && count > 0)
-                .automation_name(label.clone())
-                .on_click(context.message(Message::PowerStore(action)))
-                .content(if compact {
-                    icon_label(glyph, &count.to_string())
-                } else {
-                    TextBlock::new().text(&label).into()
-                })
-                .tooltip(label)
-        };
-        let actions = vec![
-            bulk(
-                t.power_store_update,
-                GLYPH_UPDATE,
-                store.selected_updatable_count,
-                Action::QueueSelected(OperationKind::Update),
-                ButtonStyle::Accent,
-            ),
-            bulk(
-                t.power_store_ignore,
-                GLYPH_IGNORE,
-                store.selected_ignorable_count,
-                Action::IgnoreSelected,
-                ButtonStyle::Default,
-            ),
-            bulk(
-                t.power_store_uninstall,
-                GLYPH_DELETE,
-                store.selected_removable_count,
-                Action::QueueSelected(OperationKind::Uninstall),
-                ButtonStyle::Default,
-            ),
-            Button::new()
-                .is_enabled(self.installed_interactive())
-                .style(ButtonStyle::Subtle)
-                .automation_name(t.power_store_clear_selection)
-                .on_click(context.message(Message::PowerStore(Action::ClearSelection)))
-                .content(sized_icon(GLYPH_CANCEL, 12.0))
-                .tooltip(t.power_store_clear_selection),
-        ];
-        let summary = Grid::new()
-            .columns([
-                GridLength::Pixel(if self.store_width < 750.0 {
-                    110.0
-                } else {
-                    168.0
-                }),
-                GridLength::STAR,
-            ])
-            .column_spacing(10.0)
-            .children((statuses, left.grid_column(1).tooltip(selected)));
-        action_line(summary, actions)
-    }
-
-    /// Multi-select source filter: a dropdown-styled button whose flyout lists one
-    /// icon-labelled checkbox per available source.
-    fn power_store_source_filter(&self, context: &ViewContext<Self>) -> View {
-        let store = &self.snapshot.power_store;
-        let t = self.t();
-        let picked = &store.query.sources;
-        // Keep a stable caption shape ("Sources" / "Sources (n)") so the button
-        // width does not jump when a single source name is selected.
-        let label = match picked.len() {
-            0 => t.power_store_all_sources.to_string(),
-            count => format!("{} ({count})", t.power_store_sources_picked),
-        };
-
-        let rows = self.power_store_source_options(context);
-        let button_content = Grid::new()
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(7.0)
-            .children((
-                StackPanel::new()
-                    .grid_column(0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((sized_icon(GLYPH_FILTER, 12.0),)),
-                TextBlock::new()
-                    .grid_column(1)
-                    .text(label)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .text_trimming(TextTrimming::CharacterEllipsis),
-                StackPanel::new()
-                    .grid_column(2)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .opacity(0.7)
-                    .children((sized_icon(GLYPH_CHEVRON_DOWN, 10.0),)),
-            ));
-
-        Button::new()
-            .is_enabled(self.installed_interactive())
-            .min_width(FILTER_SOURCE_MIN_WIDTH)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Stretch)
-            .style(if picked.is_empty() {
-                ButtonStyle::Default
-            } else {
-                ButtonStyle::Accent
-            })
-            .content(button_content)
-            .flyout_with(
-                Flyout::rich(
-                    StackPanel::new()
-                        .min_width(210.0)
-                        .children((settings_ui::stack(rows, 2.0),)),
-                )
-                .placement(FlyoutPlacement::BottomEdgeAlignedLeft),
-            )
-    }
-
-    fn power_store_source_options(&self, context: &ViewContext<Self>) -> Vec<View> {
-        let store = &self.snapshot.power_store;
-        let picked = &store.query.sources;
-        let t = self.t();
-        let mut rows: Vec<View> = store
-            .sources
-            .iter()
-            .map(|source| {
-                let value = source.clone();
-                let item_content = StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        source_badge_icon(source, 16.0),
-                        TextBlock::new()
-                            .text(source.as_str())
-                            .vertical_alignment(VerticalAlignment::Center),
-                    ));
-                selection_box(
-                    source,
-                    picked.contains(&source.to_ascii_lowercase()),
-                    self.installed_interactive(),
-                    context.callback(move |checked| {
-                        Message::PowerStore(Action::SetSourceChecked(value.clone(), checked))
-                    }),
-                    Some(item_content),
-                )
-            })
-            .collect();
-        rows.push(
-            Border::new()
-                .height(1.0)
-                .background(ThemeBrush::CardStroke)
-                .margin(Thickness::xy(0.0, 4.0))
-                .into(),
-        );
-        rows.push(
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .is_enabled(self.installed_interactive() && !picked.is_empty())
-                .on_click(context.message(Message::PowerStore(Action::ClearSourceFilter)))
-                .content(t.power_store_clear_sources),
-        );
-
-        rows
     }
 
     fn power_store_table_header(&self, context: &ViewContext<Self>) -> View {
@@ -1139,36 +749,7 @@ impl Shell {
                     .columns(layout.columns())
                     .column_spacing(12.0)
                     .children((
-                        if store.selected_visible_count > 0 && !store.all_visible_selected {
-                            Button::new()
-                                .is_enabled(self.installed_interactive())
-                                .grid_column(0)
-                                .width(32.0)
-                                .height(32.0)
-                                .style(ButtonStyle::Subtle)
-                                .automation_name(t.power_store_partial)
-                                .on_click(context.message(Message::PowerStore(
-                                    Action::SetSelectAllVisible(true),
-                                )))
-                                .content(
-                                    TextBlock::new()
-                                        .text("−")
-                                        .font_size(18.0)
-                                        .font_weight(FontWeight::SEMI_BOLD),
-                                )
-                                .tooltip(t.power_store_partial)
-                        } else {
-                            selection_box(
-                                t.power_store_select_visible,
-                                store.all_visible_selected,
-                                self.installed_interactive() && !store.packages.is_empty(),
-                                context.callback(|checked| {
-                                    Message::PowerStore(Action::SetSelectAllVisible(checked))
-                                }),
-                                None,
-                            )
-                            .tooltip(t.power_store_select_visible)
-                        },
+                        self.visible_selection_control(context),
                         Button::new()
                             .is_enabled(self.installed_interactive())
                             .grid_column(1)
@@ -1355,511 +936,6 @@ impl Shell {
                 ))),
         };
         fill_item_width(item)
-    }
-
-    fn power_store_table_row(context: &RowScope, package: &PackageRow, is_last: bool) -> View {
-        let t = context.t;
-        let own = package.key.is_own_package();
-
-        // Column 1: Framed 32px logo + single-line App Name with crisp pill tags + subtle metadata.
-        // Keep the name TextBlock out of a horizontal StackPanel so CharacterEllipsis measures
-        // against finite column width rather than clipping mid-glyph.
-        let mut badge_items: Vec<View> = Vec::new();
-        if package.ignored {
-            badge_items.push(row_pill_badge(
-                t.power_store_badge_ignored,
-                BadgeTone::Muted,
-            ));
-        } else if package.skipped {
-            badge_items.push(row_pill_badge(
-                t.power_store_badge_skipped,
-                BadgeTone::Warning,
-            ));
-        }
-        if package.unchecked && !package.store_managed && !own {
-            badge_items.push(row_pill_badge(t.power_store_unchecked, BadgeTone::Muted));
-        }
-        if package.configured {
-            badge_items.push(row_pill_badge(t.power_store_configured, BadgeTone::Subtle));
-        }
-        let name_block = TextBlock::new()
-            .text(package.name.as_str())
-            .font_size(13.5)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .max_lines(1)
-            .vertical_alignment(VerticalAlignment::Center);
-        let title_line: View = if !context.layout.badges || badge_items.is_empty() {
-            name_block.into()
-        } else {
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .column_spacing(6.0)
-                .children((
-                    name_block.grid_column(0),
-                    StackPanel::new()
-                        .grid_column(1)
-                        .orientation(Orientation::Horizontal)
-                        .spacing(5.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .keyed_children(
-                            badge_items
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, view)| KeyedView::new(index, view)),
-                        ),
-                ))
-        };
-
-        let mut metadata = Vec::new();
-        if !context.layout.source {
-            metadata.push(if package.store_managed {
-                t.power_store_source_store
-            } else {
-                &package.key.source
-            });
-        }
-        if !context.layout.version {
-            metadata.push(&package.version);
-            if package.actionable_update {
-                metadata.push(&package.available);
-            }
-        }
-        if !context.layout.badges {
-            if package.ignored {
-                metadata.push(t.power_store_badge_ignored);
-            } else if package.skipped {
-                metadata.push(t.power_store_badge_skipped);
-            } else if package.unchecked && !package.store_managed && !own {
-                metadata.push(t.power_store_unchecked);
-            }
-            if package.configured {
-                metadata.push(t.power_store_configured);
-            }
-        }
-        if context.show_ids {
-            metadata.push(&package.key.id);
-        }
-        if context.show_dates {
-            let date = if context.sort_by == SortKey::UpdatedDate {
-                &package.updated_at
-            } else {
-                &package.install_date
-            };
-            if !date.is_empty() {
-                metadata.push(date);
-            }
-        }
-        let mut lines = vec![title_line];
-        if !metadata.is_empty() {
-            lines.push(
-                TextBlock::new()
-                    .text(metadata.join("  ·  "))
-                    .font_size(11.5)
-                    .opacity(0.72)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .max_lines(1)
-                    .into(),
-            );
-        }
-        let name_text = settings_ui::stack(lines, if context.compact { 0.0 } else { 2.0 });
-        let open_details = Button::new()
-            .automation_name(format!("{} · {}", t.power_store_show_details, package.name))
-            .is_enabled(context.interactive)
-            .grid_column(1)
-            .style(ButtonStyle::Subtle)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left)
-            .on_click(context.message(Message::PowerStore(Action::OpenInspector(
-                package.key.clone(),
-            ))))
-            .content(name_text)
-            .tooltip(format!(
-                "{} · {} · {} · {}",
-                t.power_store_show_details, package.name, package.key.source, package.key.id
-            ));
-        let app_cell = Grid::new()
-            .grid_column(1)
-            .columns([GridLength::Auto, GridLength::STAR])
-            .column_spacing(8.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((
-                StackPanel::new()
-                    .grid_column(0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((package_logo_tile(
-                        &package.name,
-                        package.icon.as_ref(),
-                        LOGO_TILE_SIZE,
-                    ),)),
-                open_details,
-            ));
-
-        // Column 2: Version (stacked current -> available with AccentText when actionable)
-        fn dash(value: &str) -> &str {
-            if value.is_empty() { "—" } else { value }
-        }
-        let version_cell: View = if package.installed && !package.available.is_empty() {
-            let available_text = TextBlock::new()
-                .text(format!("→ {}", package.available))
-                .font_size(12.5)
-                .font_weight(if package.actionable_update {
-                    FontWeight::SEMI_BOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .max_lines(1);
-            let available_view: View = if package.actionable_update {
-                available_text.foreground(ThemeBrush::AccentText).into()
-            } else {
-                available_text.opacity(0.75).into()
-            };
-            StackPanel::new()
-                .grid_column(2)
-                .spacing(1.0)
-                .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    TextBlock::new()
-                        .text(dash(&package.version))
-                        .font_size(11.5)
-                        .opacity(0.58)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .max_lines(1),
-                    available_view,
-                ))
-        } else {
-            let shown = if package.installed {
-                dash(&package.version)
-            } else {
-                dash(&package.available)
-            };
-            TextBlock::new()
-                .grid_column(2)
-                .text(shown)
-                .font_size(12.5)
-                .opacity(0.82)
-                .vertical_alignment(VerticalAlignment::Center)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .max_lines(1)
-                .into()
-        };
-
-        // Column 3: Source (+ subtle scope)
-        let scope_caption =
-            (!package.scope.is_empty()).then(|| t.power_store_scope_label(&package.scope));
-        let source_name = if package.store_managed {
-            t.power_store_source_store
-        } else {
-            package.key.source.as_str()
-        };
-        let source_text: View = match scope_caption {
-            Some(scope_label) => StackPanel::new()
-                .spacing(1.0)
-                .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    TextBlock::new()
-                        .text(source_name)
-                        .font_size(12.5)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .max_lines(1),
-                    TextBlock::new()
-                        .text(scope_label)
-                        .font_size(10.5)
-                        .opacity(0.58)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .max_lines(1),
-                )),
-            None => TextBlock::new()
-                .text(source_name)
-                .font_size(12.5)
-                .vertical_alignment(VerticalAlignment::Center)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .max_lines(1)
-                .into(),
-        };
-        let source_icon: View = if package.store_managed {
-            sized_icon(GLYPH_STORE, SOURCE_ICON_SIZE - 2.0)
-        } else {
-            manager_icon(package.key.manager, SOURCE_ICON_SIZE)
-        };
-        let source_cell: View = Grid::new()
-            .grid_column(3)
-            .columns([GridLength::Auto, GridLength::STAR])
-            .column_spacing(8.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((
-                StackPanel::new()
-                    .grid_column(0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((source_icon,)),
-                StackPanel::new()
-                    .grid_column(1)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((source_text,)),
-            ));
-
-        // Column 4: Primary CTA + Overflow Menu (`⋯`)
-        let row_operation = package.operation;
-        let primary_btn: Option<View> = match row_action(package) {
-            Some(RowAction::Operation(operation)) => Some({
-                // The queue state lives on the package's own row: inline ring + stage/percent
-                // while running, clock + "waiting" while queued.
-                match operation {
-                    RowOperation::Running {
-                        kind,
-                        progress,
-                        cancelling,
-                        ..
-                    } => {
-                        let label = power_store_row_label(t, kind, progress, cancelling);
-                        let ring = match progress.and_then(|p| p.percent) {
-                            Some(percent) if !cancelling => ProgressRing::new()
-                                .width(12.0)
-                                .height(12.0)
-                                .is_active(true)
-                                .is_indeterminate(false)
-                                .minimum(0.0)
-                                .maximum(100.0)
-                                .value(f64::from(percent)),
-                            _ => ProgressRing::new()
-                                .width(12.0)
-                                .height(12.0)
-                                .is_active(true)
-                                .is_indeterminate(true),
-                        };
-                        Button::new().is_enabled(false).content(
-                            StackPanel::new()
-                                .orientation(Orientation::Horizontal)
-                                .spacing(6.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .children((
-                                    ring,
-                                    TextBlock::new()
-                                        .text(label)
-                                        .font_size(12.5)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                )),
-                        )
-                    }
-                    RowOperation::Pending { .. } => Button::new().is_enabled(false).content(
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(6.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .children((
-                                sized_icon(GLYPH_CLOCK, 12.0),
-                                TextBlock::new()
-                                    .text(t.power_store_waiting)
-                                    .font_size(12.5)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                            )),
-                    ),
-                }
-            }),
-            Some(RowAction::Update) => Some(
-                Button::new()
-                    .is_enabled(context.interactive)
-                    .style(ButtonStyle::Accent)
-                    .on_click(context.message(Message::PowerStore(Action::Queue(
-                        OperationKind::Update,
-                        package.key.clone(),
-                        package.name.clone(),
-                    ))))
-                    .content(t.power_store_update),
-            ),
-            Some(RowAction::Store) => Some(
-                Button::new()
-                    .is_enabled(context.interactive)
-                    .on_click(context.message(Message::PowerStore(Action::OpenStoreUpdates)))
-                    .content(t.power_store_update_in_store),
-            ),
-            None => None,
-        };
-
-        // While an operation is queued or running the overflow menu gives way to a cancel
-        // (running) or remove-from-queue (waiting) button for this row.
-        let more_btn: View = match row_operation {
-            Some(RowOperation::Running { cancelling, id, .. }) => Button::new()
-                .width(icon_button_width(12.0, 32.0))
-                .height(32.0)
-                .style(ButtonStyle::Subtle)
-                .is_enabled(context.interactive && !cancelling)
-                .automation_name(format!(
-                    "{} · {}",
-                    t.power_store_cancel_running, package.name
-                ))
-                .on_click(context.message(Message::PowerStore(Action::CancelRunning(id))))
-                .content(sized_icon(GLYPH_CANCEL, 12.0))
-                .tooltip(t.power_store_cancel_running),
-            Some(RowOperation::Pending { id, .. }) => Button::new()
-                .automation_name(format!(
-                    "{} · {}",
-                    t.power_store_remove_pending, package.name
-                ))
-                .is_enabled(context.interactive)
-                .width(icon_button_width(12.0, 32.0))
-                .height(32.0)
-                .style(ButtonStyle::Subtle)
-                .on_click(context.message(Message::PowerStore(Action::RemovePending(id))))
-                .content(sized_icon(GLYPH_CANCEL, 12.0))
-                .tooltip(t.power_store_remove_pending),
-            None => Self::row_overflow_menu(context, package),
-        };
-
-        let actions_cell = StackPanel::new()
-            .grid_column(4)
-            .orientation(Orientation::Horizontal)
-            .spacing(6.0)
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .vertical_alignment(VerticalAlignment::Center)
-            .keyed_children(
-                primary_btn
-                    .into_iter()
-                    .map(|button| KeyedView::new("primary", button))
-                    .chain([KeyedView::new("more", more_btn)]),
-            );
-
-        let check_key = package.key.clone();
-        let radius = if is_last {
-            CornerRadius::new(0.0, 0.0, 8.0, 8.0)
-        } else {
-            CornerRadius::uniform(0.0)
-        };
-
-        let row_grid = Grid::new()
-            .columns(context.layout.columns())
-            .column_spacing(12.0)
-            .children((
-                selection_box(
-                    &package.name,
-                    package.selected,
-                    context.interactive,
-                    context.callback(move |selected| {
-                        Message::PowerStore(Action::SetSelected(check_key.clone(), selected))
-                    }),
-                    None,
-                ),
-                app_cell,
-                if context.layout.version {
-                    version_cell
-                } else {
-                    StackPanel::new().grid_column(2).into()
-                },
-                if context.layout.source {
-                    source_cell
-                } else {
-                    StackPanel::new().grid_column(3).into()
-                },
-                actions_cell,
-            ));
-
-        let mut layers: Vec<KeyedView> = vec![KeyedView::new(
-            "row-content",
-            Border::new()
-                .padding(Thickness::xy(14.0, if context.compact { 2.0 } else { 8.0 }))
-                .content(row_grid),
-        )];
-        if package.selected {
-            layers.push(KeyedView::new(
-                "selected-bar",
-                Border::new()
-                    .width(3.0)
-                    .height(28.0)
-                    .corner_radius(CornerRadius::uniform(2.0))
-                    .background(ThemeBrush::Accent)
-                    .horizontal_alignment(HorizontalAlignment::Left)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .margin(Thickness::new(3.0, 0.0, 0.0, 0.0)),
-            ));
-        }
-        if let Some(RowOperation::Running {
-            progress,
-            cancelling,
-            ..
-        }) = row_operation
-        {
-            let bar = match progress.and_then(|p| p.percent) {
-                Some(percent) if !cancelling => ProgressBar::new()
-                    .height(2.0)
-                    .minimum(0.0)
-                    .maximum(100.0)
-                    .value(f64::from(percent))
-                    .is_indeterminate(false),
-                _ => ProgressBar::new().height(2.0).is_indeterminate(true),
-            };
-            layers.push(KeyedView::new(
-                "row-progress",
-                bar.vertical_alignment(VerticalAlignment::Bottom),
-            ));
-        }
-
-        Border::new()
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::new(1.0, 0.0, 1.0, 1.0))
-            .corner_radius(radius)
-            .content(Grid::new().keyed_children(layers))
-    }
-
-    fn row_overflow_menu(context: &RowScope, package: &PackageRow) -> View {
-        let t = context.t;
-        let own = package.key.is_own_package();
-        let inspect_label = t.power_store_show_details.to_string();
-        let skip_label = format!("{} ({})", t.power_store_skip_version, package.available);
-        let ignore_label = if package.ignored {
-            t.power_store_unignore.to_string()
-        } else {
-            t.power_store_ignore.to_string()
-        };
-        let uninstall_label = format!("{}…", t.power_store_uninstall);
-        let copy_label = t.power_store_copy_id.to_string();
-
-        let mut items = vec![MenuItem::item("inspect", inspect_label.clone())];
-        if package.installed && !own && !package.store_managed {
-            if package.actionable_update && !package.available.is_empty() {
-                items.push(MenuItem::item("skip", skip_label.clone()));
-            }
-            items.push(MenuItem::item("ignore", ignore_label.clone()));
-            items.push(MenuItem::separator("sep-uninstall"));
-            items.push(MenuItem::item("uninstall", uninstall_label.clone()));
-        }
-        items.push(MenuItem::separator("sep-copy"));
-        items.push(MenuItem::item("copy", copy_label.clone()));
-
-        let key = package.key.clone();
-        let name = package.name.clone();
-        let available = package.available.clone();
-        let was_ignored = package.ignored;
-
-        Button::new()
-            .is_enabled(context.interactive)
-            .width(icon_button_width(14.0, 32.0))
-            .height(32.0)
-            .style(ButtonStyle::Subtle)
-            .automation_name(format!("{} · {}", t.power_store_more_actions, package.name))
-            .content(sized_icon(GLYPH_MORE, 14.0))
-            .menu(Menu::new(
-                items,
-                context.callback(move |picked: String| {
-                    let action = if picked == inspect_label {
-                        Action::OpenInspector(key.clone())
-                    } else if picked == skip_label {
-                        Action::SkipVersion(key.clone(), available.clone())
-                    } else if picked == ignore_label {
-                        if was_ignored {
-                            Action::Unignore(key.clone())
-                        } else {
-                            Action::Ignore(key.clone())
-                        }
-                    } else if picked == uninstall_label {
-                        Action::Queue(OperationKind::Uninstall, key.clone(), name.clone())
-                    } else {
-                        Action::CopyId(key.id.clone())
-                    };
-                    Message::PowerStore(action)
-                }),
-            ))
     }
 }
 
@@ -2119,8 +1195,14 @@ fn error_summary(error: &str) -> String {
 pub(super) fn notice_is_error(notice: &Notice) -> bool {
     matches!(
         notice,
-        Notice::ExportFailed(_)
+        Notice::HistoryReadFailed
+            | Notice::HistoryWriteFailed
+            | Notice::CacheWriteFailed
+            | Notice::ExportFailed(_)
             | Notice::ImportFailed(_)
+            | Notice::ImportSchema(_)
+            | Notice::ImportSkipped(_)
+            | Notice::PartialExport(..)
             | Notice::OperationUnavailable
             | Notice::OptionsRejected
             | Notice::RefreshFailed(_)
@@ -2129,9 +1211,27 @@ pub(super) fn notice_is_error(notice: &Notice) -> bool {
 
 pub(super) fn power_store_notice(t: &powerkit_core::locale::Strings, notice: &Notice) -> String {
     match notice {
+        Notice::HistoryReadFailed => t.power_store_history_read_failed.to_string(),
+        Notice::HistoryWriteFailed => t.power_store_history_write_failed.to_string(),
+        Notice::CacheWriteFailed => t.power_store_cache_write_failed.to_string(),
         Notice::Exported(count, path) => format!("{}: {count} · {path}", t.power_store_exported),
+        Notice::PartialExport(count, path, issues) => {
+            let sources =
+                super::store_catalogue::issue_sources(issues.iter().map(|issue| issue.manager));
+            let sources = if sources.is_empty() {
+                String::new()
+            } else {
+                format!(" · {sources}")
+            };
+            format!(
+                "{}{sources} · {} ({count}) · {path}",
+                t.power_store_export_partial, t.power_store_exported
+            )
+        }
         Notice::ExportFailed(error) => format!("{}: {error}", t.power_store_export_failed),
         Notice::Imported(count) => format!("{}: {count}", t.power_store_imported),
+        Notice::ImportSkipped(count) => format!("{} ({count})", t.power_store_import_skipped),
+        Notice::ImportSchema(version) => format!("{} ({version})", t.power_store_import_schema),
         Notice::ImportFailed(path) => format!("{}: {path}", t.power_store_import_failed),
         Notice::OptionsSaved(id) => format!("{}: {id}", t.power_store_options_saved),
         Notice::OperationUnavailable => t.power_store_operation_unavailable.to_string(),
@@ -2226,6 +1326,9 @@ pub(super) mod tests {
             selected: false,
             configured: false,
             store_managed: false,
+            removable: true,
+            ambiguous: false,
+            store_unverified: false,
             unchecked: false,
             installable: false,
             scope: String::new(),
@@ -2397,8 +1500,18 @@ pub(super) mod tests {
 
     #[test]
     fn error_notices_are_classified_separately_from_confirmations() {
+        assert!(notice_is_error(&Notice::HistoryReadFailed));
+        assert!(notice_is_error(&Notice::HistoryWriteFailed));
+        assert!(notice_is_error(&Notice::CacheWriteFailed));
         assert!(notice_is_error(&Notice::ExportFailed("disk".into())));
         assert!(notice_is_error(&Notice::ImportFailed("bad.json".into())));
+        assert!(notice_is_error(&Notice::ImportSkipped(2)));
+        assert!(notice_is_error(&Notice::ImportSchema(2)));
+        assert!(notice_is_error(&Notice::PartialExport(
+            1,
+            "a.json".into(),
+            vec![]
+        )));
         assert!(notice_is_error(&Notice::OptionsRejected));
         assert!(notice_is_error(&Notice::RefreshFailed("timeout".into())));
         assert!(!notice_is_error(&Notice::Copied("Git.Git".into())));

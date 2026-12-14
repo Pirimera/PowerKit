@@ -191,73 +191,84 @@ pub fn query_packages_with_store<'a>(
     prefs: &PowerStorePreferences,
     store_managed: &BTreeSet<PackageKey>,
 ) -> Vec<&'a PackageSummary> {
-    let needle = query.filter_text.trim().to_lowercase();
-    let mut visible: Vec<&'a PackageSummary> = packages
-        .iter()
-        .filter(|package| {
-            if !needle.is_empty() {
-                let matches_text = package.name.to_lowercase().contains(&needle)
-                    || package.key.id.to_lowercase().contains(&needle)
-                    || package.key.source.to_lowercase().contains(&needle);
-                if !matches_text {
-                    return false;
-                }
-            }
-            if !query.sources.is_empty()
-                && !query
-                    .sources
-                    .contains(&package.key.source.to_ascii_lowercase())
+    query_packages_with_availability(packages, mode, query, prefs, |key| {
+        !store_managed.contains(key)
+    })
+}
+
+/// Use the same eligibility boundary for status filtering and update groups.
+pub fn query_packages_with_availability<'a>(
+    packages: &'a [PackageSummary],
+    mode: ListMode,
+    query: &ListViewQuery,
+    prefs: &PowerStorePreferences,
+    can_manage: impl Fn(&PackageKey) -> bool,
+) -> Vec<&'a PackageSummary> {
+    let needle = PackageTextQuery::new(&query.filter_text);
+    let matching = packages.iter().filter(|package| {
+        if !needle.matches(&package.name)
+            && !needle.matches(&package.key.id)
+            && !needle.matches(&package.key.source)
+        {
+            return false;
+        }
+        if !query.sources.is_empty()
+            && !query
+                .sources
+                .contains(&package.key.source.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if mode == ListMode::Installed {
+            if query.status != StatusFilter::All
+                && query.status != package.status(&prefs.filters, !can_manage(&package.key))
             {
                 return false;
             }
-            if mode == ListMode::Installed {
-                if query.status != StatusFilter::All
-                    && query.status
-                        != package.status(&prefs.filters, store_managed.contains(&package.key))
-                {
-                    return false;
+            let effective_scope = package.scope.as_deref().or_else(|| {
+                prefs
+                    .options
+                    .get(&package.key)
+                    .and_then(|options| options.scope.as_deref())
+            });
+            let matches_scope = match query.scope {
+                ScopeFilter::All => true,
+                ScopeFilter::User => {
+                    effective_scope.is_some_and(|s| s.eq_ignore_ascii_case("user"))
                 }
-                let effective_scope = package.scope.as_deref().or_else(|| {
-                    prefs
-                        .options
-                        .get(&package.key)
-                        .and_then(|options| options.scope.as_deref())
-                });
-                let matches_scope = match query.scope {
-                    ScopeFilter::All => true,
-                    ScopeFilter::User => {
-                        effective_scope.is_some_and(|s| s.eq_ignore_ascii_case("user"))
-                    }
-                    ScopeFilter::Machine => {
-                        effective_scope.is_some_and(|s| s.eq_ignore_ascii_case("machine"))
-                    }
-                };
-                if !matches_scope {
-                    return false;
+                ScopeFilter::Machine => {
+                    effective_scope.is_some_and(|s| s.eq_ignore_ascii_case("machine"))
                 }
-            }
-            true
-        })
-        .collect();
-
-    let pin_updates = mode == ListMode::Installed && query.status == StatusFilter::All;
-    visible.sort_by(|left, right| {
-        if pin_updates {
-            let left_group = u8::from(
-                left.status(&prefs.filters, store_managed.contains(&left.key))
-                    != StatusFilter::UpdatesOnly,
-            );
-            let right_group = u8::from(
-                right.status(&prefs.filters, store_managed.contains(&right.key))
-                    != StatusFilter::UpdatesOnly,
-            );
-            let group_cmp = left_group.cmp(&right_group);
-            if group_cmp != std::cmp::Ordering::Equal {
-                return group_cmp;
+            };
+            if !matches_scope {
+                return false;
             }
         }
-        compare_packages(left, right, query.sort_by, query.sort_ascending)
+        true
     });
+
+    let pin_updates = mode == ListMode::Installed && query.status == StatusFilter::All;
+    // Decide membership once per package, not repeatedly inside the sort.
+    let mut visible = Vec::new();
+    let mut rest = Vec::new();
+    for row in matching {
+        if pin_updates
+            && row.status(&prefs.filters, !can_manage(&row.key)) != StatusFilter::UpdatesOnly
+        {
+            rest.push(row);
+        } else {
+            visible.push(row);
+        }
+    }
+    let compare = |a: &&PackageSummary, b: &&PackageSummary| {
+        compare_packages(a, b, query.sort_by, query.sort_ascending)
+    };
+    visible.sort_by(compare);
+    rest.sort_by(compare);
+    if visible.is_empty() {
+        return rest;
+    }
+    visible.extend(rest);
     visible
 }
 
@@ -267,11 +278,18 @@ fn compare_packages(
     sort_by: SortKey,
     ascending: bool,
 ) -> std::cmp::Ordering {
+    fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
+        if a.is_ascii() && b.is_ascii() {
+            a.bytes()
+                .map(|ch| ch.to_ascii_lowercase())
+                .cmp(b.bytes().map(|ch| ch.to_ascii_lowercase()))
+        } else {
+            a.to_lowercase().cmp(&b.to_lowercase())
+        }
+    }
     let tie_break = || {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.key.id.to_lowercase().cmp(&right.key.id.to_lowercase()))
+        compare_text(&left.name, &right.name)
+            .then_with(|| compare_text(&left.key.id, &right.key.id))
     };
     match sort_by {
         SortKey::Name => {
@@ -283,12 +301,8 @@ fn compare_packages(
             }
         }
         SortKey::Id => {
-            let ordering = left
-                .key
-                .id
-                .to_lowercase()
-                .cmp(&right.key.id.to_lowercase())
-                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+            let ordering = compare_text(&left.key.id, &right.key.id)
+                .then_with(|| compare_text(&left.name, &right.name));
             if ascending {
                 ordering
             } else {

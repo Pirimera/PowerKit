@@ -10,14 +10,10 @@ use std::path::{Path, PathBuf};
 const SOURCE: &str = "chocolatey";
 const MIN_MAJOR: u64 = 2;
 
-/// Installed, whether or not the manager is switched on. A switched-off manager is
-/// only located; its version is checked once it is on.
+/// Presence checks never execute a program. The adapter validates its version
+/// when the enabled manager answers a real request.
 pub fn is_available(cx: &Cx) -> bool {
-    if locate(cx).is_none() {
-        return false;
-    }
-    !cx.is_enabled(ManagerKind::Chocolatey)
-        || choco_program(cx).is_some_and(|program| version_ok(cx, &program).unwrap_or(false))
+    locate(cx).is_some()
 }
 
 /// The choco program, whether or not the manager is switched on.

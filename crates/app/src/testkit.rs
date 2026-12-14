@@ -586,6 +586,8 @@ pub struct FakeCatalog {
 }
 #[derive(Default)]
 struct FakeCatalogState {
+    database_url: Option<String>,
+    icon_requests: Vec<String>,
     installed: Vec<powerkit_core::power_store::PackageSummary>,
     list_error: Option<crate::controller::power_store::CatalogError>,
     found: Vec<powerkit_core::power_store::PackageSummary>,
@@ -594,6 +596,8 @@ struct FakeCatalogState {
     cancelled: usize,
     lists: usize,
     written: BTreeMap<std::path::PathBuf, String>,
+    deny_reads: bool,
+    deny_writes: bool,
 }
 impl FakeCatalog {
     fn state(&self) -> std::sync::MutexGuard<'_, FakeCatalogState> {
@@ -601,6 +605,12 @@ impl FakeCatalog {
     }
     pub fn set_installed(&self, packages: Vec<powerkit_core::power_store::PackageSummary>) {
         self.state().installed = packages;
+    }
+    pub fn set_database_icon(&self, location: &str) {
+        self.state().database_url = Some(location.into());
+    }
+    pub fn icon_requests(&self) -> Vec<String> {
+        self.state().icon_requests.clone()
     }
     /// Makes every later listing fail with this error.
     pub fn fail_listing(&self, error: crate::controller::power_store::CatalogError) {
@@ -623,6 +633,11 @@ impl FakeCatalog {
     /// How many times the installed list was asked for.
     pub fn list_calls(&self) -> usize {
         self.state().lists
+    }
+    pub fn deny_storage(&self, reads: bool, writes: bool) {
+        let mut state = self.state();
+        state.deny_reads = reads;
+        state.deny_writes = writes;
     }
     pub fn written(&self, path: &std::path::Path) -> Option<String> {
         self.state().written.get(path).cloned()
@@ -659,6 +674,7 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
             issues: Vec::new(),
             managers: self.manager_statuses(),
             store_managed: Default::default(),
+            store_unverified: Default::default(),
         })
     }
     fn search(
@@ -771,18 +787,47 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
             }),
         }
     }
-    fn cached_icon(&self, _: &str) -> Option<Arc<[u8]>> {
-        None
+    fn cached_icon(&self, location: &str) -> Option<Arc<[u8]>> {
+        self.state()
+            .icon_requests
+            .iter()
+            .any(|url| url == location)
+            .then(|| Arc::from(location.as_bytes()))
     }
     fn resolve_icons(
         &self,
-        _: &[powerkit_core::power_store::PackageSummary],
+        packages: &[powerkit_core::power_store::PackageSummary],
     ) -> Vec<(powerkit_core::power_store::PackageKey, String)> {
-        Vec::new()
+        let Some(url) = self.state().database_url.clone() else {
+            return Vec::new();
+        };
+        packages
+            .iter()
+            .filter(|package| package.icon.is_none())
+            .map(|package| (package.key.clone(), url.clone()))
+            .collect()
     }
-    fn fetch_icons(&self, _: &[String], _: &(dyn Fn() + Sync)) {}
+    fn fetch_icons(&self, urls: &[String], on_ready: &(dyn Fn() + Sync)) {
+        self.state().icon_requests.extend_from_slice(urls);
+        on_ready();
+    }
+    fn read_text(&self, path: &std::path::Path) -> io::Result<String> {
+        let state = self.state();
+        if state.deny_reads {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        state
+            .written
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
     fn write_text(&self, path: &std::path::Path, text: &str) -> io::Result<()> {
-        self.state().written.insert(path.to_path_buf(), text.into());
+        let mut state = self.state();
+        if state.deny_writes {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        state.written.insert(path.to_path_buf(), text.into());
         Ok(())
     }
     fn now_local_stamp(&self) -> (UtcTicks, String) {

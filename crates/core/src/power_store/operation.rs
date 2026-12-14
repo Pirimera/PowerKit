@@ -77,11 +77,33 @@ impl OperationProgress {
     }
 }
 
+/// Identity of an installed instance when the user requested the operation.
+/// A requested installer version or scope is not evidence of the installed one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledTarget {
+    pub version: String,
+    pub scope: Option<String>,
+}
+
+impl InstalledTarget {
+    pub fn from_row(package: &PackageSummary) -> Option<Self> {
+        Some(Self {
+            version: package.version.clone()?,
+            scope: package.scope.clone(),
+        })
+    }
+
+    pub fn matches(&self, package: &PackageSummary) -> bool {
+        package.version.as_ref() == Some(&self.version) && package.scope == self.scope
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedOperation {
     pub kind: OperationKind,
     pub key: PackageKey,
     pub name: String,
+    pub installed: Option<InstalledTarget>,
     pub options: InstallOptions,
 }
 
@@ -91,6 +113,8 @@ pub struct OperationQueue {
     // A stale click must never cancel the item that just took the old one's place.
     serial: u64,
     items: VecDeque<(u64, QueuedOperation)>,
+    // At most one entry per kind. Keep the earliest ID for the row action.
+    by_package: std::collections::HashMap<PackageKey, Vec<(u64, OperationKind)>>,
 }
 
 impl OperationQueue {
@@ -112,19 +136,18 @@ impl OperationQueue {
             return;
         }
         // Page and tray "Update all" can both name the same package; it runs once.
-        if self
-            .items
-            .iter()
-            .any(|(_, queued)| queued.kind == operation.kind && queued.key == operation.key)
-        {
+        let pending = self.by_package.entry(operation.key.clone()).or_default();
+        if pending.iter().any(|(_, kind)| *kind == operation.kind) {
             return;
         }
         self.serial += 1;
+        pending.push((self.serial, operation.kind));
         self.items.push_back((self.serial, operation));
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.by_package.clear();
     }
 
     pub fn pop_front(&mut self) -> Option<QueuedOperation> {
@@ -132,14 +155,26 @@ impl OperationQueue {
     }
 
     pub fn pop_with_id(&mut self) -> Option<(u64, QueuedOperation)> {
-        self.items.pop_front()
+        self.take(0)
+    }
+
+    pub fn pending_for(&self, key: &PackageKey) -> Option<(u64, OperationKind)> {
+        self.by_package.get(key)?.first().copied()
+    }
+
+    fn take(&mut self, index: usize) -> Option<(u64, QueuedOperation)> {
+        let (id, operation) = self.items.remove(index)?;
+        if let Some(pending) = self.by_package.get_mut(&operation.key) {
+            pending.retain(|(serial, _)| *serial != id);
+            if pending.is_empty() {
+                self.by_package.remove(&operation.key);
+            }
+        }
+        Some((id, operation))
     }
 
     pub fn remove_at(&mut self, index: usize) -> Option<QueuedOperation> {
-        if index >= self.items.len() {
-            return None;
-        }
-        self.items.remove(index).map(|(_, operation)| operation)
+        self.take(index).map(|(_, operation)| operation)
     }
 
     pub fn remove_id(&mut self, id: u64) -> Option<QueuedOperation> {

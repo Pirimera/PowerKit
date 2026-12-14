@@ -18,13 +18,16 @@ impl Session {
             prefs,
             selected.contains(&package.key),
             self.store_managed.contains(&package.key),
-            package
-                .icon
-                .as_deref()
-                .and_then(|location| self.catalog.cached_icon(location)),
+            self.package_icon(package),
         );
-        row.operation = self.row_operation(&package.key);
-        row.installable = discover && self.eligible(OperationKind::Install, package, prefs);
+        let caps = self.capabilities(package, prefs);
+        row.operation = caps.operation;
+        row.ambiguous = self.installed_index.ambiguous(&package.key);
+        row.store_unverified = self.store_unverified.contains(&package.key);
+        row.actionable_update = caps.update;
+        row.removable = caps.remove;
+        row.unchecked |= !caps.managed;
+        row.installable = discover && caps.install;
         row
     }
 
@@ -36,34 +39,34 @@ impl Session {
             .iter()
             .map(|pkg| self.package_row(pkg, prefs, false))
             .collect();
-        let visible_updatable_count = filtered
+        let visible_updatable_count = packages
             .iter()
-            .filter(|pkg| self.eligible(OperationKind::Update, pkg, prefs))
+            .filter(|row| row.actionable_update && row.operation.is_none())
             .count();
-        let selected: Vec<_> = filtered
-            .into_iter()
-            .filter(|pkg| self.selected.contains(&pkg.key))
-            .collect();
         let selected_count = self.selected.len();
-        let selected_visible_count = selected.len();
+        let selected = packages.iter().filter(|row| row.selected);
+        let selected_visible_count = selected.clone().count();
         let selected_updatable_count = selected
-            .iter()
-            .filter(|pkg| self.eligible(OperationKind::Update, pkg, prefs))
+            .clone()
+            .filter(|row| row.actionable_update && row.operation.is_none())
             .count();
-        let selected_removable_count = selected
-            .iter()
-            .filter(|pkg| self.eligible(OperationKind::Uninstall, pkg, prefs))
-            .count();
+        let selected_removable_count = selected.clone().filter(|row| row.removable).count();
         let selected_ignorable_count = selected
-            .iter()
-            .filter(|pkg| self.ignorable(pkg, prefs))
+            .filter(|row| row.removable && !row.ignored)
             .count()
             .min(Self::remaining_ignores(prefs));
-        let all_visible_selected = !packages.is_empty() && selected_visible_count == packages.len();
+        let all_visible_selected =
+            selected_visible_count > 0 && packages.iter().all(|row| row.selected || row.ambiguous);
+        // Keep the search model when hidden, but materialize only visible rows.
+        let discover_open = self.discover_open();
         let discover_packages: Vec<_> = self
             .discover_packages
             .iter()
-            .take(MAX_VISIBLE_PACKAGES)
+            .take(if discover_open {
+                MAX_VISIBLE_PACKAGES
+            } else {
+                0
+            })
             .map(|pkg| self.package_row(pkg, prefs, true))
             .collect();
         let discover_selected_count = discover_packages
@@ -98,12 +101,16 @@ impl Session {
         Snapshot {
             status: self.installed_status.clone(),
             installed_issues: self.installed_issues.clone(),
-            discover_open: self.discover_open(),
+            discover_open,
             discover_count: self.discover_packages.len(),
             discover_packages: discover_packages.into(),
             discover_selected_count,
             discover_status: self.discover_status.clone(),
-            discover_descriptions: self.discover_descriptions.clone(),
+            discover_descriptions: if discover_open {
+                self.discover_descriptions.clone()
+            } else {
+                BTreeMap::new()
+            },
             discover_issues: self.discover_issues.clone(),
             discover_query: self.discover_query.clone(),
             discover_source: self.discover_source.clone(),
@@ -140,15 +147,16 @@ impl Session {
                 last: self.last.clone(),
             },
             check: UpdateCheck {
-                count: self.update_count(&prefs.filters),
-                checking: self.checking,
+                count: self.update_count(prefs),
+                checking: self.checking(),
                 last_checked: self.last_checked.clone(),
                 age: self.check_age,
             },
             drawer,
-            history,
+            history: history.into(),
+            history_head: self.history_head,
             retry_checking: self.retry_lookup.is_some(),
-            import: self.import.clone(),
+            import: self.import_preview(prefs),
             notice: self.notice.clone(),
             problem: self.problems.front().cloned(),
             focus_problem: self.focus_problem.clone(),
@@ -186,9 +194,9 @@ impl Session {
         prefs: &PowerStorePreferences,
     ) -> InspectorView {
         let found = self
-            .installed_packages
-            .iter()
-            .find(|package| &package.key == key)
+            .installed_index
+            .get(key)
+            .and_then(|index| self.installed_packages.get(index))
             .or_else(|| {
                 self.discover_packages
                     .iter()
@@ -237,6 +245,9 @@ impl Session {
             installed,
             installable: found
                 .is_some_and(|package| self.eligible(OperationKind::Install, package, prefs)),
+            removable: found
+                .is_some_and(|package| self.eligible(OperationKind::Uninstall, package, prefs)),
+            store_unverified: self.store_unverified.contains(key),
             store_managed: self.store_managed.contains(key),
             operation: self.row_operation(key),
             ignored: prefs.filters.is_ignored(key),

@@ -6,7 +6,8 @@ use powerkit_core::power_store::{
     ProgressStage, QueuedOperation, parse_npm_list_json, parse_npm_outdated_json,
     parse_npm_search_json, version_looks_newer,
 };
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 const SOURCE: &str = "npm";
 
@@ -20,22 +21,35 @@ pub fn locate(cx: &Cx) -> Option<PathBuf> {
     cx.locate_program(ManagerKind::Npm, || cx.find("npm"))
 }
 
+/// npm sets code 1 when it finds outdated packages. This exception is
+/// local to the outdated query and requires a nonempty, well-formed answer.
+fn outdated(cx: &Cx, program: &Path) -> Result<BTreeMap<String, String>, CatalogError> {
+    let result = cx.query(program, &["outdated", "-g", "--json"])?;
+    let rows = parse_npm_outdated_json(&result.stdout);
+    match (result.code, rows) {
+        (Some(0), Some(rows)) => Ok(rows.into_iter().collect()),
+        (Some(1), Some(rows)) if !rows.is_empty() => Ok(rows.into_iter().collect()),
+        (Some(0), None) => Err(CatalogError::Failed(
+            "invalid JSON from npm outdated".into(),
+        )),
+        _ => Err(result.failure(program)),
+    }
+}
+
 pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogError> {
     let Some(program) = npm_program(cx) else {
         return Ok(None);
     };
     let listed = cx.run_output(&program, &["list", "-g", "--depth=0", "--json"])?;
-    let outdated = cx.update_output(
-        ManagerKind::Npm,
-        cx.run_output(&program, &["outdated", "-g", "--json"]),
-    );
-    let updates = parse_npm_outdated_json(outdated.as_deref().unwrap_or_default());
+    let installed = parse_npm_list_json(&listed)
+        .ok_or_else(|| CatalogError::Failed("invalid JSON from npm list".into()))?;
+    let updates = cx.update_output(ManagerKind::Npm, outdated(cx, &program));
     let mut packages = Vec::new();
-    for (id, version) in parse_npm_list_json(&listed) {
+    for (id, version) in installed {
         let latest = updates
-            .iter()
-            .find(|(name, _)| name == &id)
-            .map(|(_, latest)| latest.clone());
+            .as_ref()
+            .and_then(|updates| updates.get(&id))
+            .cloned();
         let update_available = latest
             .as_deref()
             .is_some_and(|latest| version_looks_newer(latest, &version));
@@ -44,7 +58,7 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
             name: id,
             version: Some(version.clone()),
             // A completed check with no newer release confirms the installed version.
-            available_version: latest.or_else(|| outdated.as_ref().map(|_| version)),
+            available_version: latest.or_else(|| updates.as_ref().map(|_| version)),
             update_available,
             scope: Some("user".into()),
             install_date: None,
@@ -68,6 +82,7 @@ pub fn search(cx: &Cx, query: &str) -> Result<Option<Vec<PackageSummary>>, Catal
         &["search", trimmed, "--json", "--searchlimit", "50"],
     )?;
     let packages = parse_npm_search_json(&text)
+        .ok_or_else(|| CatalogError::Failed("invalid JSON from npm search".into()))?
         .into_iter()
         .take(200)
         .map(|(id, version, _)| PackageSummary {

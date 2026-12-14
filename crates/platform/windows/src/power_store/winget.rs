@@ -186,6 +186,7 @@ fn normalize_scope(raw: &str) -> Option<String> {
 fn catalog_package_summary(
     package: &CatalogPackage,
     registry: Option<&RegistryIndex>,
+    verify_target: bool,
 ) -> Result<PackageSummary, ManagerError> {
     // Some ARP / framework rows throw on Name or version accessors (for example a
     // stale Windows App Runtime identity). Keep Id hard and soft-fail the rest.
@@ -258,6 +259,11 @@ fn catalog_package_summary(
                 }
             }
             let meta = index.lookup(&codes, &name, location.as_deref());
+            if verify_target && winget_scope.is_none() && meta.conflicting_scopes {
+                return Err(ManagerError::Operation(format!(
+                    "ambiguous installation scope for {id}"
+                )));
+            }
             (
                 winget_scope.or(meta.scope),
                 meta.install_date,
@@ -318,7 +324,7 @@ fn read_matches(
         let Ok(package) = entry.CatalogPackage() else {
             continue;
         };
-        if let Ok(summary) = catalog_package_summary(&package, registry) {
+        if let Ok(summary) = catalog_package_summary(&package, registry, false) {
             packages.push(summary);
         }
     }
@@ -470,11 +476,11 @@ impl WinGetSource {
         Ok(connect.PackageCatalog()?)
     }
 
-    fn find_package(
+    fn find_matches(
         &self,
         catalog: &PackageCatalog,
         package_id: &str,
-    ) -> Result<CatalogPackage, ManagerError> {
+    ) -> Result<windows_collections::IVectorView<MatchResult>, ManagerError> {
         let find_options = create_instance::<FindPackagesOptions>(&FIND_PACKAGES_OPTIONS)?;
         let filter = create_instance::<PackageMatchFilter>(&PACKAGE_MATCH_FILTER)?;
         filter.SetField(PackageMatchField::Id)?;
@@ -494,7 +500,47 @@ impl WinGetSource {
                 "package not found: {package_id}"
             )));
         }
+        Ok(matches)
+    }
+
+    fn find_package(
+        &self,
+        catalog: &PackageCatalog,
+        package_id: &str,
+    ) -> Result<CatalogPackage, ManagerError> {
+        let matches = self.find_matches(catalog, package_id)?;
+        if matches.Size()? != 1 {
+            return Err(ManagerError::Operation(format!(
+                "ambiguous package ID: {package_id}"
+            )));
+        }
         Ok(matches.GetAt(0)?.CatalogPackage()?)
+    }
+
+    /// Read scope using exactly the same WinGet and ARP metadata as the list.
+    /// Refuse stale or ambiguous matches before calling a mutating COM method.
+    fn installed_target(
+        &self,
+        operation: &QueuedOperation,
+    ) -> Result<CatalogPackage, ManagerError> {
+        let matches = self.find_matches(&self.installed_catalog()?, &operation.key.id)?;
+        let registry = RegistryIndex::collect();
+        let mut candidates = Vec::new();
+        for index in 0..matches.Size()? {
+            let package = matches.GetAt(index)?.CatalogPackage()?;
+            candidates.push(catalog_package_summary(&package, Some(&registry), true)?);
+        }
+        let index = match_installed(operation, &candidates)?;
+        let row = &candidates[index];
+        let (managed, unverified) =
+            super::store_managed::store_managed_keys(std::slice::from_ref(row));
+        if !managed.is_empty() || !unverified.is_empty() {
+            return Err(ManagerError::Operation(format!(
+                "cannot verify a non-Store installation of {}",
+                row.key.id
+            )));
+        }
+        Ok(matches.GetAt(index as u32)?.CatalogPackage()?)
     }
 
     /// Runs one operation to completion. `cancel` is polled on this thread; `report`
@@ -505,28 +551,39 @@ impl WinGetSource {
         cancel: &AtomicBool,
         report: fn(OperationProgress),
     ) -> Result<(), ManagerError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ManagerError::Cancelled);
+        }
         let id = operation.key.id.as_str();
         match operation.kind {
             OperationKind::Install => {
                 let source = remote_source_name(&operation.key.source);
                 let package = self.find_package(&self.remote_catalog(source)?, id)?;
                 let options = install_options(&package, &operation.options)?;
-                let async_op = self.manager.InstallPackageAsync(&package, &options)?;
+                let async_op = start_unless_cancelled(cancel.load(Ordering::Acquire), || {
+                    Ok(self.manager.InstallPackageAsync(&package, &options)?)
+                })?;
                 let result = await_install(&async_op, cancel, report)?;
                 check_install_status(result.Status()?, "install")
             }
             OperationKind::Update => {
                 // Upgrade needs the installed version, so resolve through the local catalog.
-                let package = self.find_package(&self.installed_catalog()?, id)?;
+                let package = self.installed_target(operation)?;
                 let options = install_options(&package, &operation.options)?;
-                let async_op = self.manager.UpgradePackageAsync(&package, &options)?;
+                let async_op = start_unless_cancelled(cancel.load(Ordering::Acquire), || {
+                    Ok(self.manager.UpgradePackageAsync(&package, &options)?)
+                })?;
                 let result = await_install(&async_op, cancel, report)?;
                 check_install_status(result.Status()?, "upgrade")
             }
             OperationKind::Uninstall => {
-                let package = self.find_package(&self.installed_catalog()?, id)?;
+                let package = self.installed_target(operation)?;
                 let options = create_instance::<UninstallOptions>(&UNINSTALL_OPTIONS)?;
-                match operation.options.scope.as_deref() {
+                match operation
+                    .installed
+                    .as_ref()
+                    .and_then(|installed| installed.scope.as_deref())
+                {
                     Some("user") => {
                         options.SetPackageUninstallScope(PackageUninstallScope::User)?
                     }
@@ -535,7 +592,9 @@ impl WinGetSource {
                     }
                     _ => {}
                 }
-                let async_op = self.manager.UninstallPackageAsync(&package, &options)?;
+                let async_op = start_unless_cancelled(cancel.load(Ordering::Acquire), || {
+                    Ok(self.manager.UninstallPackageAsync(&package, &options)?)
+                })?;
                 async_op.SetProgress(&AsyncOperationProgressHandler::new(
                     move |_, progress: Ref<UninstallProgress>| {
                         report(uninstall_progress(&progress));
@@ -586,6 +645,42 @@ impl WinGetSource {
             license_url: text(metadata.LicenseUrl()),
         })
     }
+}
+
+pub(super) fn start_unless_cancelled<T>(
+    cancelled: bool,
+    start: impl FnOnce() -> Result<T, ManagerError>,
+) -> Result<T, ManagerError> {
+    if cancelled {
+        return Err(ManagerError::Cancelled);
+    }
+    start()
+}
+
+/// A single exact match can be selected even when a different catalog
+/// reports the same ID. Never let enumeration order choose an installation.
+fn match_installed(
+    operation: &QueuedOperation,
+    rows: &[PackageSummary],
+) -> Result<usize, ManagerError> {
+    let mut matching = rows.iter().enumerate().filter(|(_, row)| {
+        row.key == operation.key
+            && !row.key.is_own_package()
+            && operation
+                .installed
+                .as_ref()
+                .is_some_and(|installed| installed.matches(row))
+    });
+    if let Some((index, row)) = matching.next()
+        && matching.next().is_none()
+        && (operation.kind != OperationKind::Update || row.update_available)
+    {
+        return Ok(index);
+    }
+    Err(ManagerError::Operation(format!(
+        "installed package changed, unavailable or ambiguous: {} ({})",
+        operation.key.id, operation.key.source
+    )))
 }
 
 /// Install/upgrade options from the stored per-package choices. Agreements are
@@ -719,6 +814,67 @@ fn uninstall_progress(progress: &UninstallProgress) -> OperationProgress {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn an_installed_action_requires_a_unique_matching_source_version_and_scope() {
+        let row = PackageSummary {
+            key: PackageKey::new(ManagerKind::WinGet, "winget", "Sample"),
+            name: "Sample".into(),
+            version: Some("1.0".into()),
+            scope: Some("user".into()),
+            available_version: Some("2.0".into()),
+            update_available: true,
+            icon: None,
+            install_date: None,
+            updated_at: None,
+        };
+        let mut op = QueuedOperation {
+            kind: OperationKind::Uninstall,
+            name: row.name.clone(),
+            key: row.key.clone(),
+            installed: powerkit_core::power_store::InstalledTarget::from_row(&row),
+            options: PackageOptions::default(),
+        };
+        let mut other = row.clone();
+        other.key.source = "msstore".into();
+        assert_eq!(
+            match_installed(&op, &[row.clone(), other.clone()]).unwrap(),
+            0
+        );
+        assert_eq!(
+            match_installed(&op, &[other.clone(), row.clone()]).unwrap(),
+            1
+        );
+        assert!(match_installed(&op, &[other]).is_err());
+        assert!(match_installed(&op, &[row.clone(), row.clone()]).is_err());
+        let mut changed = row.clone();
+        changed.scope = Some("machine".into());
+        assert!(match_installed(&op, &[changed]).is_err());
+        let mut changed = row.clone();
+        changed.version = Some("1.1".into());
+        assert!(match_installed(&op, &[changed]).is_err());
+        op.kind = OperationKind::Update;
+        let mut current = row.clone();
+        current.update_available = false;
+        assert!(match_installed(&op, &[current]).is_err());
+        op.installed = None;
+        assert!(match_installed(&op, &[row]).is_err());
+    }
+
+    #[test]
+    fn cancellation_during_lookup_prevents_starting_the_installer() {
+        let cancel = AtomicBool::new(false);
+        let mut starts = 0;
+        for cancelled in [false, true] {
+            cancel.store(cancelled, Ordering::Release);
+            let result = start_unless_cancelled(cancel.load(Ordering::Acquire), || {
+                starts += 1;
+                Ok(())
+            });
+            assert_eq!(matches!(result, Err(ManagerError::Cancelled)), cancelled);
+        }
+        assert_eq!(starts, 1);
+    }
 
     fn stage_winmd_beside_test_exe() {
         let exe = std::env::current_exe().expect("current test exe");

@@ -100,16 +100,28 @@ fn sources(store: &Snapshot) -> Vec<&'static str> {
     ids
 }
 
-/// Manager jobs prefix diagnostics with their source. Only display recognized
-/// IDs here. The complete message belongs in the history drawer.
-pub(super) fn issue_sources(issues: &[String]) -> String {
-    issues
-        .iter()
-        .filter_map(|issue| issue.split_once(": "))
-        .filter_map(|(id, _)| ManagerKind::parse(id))
-        .map(ManagerKind::as_str)
-        .collect::<Vec<_>>()
-        .join(", ")
+/// Manager identity comes from the job that failed. Do not interpret
+/// diagnostic text as a source name.
+pub(super) fn issue_sources(managers: impl IntoIterator<Item = ManagerKind>) -> String {
+    let mut ids = Vec::new();
+    for manager in managers {
+        if !ids.contains(&manager.as_str()) {
+            ids.push(manager.as_str());
+        }
+    }
+    ids.join(", ")
+}
+
+pub(super) fn partial_summary(
+    t: &Strings,
+    managers: impl IntoIterator<Item = ManagerKind>,
+) -> String {
+    let sources = issue_sources(managers);
+    if sources.is_empty() {
+        t.power_store_partial_failure.to_owned()
+    } else {
+        format!("{} · {sources}", t.power_store_partial_failure)
+    }
 }
 
 fn panel_columns(width: f64, expanded: bool, rtl: bool) -> [GridLength; 2] {
@@ -640,12 +652,8 @@ impl Shell {
                 .tooltip(summary),
         )];
         if partial {
-            let sources = issue_sources(&store.discover_issues);
-            let warning = if sources.is_empty() {
-                t.power_store_partial_failure.to_owned()
-            } else {
-                format!("{} · {sources}", t.power_store_partial_failure)
-            };
+            let warning =
+                partial_summary(t, store.discover_issues.iter().map(|issue| issue.manager));
             labels.push(KeyedView::new(
                 "partial",
                 TextBlock::new()
@@ -825,13 +833,17 @@ mod tests {
     }
 
     #[test]
-    fn partial_result_summary_contains_only_recognized_manager_ids() {
+    fn partial_result_summary_uses_manager_ids_without_interpreting_diagnostics() {
+        use powerkit_app::controller::power_store::ManagerIssue;
         let issues = [
-            "pip: detailed error\nmore output".to_owned(),
-            "unrecognized: more detail".to_owned(),
-            "winget: unavailable".to_owned(),
+            ManagerIssue::new(ManagerKind::Pip, "npm: detailed error\nmore output"),
+            ManagerIssue::new(ManagerKind::WinGet, "unavailable"),
+            ManagerIssue::new(ManagerKind::Pip, "second error"),
         ];
-        assert_eq!(issue_sources(&issues), "pip, winget");
+        assert_eq!(
+            issue_sources(issues.iter().map(|issue| issue.manager)),
+            "pip, winget"
+        );
     }
 
     #[test]

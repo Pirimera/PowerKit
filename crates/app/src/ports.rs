@@ -203,6 +203,18 @@ pub trait PackageCatalog: Send + Sync {
         query: &str,
         source: Option<&str>,
     ) -> Result<crate::controller::power_store::managers::SearchList, CatalogError>;
+    /// Discovery may supersede its read without affecting independent install retries.
+    fn search_current(
+        &self,
+        query: &str,
+        source: Option<&str>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::controller::power_store::managers::SearchList, CatalogError> {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CatalogError::Cancelled);
+        }
+        self.search(query, source)
+    }
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError>;
     /// Where a manager's program is and which version it reports.
     fn probe_manager(&self, kind: ManagerKind) -> ManagerProbe;
@@ -215,6 +227,21 @@ pub trait PackageCatalog: Send + Sync {
     fn resolve_icons(&self, packages: &[PackageSummary]) -> Vec<(PackageKey, String)>;
     /// Downloads and decodes logos, calling `on_ready` as each one finishes.
     fn fetch_icons(&self, locations: &[String], on_ready: &(dyn Fn() + Sync));
+    /// A superseded request must not start any more queued downloads.
+    fn fetch_current_icons(
+        &self,
+        locations: &[String],
+        cancelled: &std::sync::atomic::AtomicBool,
+        on_ready: &(dyn Fn() + Sync),
+    ) {
+        if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            self.fetch_icons(locations, on_ready);
+        }
+    }
+    /// Reads a UTF-8 document on a PowerStore worker.
+    fn read_text(&self, path: &Path) -> io::Result<String> {
+        std::fs::read_to_string(path)
+    }
     /// Replaces a file as a whole; a failure leaves the previous file intact.
     fn write_text(&self, path: &Path, text: &str) -> io::Result<()>;
     /// One clock reading as a UTC instant and as local text for history and cache.

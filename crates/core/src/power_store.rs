@@ -19,6 +19,7 @@ mod package;
 mod parsers;
 mod preferences;
 mod relative_time;
+mod search;
 #[cfg(test)]
 mod tests;
 
@@ -35,3 +36,4 @@ pub use package::*;
 pub use parsers::*;
 pub use preferences::*;
 pub use relative_time::*;
+pub use search::*;

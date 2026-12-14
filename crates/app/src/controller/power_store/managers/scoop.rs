@@ -3,8 +3,8 @@ use super::{Cancel, Cx};
 use crate::controller::power_store::CatalogError;
 use powerkit_core::power_store::{
     ManagerKind, OperationKind, OperationProgress, PackageDetails, PackageKey, PackageSummary,
-    ProgressStage, QueuedOperation, SCOOP_SOURCE, parse_scoop_export, scoop_package_id,
-    split_scoop_id, version_looks_newer,
+    PackageTextQuery, ProgressStage, QueuedOperation, SCOOP_SOURCE, parse_scoop_export,
+    scoop_package_id, split_scoop_id, version_looks_newer,
 };
 use std::path::{Path, PathBuf};
 
@@ -33,7 +33,7 @@ pub fn search(cx: &Cx, query: &str) -> Result<Option<Vec<PackageSummary>>, Catal
     if scoop_program(cx).is_none() {
         return Ok(None);
     }
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = PackageTextQuery::new(query);
     if needle.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -45,6 +45,7 @@ pub fn search(cx: &Cx, query: &str) -> Result<Option<Vec<PackageSummary>>, Catal
         return Ok(Some(packages));
     };
     for entry in bucket_dirs.flatten() {
+        cx.check_search()?;
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
@@ -54,6 +55,7 @@ pub fn search(cx: &Cx, query: &str) -> Result<Option<Vec<PackageSummary>>, Catal
             continue;
         };
         for file in files.flatten() {
+            cx.check_search()?;
             let path = file.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
@@ -66,9 +68,7 @@ pub fn search(cx: &Cx, query: &str) -> Result<Option<Vec<PackageSummary>>, Catal
             let manifest = parse_manifest(&text);
             let description = manifest_field(&manifest, "description").unwrap_or_default();
             let version = manifest_field(&manifest, "version");
-            let name_match = stem.to_ascii_lowercase().contains(&needle);
-            let desc_match = description.to_ascii_lowercase().contains(&needle);
-            if !name_match && !desc_match {
+            if !needle.matches(stem) && !needle.matches(&description) {
                 continue;
             }
             packages.push(PackageSummary {

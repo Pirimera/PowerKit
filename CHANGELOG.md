@@ -5,6 +5,21 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- PowerStore rechecks the installed version and scope before removal. If a
+  queued package changes, its old approval expires. Ambiguous WinGet matches
+  and MSIX packages whose Store ownership is unknown are blocked.
+- Older update checks can no longer overwrite a newer package list. PowerStore
+  recognizes npm updates reported with exit code 1 and leaves npm and pip
+  packages unchecked when comparison data is unreadable.
+- PowerStore import shows blocked packages and keeps requested options intact
+  when saved preferences are full. Export warns when a manager reports a
+  problem. History and package-list save errors are reported separately.
+- PowerStore matches Turkish letter pairs and Arabic names without vowel
+  marks in the installed list and history. Repeated attempts have separate
+  output controls even when the same error happens in the same minute.
+- PowerStore cancels superseded catalogue searches and skips rebuilding
+  results in a closed panel. Turning off database logos keeps local and
+  WinGet logos available.
 - Empty PowerStore checkboxes no longer show a stray dash in the source
   filter or package lists. A dash in the header indicates a partial selection.
 - PowerStore opens details from package names and the overflow menu. Operations

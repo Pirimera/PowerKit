@@ -38,6 +38,9 @@ impl Session {
             OpResult::Failed(error) => (HistoryOutcome::Failed, error.clone()),
         };
         let succeeded = result == OpResult::Succeeded;
+        // The sequence survives clearing. Merging older saved entries or
+        // evicting the oldest record never changes a visible attempt's ID.
+        self.history_head += 1;
         self.history.push(HistoryEntry {
             time: self.catalog.now_local_stamp().1,
             kind: operation.kind,
@@ -54,6 +57,7 @@ impl Session {
         }
         self.save_history();
         if succeeded {
+            self.invalidate_inventory();
             match operation.kind {
                 OperationKind::Update => {
                     if let Some(updates) = &mut self.updates {
@@ -115,10 +119,11 @@ impl Session {
             };
             // A refresh can transfer a row to Store management or remove it
             // while an earlier operation runs.
+            // An ambiguous key is rejected by is_removable on every path.
             let installed = self
-                .installed_packages
-                .iter()
-                .find(|row| row.key == operation.key);
+                .installed_index
+                .get(&operation.key)
+                .and_then(|index| self.installed_packages.get(index));
             let eligible = match operation.kind {
                 OperationKind::Install => {
                     installed.is_none()
@@ -128,6 +133,24 @@ impl Session {
                 kind => installed.is_some_and(|row| self.eligible(kind, row, prefs)),
             };
             if eligible {
+                if let Some(row) = installed
+                    && !operation
+                        .installed
+                        .as_ref()
+                        .is_some_and(|target| target.matches(row))
+                {
+                    // The approval belongs to the previous installation. Offer a
+                    // fresh removal review without replacing another open dialog.
+                    if operation.kind == OperationKind::Uninstall
+                        && self.confirmation.is_none()
+                        && self.retry_lookup.is_none()
+                    {
+                        self.request_operation(operation.kind, &operation.key, prefs);
+                    } else {
+                        self.notice = Some(Notice::OperationUnavailable);
+                    }
+                    continue;
+                }
                 self.running_id = id;
                 break operation;
             }

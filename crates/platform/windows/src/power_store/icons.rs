@@ -8,7 +8,7 @@ use super::super::wide;
 use powerkit_core::power_store::PackageSummary;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
@@ -122,23 +122,27 @@ pub fn prefetch_local(packages: &[PackageSummary]) {
 
 /// Downloads every not-yet-cached HTTP(S) icon with a few parallel workers and calls
 /// `on_ready` after each logo becomes available. Worker thread only; returns when done.
-pub fn prefetch_remote(locations: &[String], on_ready: &(dyn Fn() + Sync)) {
-    let pending = claim(
-        locations
-            .iter()
-            .map(String::as_str)
-            .filter(|location| is_http_url(location)),
-    );
-    if pending.is_empty() {
+pub fn prefetch_remote(locations: &[String], cancelled: &AtomicBool, on_ready: &(dyn Fn() + Sync)) {
+    if locations.is_empty() || cancelled.load(Ordering::Acquire) {
         return;
     }
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..DOWNLOAD_WORKERS.min(pending.len()) {
+        for _ in 0..DOWNLOAD_WORKERS.min(locations.len()) {
             scope.spawn(|| {
                 // Each worker owns its COM apartment and WIC factory.
                 let encoder = PngEncoder::new();
-                while let Some(location) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some(location) = locations.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // Claim only when ready to fetch. Otherwise a superseded batch
+                    // could leave every remaining URL marked Loading indefinitely.
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !is_http_url(location)
+                        || claim(std::iter::once(location.as_str())).is_empty()
+                    {
+                        continue;
+                    }
                     let png = encoder
                         .as_ref()
                         .and_then(|encoder| resolve_remote(encoder, location));

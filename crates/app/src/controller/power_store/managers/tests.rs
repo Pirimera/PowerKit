@@ -1,7 +1,7 @@
 //! The fan-out and the adapters over a fake programs port: no program is
 //! started, so these run the same on every platform.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Programs that exist only as names, with canned output per first argument.
 #[derive(Default)]
@@ -9,6 +9,7 @@ struct FakePrograms {
     installed: Vec<&'static str>,
     /// (program, first argument) → standard output.
     output: Vec<((&'static str, &'static str), &'static str)>,
+    exit_codes: BTreeMap<&'static str, i32>,
     runs: Mutex<Vec<(String, Vec<String>, bool)>>,
 }
 impl FakePrograms {
@@ -28,22 +29,30 @@ impl Programs for Arc<FakePrograms> {
         &self,
         program: &Path,
         args: &[&str],
-        cancel: Option<&Cancel>,
-    ) -> Result<String, CatalogError> {
+        run: ProgramRun<'_>,
+    ) -> Result<ProgramOutput, CatalogError> {
         let name = program.display().to_string();
         self.runs.lock().unwrap().push((
             name.clone(),
             args.iter().map(|arg| arg.to_string()).collect(),
-            cancel.is_some(),
+            matches!(run, ProgramRun::Operation(_)),
         ));
-        if cancel.is_some_and(Cancel::is_cancelled) {
+        if run.is_cancelled() {
             return Err(CatalogError::Cancelled);
         }
-        let first = args.first().copied().unwrap_or_default();
+        let first = if args.contains(&"--outdated") {
+            "--outdated"
+        } else {
+            args.first().copied().unwrap_or_default()
+        };
         self.output
             .iter()
             .find(|((program, arg), _)| *program == name && *arg == first)
-            .map(|(_, text)| text.to_string())
+            .map(|(_, text)| ProgramOutput {
+                code: Some(self.exit_codes.get(first).copied().unwrap_or(0)),
+                stdout: text.to_string(),
+                stderr: String::new(),
+            })
             .ok_or_else(|| CatalogError::Failed(format!("{name} {first} failed")))
     }
 }
@@ -77,6 +86,7 @@ impl NativePackages for Arc<FakeNative> {
         &self,
         query: &str,
         source: Option<&str>,
+        _: &AtomicBool,
     ) -> Result<Vec<PackageSummary>, CatalogError> {
         self.calls
             .lock()
@@ -98,13 +108,17 @@ impl NativePackages for Arc<FakeNative> {
             ManagerPresence::Missing
         }
     }
-    fn after_listing(&self, packages: &[PackageSummary]) -> BTreeSet<PackageKey> {
+    fn after_listing(
+        &self,
+        packages: &[PackageSummary],
+    ) -> (BTreeSet<PackageKey>, BTreeSet<PackageKey>) {
         // The first row plays the part of a store-delivered package.
-        packages
+        let managed = packages
             .first()
             .map(|row| row.key.clone())
             .into_iter()
-            .collect()
+            .collect();
+        (managed, BTreeSet::new())
     }
 }
 
@@ -161,7 +175,7 @@ fn answers_keep_input_order_and_a_panic_stays_with_its_manager() {
         (ManagerKind::Pip, job(|| panic!("synthetic adapter panic"))),
         (ManagerKind::Cargo, job(|| Ok(None))),
     ];
-    let answers = gather(jobs);
+    let answers = QuerySlots::default().gather(jobs, None);
     let kinds: Vec<ManagerKind> = answers.iter().map(|(kind, _)| *kind).collect();
     assert_eq!(
         kinds,
@@ -170,6 +184,81 @@ fn answers_keep_input_order_and_a_panic_stays_with_its_manager() {
     assert!(matches!(&answers[0].1, Ok(Some(rows)) if rows.is_empty()));
     assert!(answers[1].1.is_err());
     assert!(matches!(answers[2].1, Ok(None)));
+}
+
+#[test]
+fn a_superseded_manager_read_never_starts_or_blocks_other_managers() {
+    let slots = QuerySlots::default();
+    let busy = slots.acquire(ManagerKind::Npm, None).unwrap();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let jobs = vec![
+            (
+                ManagerKind::Npm,
+                job(|| panic!("superseded npm read started")),
+            ),
+            (
+                ManagerKind::Pip,
+                job(|| {
+                    cancelled.store(true, Ordering::Release);
+                    Ok(Some(Vec::new()))
+                }),
+            ),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slots = &slots;
+        let cancelled = &cancelled;
+        scope.spawn(move || {
+            let _ = tx.send(slots.gather(jobs, Some(cancelled)));
+        });
+        let answers = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(busy);
+        let answers = answers.unwrap();
+        assert!(matches!(answers[0].1, Err(CatalogError::Cancelled)));
+        assert!(matches!(answers[1].1, Ok(Some(_))));
+        assert!(slots.acquire(ManagerKind::Npm, None).is_ok());
+    });
+}
+
+#[test]
+fn cancelled_discovery_does_not_start_native_or_cli_commands() {
+    let (catalog, programs, native) = managers(npm(), FakeNative::default());
+    assert_eq!(
+        catalog.search_current("query", None, &AtomicBool::new(true)),
+        Err(CatalogError::Cancelled)
+    );
+    assert!(programs.ran().is_empty());
+    assert!(native.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn chocolatey_is_located_without_probing_and_version_checked_once_per_listing() {
+    let programs = FakePrograms {
+        installed: vec!["choco"],
+        output: vec![
+            (("choco", "--version"), "2.4.0"),
+            (("choco", "list"), "sample|1.0"),
+            (("choco", "outdated"), ""),
+        ],
+        ..Default::default()
+    };
+    let (catalog, programs, _) = managers(programs, FakeNative::default());
+    assert_eq!(
+        presence(&catalog.statuses(), ManagerKind::Chocolatey),
+        ManagerPresence::Available
+    );
+    assert!(programs.ran().is_empty());
+    let list = catalog.list_installed().unwrap();
+    assert!(list.issues.is_empty());
+    assert_eq!(list.packages.len(), 1);
+    assert_eq!(
+        programs
+            .ran()
+            .iter()
+            .filter(|(_, args, _)| args[0] == "--version")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -368,6 +457,7 @@ fn a_search_asks_only_the_managers_the_source_names() {
 fn an_operation_runs_cancellably_and_the_native_service_keeps_its_own() {
     let (managers, programs, _) = managers(npm(), FakeNative::default());
     let operation = |manager, source: &str, id: &str| QueuedOperation {
+        installed: None,
         kind: powerkit_core::power_store::OperationKind::Install,
         key: PackageKey::new(manager, source, id),
         name: id.into(),
@@ -401,6 +491,17 @@ fn an_operation_runs_cancellably_and_the_native_service_keeps_its_own() {
         ),
         Some(Err(CatalogError::Cancelled))
     );
+    assert_eq!(programs.ran().len(), 1, "cancelled before starting");
+    let cancel = Cancel::default();
+    assert_eq!(
+        managers.run_operation(
+            &operation(ManagerKind::Npm, "npm", "typescript"),
+            &cancel,
+            |_| cancel.cancel()
+        ),
+        Some(Err(CatalogError::Cancelled))
+    );
+    assert_eq!(programs.ran().len(), 1, "cancelled during preparation");
     // The native service's operations are not run here.
     assert_eq!(
         managers.run_operation(
@@ -432,7 +533,7 @@ fn one_failed_source_preserves_successful_installed_and_search_rows() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key.id, "Git.Git");
         assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("npm"));
+        assert_eq!(issues[0].manager, ManagerKind::Npm);
     }
 }
 
@@ -444,7 +545,8 @@ fn failed_update_comparison_retains_installed_packages_as_unchecked() {
     let (catalog, _, _) = managers(programs, FakeNative::default());
     let list = catalog.list_installed().unwrap();
     assert_eq!(list.packages.len(), 1);
-    assert!(list.issues[0].contains("outdated"));
+    assert_eq!(list.issues[0].manager, ManagerKind::Npm);
+    assert!(list.issues[0].diagnostic.contains("outdated"));
     assert_eq!(
         list.packages[0].status(&UpdateFilters::default(), false),
         StatusFilter::Unchecked
@@ -458,4 +560,63 @@ fn failed_update_comparison_retains_installed_packages_as_unchecked() {
         list.packages[0].status(&UpdateFilters::default(), false),
         StatusFilter::UpToDate
     );
+}
+
+#[test]
+fn only_npm_outdated_accepts_exit_one_with_nonempty_valid_results() {
+    for (code, text, valid) in [
+        (1, r#"{"typescript":{"latest":"6.0.0"}}"#, true),
+        (2, r#"{"typescript":{"latest":"6.0.0"}}"#, false),
+        (1, r#"{"error":{"code":"E404"}}"#, false),
+        (1, "{}", false),
+        (1, "{", false),
+        (0, "{", false),
+        (0, "[]", false),
+        (0, r#"{"typescript":{"latest":4}}"#, false),
+    ] {
+        let mut programs = npm();
+        programs.output[1].1 = text;
+        programs.exit_codes.insert("outdated", code);
+        let (catalog, _, _) = managers(programs, FakeNative::default());
+        let list = catalog.list_installed().unwrap();
+        assert_eq!(list.issues.is_empty(), valid, "{code}: {text}");
+        assert_eq!(list.packages[0].update_available, valid);
+        assert_eq!(
+            list.packages[0].available_version.as_deref(),
+            valid.then_some("6.0.0")
+        );
+    }
+    let mut programs = npm();
+    programs.exit_codes.insert("list", 1);
+    let (catalog, _, _) = managers(programs, FakeNative::default());
+    let list = catalog.list_installed().unwrap();
+    assert!(list.packages.is_empty());
+    assert_eq!(list.issues.len(), 1);
+}
+
+#[test]
+fn pip_outdated_distinguishes_a_valid_empty_result_from_broken_output() {
+    for (text, expected) in [
+        ("[]", Some("1")),
+        (
+            r#"[{"name":"T","version":"1","latest_version":"2"}]"#,
+            Some("2"),
+        ),
+        ("[", None),
+        ("{}", None),
+        (r#"[{"name":"T"}]"#, None),
+    ] {
+        let programs = FakePrograms {
+            installed: vec!["pip"],
+            output: vec![
+                (("pip", "list"), r#"[{"name":"t","version":"1"}]"#),
+                (("pip", "--outdated"), text),
+            ],
+            ..Default::default()
+        };
+        let (catalog, _, _) = managers(programs, FakeNative::default());
+        let list = catalog.list_installed().unwrap();
+        assert_eq!(list.issues.is_empty(), expected.is_some(), "{text}");
+        assert_eq!(list.packages[0].available_version.as_deref(), expected);
+    }
 }

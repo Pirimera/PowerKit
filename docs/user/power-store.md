@@ -29,6 +29,8 @@ applications**. A thin progress bar and a brief message below the title
 show the refresh status. The filters stay in place as the list changes.
 **Last checked** shows how long ago the last successful check ran. Hover
 over the message to see its exact local date and time.
+When a package change succeeds during a check, PowerStore requests a fresh list.
+An older response cannot put the previous version back on screen.
 
 | Control | What it does |
 | --- | --- |
@@ -41,11 +43,17 @@ over the message to see its exact local date and time.
 
 In a narrow window, open **Filters** for source, scope and sorting. Point to
 an icon to read its command. **Clear filters** restores the full list.
+The filter and history search recognize Turkish letter pairs. For example,
+searching for `izmir` finds `İzmir` and `ışık` finds `IŞIK`. You can also
+search Arabic names without vowel marks. Package IDs keep their original
+spelling.
 
 **Not checked** includes packages whose update status PowerStore cannot
 verify. If only some managers respond, you can still use the available
 results. If a refresh fails, the previous list stays on screen. Open
 **History** from the error message for details.
+If npm or pip returns an unreadable update list, those packages stay
+under **Not checked** until a comparison succeeds.
 
 ## Select, update or uninstall
 
@@ -67,9 +75,19 @@ Narrow the list to reach another package.
   updates across the whole list, including hidden packages.
 - Select the package name or choose **Show details** from its **⋯** menu
   to inspect a package. To remove it, choose **Uninstall…** in that menu
-  or in the package details. Review the package names and
-  sources before confirming any removal. Cancelling adds nothing to the
-  queue. Microsoft Store apps and PowerKit itself cannot be removed here.
+  or in the package details. Review the names, sources, IDs, installed
+  versions and any known installation scopes. Cancelling adds nothing to
+  the queue. Microsoft Store apps and PowerKit itself cannot be removed here.
+
+PowerStore rechecks the package when its turn comes. If its installed version
+or scope changed, the old approval is no longer valid. Review the change
+again if prompted. A default install scope never determines which installation
+to remove. If PowerStore cannot identify a unique installation, refresh the
+list before trying again.
+
+An **Unverified** label means PowerStore could not tell whether Microsoft Store
+manages the package. Choose **Refresh** to check again. Update and uninstall
+are unavailable for that package until PowerStore can verify its status.
 
 ## Find and install new software
 
@@ -81,7 +99,8 @@ Narrow the list to reach another package.
    affect this search.
 3. Choose a package name to see details in the same panel. Use **Back to
    search results** to return to your query, source and selections.
-   Starting a new search clears the previous results and their checkboxes.
+   Starting a new search cancels the previous search and clears its results
+   and checkboxes. Installations already in the queue continue.
 4. Choose **Install** for one package, or tick several and choose
    **Install selected**. Closing the panel returns you to the installed
    list. Queued operations continue.
@@ -129,15 +148,22 @@ is running, the panel opens directly to your history.
 - When more packages are waiting, expand **Pending** to review them.
   Choose **Remove from queue** for a single item. **Cancel all pending**
   clears the waiting items and leaves the current operation running.
-- **History** keeps the latest 200 operations. Search by package name or
+- **History** keeps the latest 200 operations. Rows appear as you scroll.
+  Search by package name or
   ID and filter by operation and result. Expand **Operation output** to
   read or copy the saved text. PowerStore saves up to 4 KiB per entry and
-  marks shortened output. Errors from refreshes and catalog searches are
-  available for the current session.
+  marks shortened output. Even if two attempts show the same error in
+  the same minute, you can expand them separately. Errors from refreshes
+  and catalog searches are available for the current session.
 
 An error stays below the title until you dismiss it with **×**. Choose
 **History** beside it to open the related record directly. **Show all
 history** returns to the full history.
+
+If PowerStore cannot read your saved history, it preserves the file.
+It reports problems saving history or the installed list separately from
+the package result. Refresh the list to verify the installed version
+before repeating a package change.
 
 For a failed operation, choose **Retry**. PowerStore checks the package
 and source again. Review the current install options before confirming.
@@ -166,10 +192,28 @@ Use the gear to open **PowerStore settings**.
 PowerStore remembers display preferences after a restart. Open panels,
 searches, selections and pending operations are temporary.
 
+Turning off **Download package logos** hides logos from the optional
+database immediately and stops pending downloads from that database.
+A download already in progress may finish. PowerStore still uses local
+icons and logo links provided by WinGet.
+
+## Export and import
+
 The export file uses the `winget export` format so `winget import` can read
 its WinGet entries. Packages from other managers and your install options
 are stored in a separate section. Export includes only packages a manager
-can install again. When importing, leave only the packages you want checked.
+can install again. If a manager reports a problem, the export may be
+incomplete. Check the warning and export again once the manager responds.
+
+When importing, review the options and leave only the packages you want
+checked. PowerStore reports skipped entries and stops if the PowerKit
+section uses an unsupported format version. Already installed packages,
+unavailable managers and invalid options are marked in the preview.
+Eligible selections can still be installed.
+
+PowerStore can save options for up to 512 packages. If a new entry would
+exceed this limit, the package stays in the preview with its requested
+options. If saving fails, your selections remain available for another try.
 
 ## Good to know
 
@@ -186,3 +230,6 @@ in light and dark themes. The panel, filtering, confirmation, retry and
 display flows still need manual checks across window sizes, languages and text
 scales. Real package changes using these flows, `msstore` installations,
 administrator prompts, Chocolatey and vcpkg also await manual verification.
+The latest checks for changed installations, file errors, import limits
+and logo preferences used sample data. They have not been tried by hand
+with live managers or downloads.

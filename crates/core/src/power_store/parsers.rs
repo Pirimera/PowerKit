@@ -88,85 +88,95 @@ pub fn version_looks_newer(available: &str, installed: &str) -> bool {
     }
 }
 
-/// `npm list -g --depth=0 --json` → dependency name/version pairs.
-pub fn parse_npm_list_json(text: &str) -> Vec<(String, String)> {
-    let Some(root) = json::parse(text) else {
-        return Vec::new();
-    };
-    let Some(deps) = root.get("dependencies").and_then(json::Value::entries) else {
-        return Vec::new();
-    };
-    deps.iter()
-        .filter(|(name, _)| !name.is_empty())
-        .map(|(name, object)| {
-            (
-                name.clone(),
-                object.str_field("version").unwrap_or_default(),
-            )
-        })
-        .collect()
+/// The JSON list parsers distinguish an empty answer from an unreadable
+/// document. A malformed row invalidates a comparison rather than marking
+/// the corresponding installed package as up to date.
+fn required_text(value: &json::Value, key: &str) -> Option<String> {
+    value.str_field(key).filter(|text| !text.trim().is_empty())
 }
 
-/// `npm outdated -g --json` → id → latest (prefers `latest`, else `wanted`).
-pub fn parse_npm_outdated_json(text: &str) -> Vec<(String, String)> {
-    let Some(root) = json::parse(text) else {
-        return Vec::new();
-    };
-    let mut packages = Vec::new();
-    for (name, object) in root.entries().unwrap_or_default() {
-        let name = name.clone();
-        let latest = object.str_any(&["latest", "wanted"]).unwrap_or_default();
-        if !name.is_empty() && !latest.is_empty() {
-            packages.push((name, latest));
-        }
+/// `npm list -g --depth=0 --json` may omit dependencies for an empty tree.
+pub fn parse_npm_list_json(text: &str) -> Option<Vec<(String, String)>> {
+    let root = json::parse(text)?;
+    root.entries()?;
+    if root.get("error").is_some() {
+        return None;
     }
-    packages
+    let Some(deps) = root.get("dependencies") else {
+        return Some(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for (name, object) in deps.entries()? {
+        if name.trim().is_empty() {
+            return None;
+        }
+        rows.push((name.clone(), required_text(object, "version")?));
+    }
+    Some(rows)
+}
+
+/// `npm outdated -g --json` may group multiple dependents under one name.
+/// Accept grouped entries only if they agree on the candidate release.
+pub fn parse_npm_outdated_json(text: &str) -> Option<Vec<(String, String)>> {
+    let root = json::parse(text)?;
+    let mut packages = Vec::new();
+    for (name, object) in root.entries()? {
+        if name.trim().is_empty() {
+            return None;
+        }
+        let entries = object
+            .as_array()
+            .unwrap_or_else(|| std::slice::from_ref(object));
+        let mut versions = entries
+            .iter()
+            .map(|entry| required_text(entry, "latest").or_else(|| required_text(entry, "wanted")));
+        let latest = versions.next()??;
+        if !versions.all(|candidate| candidate.as_ref() == Some(&latest)) {
+            return None;
+        }
+        packages.push((name.clone(), latest));
+    }
+    Some(packages)
 }
 
 /// `npm search --json` array of `{name, version, description}`.
-pub fn parse_npm_search_json(text: &str) -> Vec<(String, String, String)> {
-    let root = json::parse(text).unwrap_or(json::Value::Null);
+pub fn parse_npm_search_json(text: &str) -> Option<Vec<(String, String, String)>> {
+    let root = json::parse(text)?;
     let mut packages = Vec::new();
-    for object in root.objects() {
-        let Some(name) = object.str_field("name") else {
-            continue;
-        };
+    for object in root.as_array()? {
+        let name = required_text(object, "name")?;
         let version = object.str_field("version").unwrap_or_default();
         let description = object.str_field("description").unwrap_or_default();
         packages.push((name, version, description));
     }
-    packages
+    Some(packages)
 }
 
 /// `pip list --format=json` → name/version.
-pub fn parse_pip_list_json(text: &str) -> Vec<(String, String)> {
-    let root = json::parse(text).unwrap_or(json::Value::Null);
+pub fn parse_pip_list_json(text: &str) -> Option<Vec<(String, String)>> {
+    let root = json::parse(text)?;
     let mut packages = Vec::new();
-    for object in root.objects() {
-        let Some(name) = object.str_field("name") else {
-            continue;
-        };
-        let version = object.str_field("version").unwrap_or_default();
-        packages.push((name, version));
+    for object in root.as_array()? {
+        packages.push((
+            required_text(object, "name")?,
+            required_text(object, "version")?,
+        ));
     }
-    packages
+    Some(packages)
 }
 
 /// `pip list --outdated --format=json` → name/installed/latest.
-pub fn parse_pip_outdated_json(text: &str) -> Vec<(String, String, String)> {
-    let root = json::parse(text).unwrap_or(json::Value::Null);
+pub fn parse_pip_outdated_json(text: &str) -> Option<Vec<(String, String, String)>> {
+    let root = json::parse(text)?;
     let mut packages = Vec::new();
-    for object in root.objects() {
-        let Some(name) = object.str_field("name") else {
-            continue;
-        };
-        let version = object.str_field("version").unwrap_or_default();
-        let latest = object.str_field("latest_version").unwrap_or_default();
-        if !latest.is_empty() {
-            packages.push((name, version, latest));
-        }
+    for object in root.as_array()? {
+        packages.push((
+            required_text(object, "name")?,
+            required_text(object, "version")?,
+            required_text(object, "latest_version")?,
+        ));
     }
-    packages
+    Some(packages)
 }
 
 /// `cargo install --list` blocks: `name vX.Y.Z:` then indented binaries.

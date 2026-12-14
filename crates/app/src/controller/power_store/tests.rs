@@ -55,7 +55,6 @@ fn discover_start_keeps_a_running_installed_load() {
         installed_generation: 1,
         installed_receiver: Some(receiver),
         discover_query: "git".into(),
-        remote_icons: false,
         ..new_session()
     };
     session.refresh_discover();
@@ -70,6 +69,7 @@ fn discover_start_keeps_a_running_installed_load() {
             packages: vec![summary("Alpha.App", false)],
             managers: None,
             issues: Vec::new(),
+            store_unverified: BTreeSet::new(),
             store_managed: BTreeSet::new(),
         })
         .unwrap();
@@ -98,6 +98,7 @@ fn answers_from_a_superseded_load_are_ignored() {
             packages: vec![summary("Old.App", false)],
             managers: None,
             issues: Vec::new(),
+            store_unverified: BTreeSet::new(),
             store_managed: BTreeSet::new(),
         })
         .unwrap();
@@ -156,6 +157,41 @@ fn cold_load_with_cache(packages: Vec<PackageSummary>) -> (Session, mpsc::Sender
 }
 
 #[test]
+fn cached_msix_needs_a_live_signature_before_it_can_be_removed() {
+    let row = summary("mSiX\\Example_1_arm64__abc", true);
+    let prefs = PowerStorePreferences::default();
+    let (mut session, sender) = cold_load_with_cache(vec![row.clone()]);
+    assert!(session.poll_list());
+    let cached = session.snapshot(&prefs);
+    assert!(cached.from_cache && cached.packages[0].store_unverified);
+    assert!(!cached.packages[0].removable);
+    assert_eq!(cached.check.count, Some(0));
+    session.request_operation(OperationKind::Uninstall, &row.key, &prefs);
+    assert!(session.snapshot(&prefs).confirmation.is_none());
+    session.enqueue_updates(&prefs);
+    assert!(session.snapshot(&prefs).op.running.is_none());
+
+    // The installed list itself is unchanged. Only the signature evidence differs.
+    sender
+        .send(ListOutcome::Done {
+            mode: ListMode::Installed,
+            generation: 1,
+            packages: vec![row.clone()],
+            managers: None,
+            issues: vec![],
+            store_unverified: BTreeSet::new(),
+            store_managed: BTreeSet::new(),
+        })
+        .unwrap();
+    assert!(session.poll_list());
+    let fresh = session.snapshot(&prefs);
+    assert!(!fresh.from_cache && !fresh.packages[0].store_unverified);
+    assert!(fresh.packages[0].removable);
+    session.request_operation(OperationKind::Uninstall, &row.key, &prefs);
+    assert!(session.snapshot(&prefs).confirmation.is_some());
+}
+
+#[test]
 fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
     let (mut session, sender) = cold_load_with_cache(vec![summary("Saved.App", true)]);
     assert!(session.poll_list());
@@ -164,7 +200,10 @@ fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
     assert!(session.installed_receiver.is_some());
     assert_eq!(session.last_checked.as_deref(), Some("2026-11-19 09:00"));
     assert_eq!(session.check_age, Some(CheckAge::Days(4)));
-    assert_eq!(session.update_count(&UpdateFilters::default()), Some(1));
+    assert_eq!(
+        session.update_count(&PowerStorePreferences::default()),
+        Some(1)
+    );
 
     sender
         .send(ListOutcome::Done {
@@ -173,6 +212,7 @@ fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
             packages: vec![summary("Fresh.App", false)],
             managers: None,
             issues: Vec::new(),
+            store_unverified: BTreeSet::new(),
             store_managed: BTreeSet::new(),
         })
         .unwrap();
@@ -181,7 +221,10 @@ fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
     assert!(session.installed_receiver.is_none());
     assert_eq!(session.check_age, Some(CheckAge::JustNow));
     assert_eq!(session.installed_packages[0].key.id, "Fresh.App");
-    assert_eq!(session.update_count(&UpdateFilters::default()), Some(0));
+    assert_eq!(
+        session.update_count(&PowerStorePreferences::default()),
+        Some(0)
+    );
 }
 
 #[test]
@@ -205,7 +248,7 @@ fn last_check_age_advances_without_new_work_and_resets_even_for_unchanged_rows()
     assert!(session.advance_check_clock(now.plus_ms(3_600_000)));
     assert!(!session.advance_check_clock(now.plus_ms(3_660_000)));
     assert_eq!(label(&session).as_deref(), Some("1 saat önce"));
-    assert!(!session.checking && session.jobs.is_empty());
+    assert!(!session.checking() && session.jobs.is_empty());
     assert!(session.advance_check_clock(UtcTicks::from_unix_ms(now.unix_ms() - 60_000)));
     assert_eq!(label(&session).as_deref(), Some("2026-11-23 10:00"));
     session.apply_installed(Vec::new(), BTreeSet::new());
@@ -222,6 +265,7 @@ fn a_saved_list_and_the_final_answer_arriving_together_end_on_the_answer() {
             packages: vec![summary("Fresh.App", false)],
             managers: None,
             issues: Vec::new(),
+            store_unverified: BTreeSet::new(),
             store_managed: BTreeSet::new(),
         })
         .unwrap();
@@ -280,12 +324,17 @@ fn ensure_loaded_silently_refreshes_a_ready_cache() {
 #[test]
 fn update_count_applies_current_filters() {
     let mut session = new_session();
-    assert_eq!(session.update_count(&UpdateFilters::default()), None);
+    assert_eq!(
+        session.update_count(&PowerStorePreferences::default()),
+        None
+    );
     session.store_updates(&[summary("A", true), summary("B", true), summary("C", false)]);
-    let mut filters = UpdateFilters::default();
-    assert_eq!(session.update_count(&filters), Some(2));
-    filters.ignore(PackageKey::new(ManagerKind::WinGet, "winget", "A"));
-    assert_eq!(session.update_count(&filters), Some(1));
+    let mut prefs = PowerStorePreferences::default();
+    assert_eq!(session.update_count(&prefs), Some(2));
+    prefs
+        .filters
+        .ignore(PackageKey::new(ManagerKind::WinGet, "winget", "A"));
+    assert_eq!(session.update_count(&prefs), Some(1));
 }
 
 #[test]
@@ -293,7 +342,7 @@ fn first_periodic_check_waits_for_the_startup_delay() {
     let mut session = new_session();
     let start = Instant::now();
     session.tick(start, 60);
-    assert!(!session.checking);
+    assert!(!session.checking());
     assert_eq!(session.next_check, Some(start + FIRST_CHECK_DELAY));
 }
 
@@ -324,6 +373,7 @@ fn bulk_actions_skip_powerkit_and_non_updatable_rows() {
     }
     let prefs = PowerStorePreferences::default();
     session.running = Some(QueuedOperation {
+        installed: None,
         kind: OperationKind::Install,
         key: own.key,
         name: String::new(),
@@ -342,6 +392,7 @@ fn rows_report_their_own_running_and_waiting_operation() {
     let idle = summary("Idle.App", true);
     session.installed_packages = vec![running.clone(), waiting.clone(), idle.clone()];
     session.running = Some(QueuedOperation {
+        installed: None,
         kind: OperationKind::Update,
         key: running.key.clone(),
         name: running.name.clone(),
@@ -352,6 +403,7 @@ fn rows_report_their_own_running_and_waiting_operation() {
         0.45,
     ));
     session.queue.push(QueuedOperation {
+        installed: None,
         kind: OperationKind::Update,
         key: waiting.key.clone(),
         name: waiting.name.clone(),
@@ -426,6 +478,7 @@ fn update_all_on_page_respects_list_filters() {
 
     // Keep an in-flight op so kick_queue leaves queued items in place.
     session.running = Some(QueuedOperation {
+        installed: None,
         kind: OperationKind::Install,
         key: summary("Busy.App", false).key,
         name: String::new(),
@@ -571,6 +624,7 @@ fn queued_operations_run_one_at_a_time_in_order_and_are_recorded() {
             .iter()
             .all(|entry| entry.outcome == HistoryOutcome::Succeeded)
     );
+    bench.session.files.flush(Instant::now() + SETTLE);
     let saved = bench.catalog.written(&history_path).unwrap();
     assert!(saved.contains("Alpha.App") && saved.contains("Beta.App"));
 }
@@ -582,7 +636,10 @@ fn activity_keeps_history_open_while_live_work_changes() {
     let previous = failed_entry(&a, OperationKind::Update);
     bench.session.history.push(previous.clone());
     bench.session.toggle_history_drawer();
-    assert_eq!(bench.view().history, std::slice::from_ref(&previous));
+    assert_eq!(
+        bench.view().history.as_ref(),
+        std::slice::from_ref(&previous)
+    );
 
     bench.catalog.hold_operations();
     bench.session.enqueue_updates(&bench.prefs);
@@ -590,7 +647,7 @@ fn activity_keeps_history_open_while_live_work_changes() {
     assert_eq!(active.drawer, DrawerView::History);
     assert_eq!(active.op.running.unwrap().key, a.key);
     assert_eq!(active.op.pending_items[0].key, b.key);
-    assert_eq!(active.history, std::slice::from_ref(&previous));
+    assert_eq!(active.history.as_ref(), std::slice::from_ref(&previous));
     assert!(bench.session.remove_pending(active.op.pending_items[0].id));
     assert!(bench.view().op.pending_items.is_empty());
     bench.catalog.release_operations();
@@ -653,7 +710,7 @@ fn a_failed_operation_is_reported_and_the_queue_continues() {
     assert_eq!(failed.outcome, HistoryOutcome::Failed);
     assert!(failed.log.contains("could not be changed"));
     let problem = view.problem.unwrap();
-    assert_eq!(problem.entry.as_ref(), Some(failed));
+    assert_eq!(problem, Problem::Operation(failed.clone()));
     bench.session.copied("Beta.App".into());
     bench.session.show_problem();
     assert_eq!(bench.view().focus_problem, Some(problem.clone()));
@@ -712,6 +769,158 @@ fn removal_reviews_only_visible_keys_and_preserves_hidden_selection() {
             .iter()
             .any(|row| row.key == a.key && row.selected)
     );
+}
+
+#[test]
+fn switching_off_database_icons_keeps_manager_logos_and_never_replays_the_old_url() {
+    const DB: &str = "https://example.invalid/database.png";
+    const MANIFEST: &str = "https://example.invalid/manifest.png";
+    let mut fallback = summary("A", false);
+    let mut manifest = summary("B", false);
+    manifest.icon = Some(MANIFEST.into());
+    let mut bench = Bench::new(vec![fallback.clone(), manifest.clone()]);
+    bench.catalog.set_database_icon(DB);
+    bench.session.set_remote_icons(true);
+    bench.session.ensure_loaded();
+    bench.until("both logos", |view| {
+        view.packages.len() == 2 && view.packages.iter().all(|row| row.icon.is_some())
+    });
+    assert_eq!(bench.catalog.icon_requests(), [MANIFEST, DB]);
+    assert!(bench.session.installed_packages[0].icon.is_none());
+
+    bench.session.set_remote_icons(false);
+    assert!(bench.session.package_icon(&fallback).is_none());
+    assert!(bench.session.package_icon(&manifest).is_some());
+    fallback.version = Some("2.0".into());
+    manifest.icon = Some("https://example.invalid/new.png".into());
+    bench
+        .catalog
+        .set_installed(vec![fallback.clone(), manifest.clone()]);
+    bench.session.refresh_installed(true);
+    bench.until("new manifest logo", |view| {
+        !view.refreshing
+            && view.packages.iter().any(|row| {
+                row.icon.as_deref() == Some(b"https://example.invalid/new.png".as_slice())
+            })
+    });
+    assert!(bench.session.package_icon(&fallback).is_none());
+    assert_eq!(
+        bench
+            .catalog
+            .icon_requests()
+            .iter()
+            .filter(|url| *url == DB)
+            .count(),
+        1
+    );
+    bench.session.set_remote_icons(true);
+    bench.until("database logo after re-enabling", |view| {
+        view.packages.iter().all(|row| row.icon.is_some())
+    });
+    assert_eq!(bench.catalog.list_calls(), 2);
+}
+
+#[test]
+fn queued_removal_requires_review_if_the_installed_version_or_scope_changes() {
+    for change_scope in [false, true] {
+        let (a, mut b) = (summary("A", true), summary("B", false));
+        let mut bench = Bench::loaded(vec![a.clone(), b.clone()]);
+        bench.catalog.hold_operations();
+        bench
+            .session
+            .request_operation(OperationKind::Update, &a.key, &bench.prefs);
+        bench
+            .session
+            .request_operation(OperationKind::Uninstall, &b.key, &bench.prefs);
+        let first = bench.view().confirmation.unwrap();
+        bench.session.confirm(first.id, &bench.prefs);
+        assert_eq!(bench.view().op.pending, 1);
+        if change_scope {
+            b.scope = Some("machine".into());
+        } else {
+            b.version = Some("1.1".into());
+        }
+        bench.catalog.set_installed(vec![a.clone(), b.clone()]);
+        bench.session.refresh_installed(true);
+        bench.until("the changed installation", |view| !view.refreshing);
+        bench.catalog.release_operations();
+        bench.until("the first operation", Bench::idle);
+        assert_eq!(bench.catalog.ran(), [(OperationKind::Update, a.key.id)]);
+        let second = bench.view().confirmation.unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(second.targets[0].installed.as_ref().unwrap().matches(&b));
+        bench.session.confirm(first.id, &bench.prefs);
+        assert_eq!(bench.view().confirmation, Some(second.clone()));
+        bench.session.confirm(second.id, &bench.prefs);
+        bench.until("the reviewed removal", Bench::idle);
+        assert_eq!(bench.catalog.ran()[1], (OperationKind::Uninstall, b.key.id));
+    }
+}
+
+#[test]
+fn changed_queued_removal_leaves_another_review_intact() {
+    let a = summary("A", true);
+    let mut b = summary("B", false);
+    let c = summary("C", false);
+    let mut bench = Bench::loaded(vec![a.clone(), b.clone(), c.clone()]);
+    bench.catalog.hold_operations();
+    bench
+        .session
+        .request_operation(OperationKind::Update, &a.key, &bench.prefs);
+    bench
+        .session
+        .request_operation(OperationKind::Uninstall, &b.key, &bench.prefs);
+    let approval = bench.view().confirmation.unwrap();
+    bench.session.confirm(approval.id, &bench.prefs);
+    assert_eq!(bench.view().op.pending, 1);
+    bench
+        .session
+        .request_operation(OperationKind::Uninstall, &c.key, &bench.prefs);
+    let open = bench.view().confirmation.unwrap();
+    assert_eq!(open.targets[0].key, c.key);
+
+    b.version = Some("1.1".into());
+    bench.catalog.set_installed(vec![a.clone(), b, c.clone()]);
+    bench.session.refresh_installed(true);
+    bench.until("new version of B", |view| !view.refreshing);
+    bench.catalog.release_operations();
+    bench.until("A completes and B is rejected", Bench::idle);
+    let result = bench.view();
+    assert_eq!(result.confirmation.as_ref(), Some(&open));
+    assert_eq!(result.notice, Some(Notice::OperationUnavailable));
+    assert_eq!(bench.catalog.ran(), [(OperationKind::Update, a.key.id)]);
+    bench.session.confirm(open.id, &bench.prefs);
+    bench.until("only C is removed", Bench::idle);
+    assert_eq!(bench.catalog.ran()[1], (OperationKind::Uninstall, c.key.id));
+}
+
+#[test]
+fn removal_uses_only_the_scope_of_the_installed_instance() {
+    for scope in [Some("user".to_string()), None] {
+        let mut row = summary("UserApp", false);
+        row.scope = scope.clone();
+        let mut bench = Bench::loaded(vec![row.clone()]);
+        bench
+            .prefs
+            .managers
+            .entry(ManagerKind::WinGet)
+            .or_default()
+            .scope = Some("machine".into());
+        bench.prefs.set_options(
+            row.key.clone(),
+            InstallOptions {
+                version: Some("2.0".into()),
+                ..Default::default()
+            },
+        );
+        bench
+            .session
+            .request_operation(OperationKind::Uninstall, &row.key, &bench.prefs);
+        let review = bench.view().confirmation.unwrap();
+        assert_eq!(review.targets[0].options.scope, scope);
+        assert!(review.targets[0].options.version.is_none());
+        assert_eq!(review.targets[0].installed.as_ref().unwrap().scope, scope);
+    }
 }
 
 #[test]
@@ -807,6 +1016,7 @@ fn page_commands_and_counts_have_the_same_limit_but_the_tray_is_global() {
     );
     // Keep the queue stopped so every pending target can be inspected.
     session.running = Some(QueuedOperation {
+        installed: None,
         key: summary("Busy.App", false).key,
         kind: OperationKind::Install,
         name: String::new(),
@@ -1092,6 +1302,12 @@ fn discover_back_and_close_preserve_both_lists_and_a_new_query_resets_only_its_s
     assert_eq!(view.discover_source.as_deref(), Some("winget"));
     assert!(view.discover_packages.iter().all(|row| row.selected));
     bench.session.close_drawer();
+    assert!(bench.view().discover_packages.is_empty());
+    assert!(bench.view().discover_descriptions.is_empty());
+    assert_eq!(bench.view().discover_count, 2);
+    bench.session.open_discover();
+    assert_eq!(bench.view().discover_selected_count, 2);
+    bench.session.close_drawer();
     assert_eq!(bench.view().query, original.query);
     assert_eq!(bench.view().packages, original.packages);
     bench.session.start_discover("One".into(), None);
@@ -1124,8 +1340,9 @@ fn partial_lists_keep_rows_and_route_the_catalogue_link_to_its_own_problem() {
         generation: 0,
         packages: vec![summary("Installed", false)],
         managers: None,
+        store_unverified: BTreeSet::new(),
         store_managed: BTreeSet::new(),
-        issues: vec!["Installed issue".into()],
+        issues: vec![ManagerIssue::new(ManagerKind::Npm, "Installed issue")],
     });
     session.discover_generation = 2;
     let mut found = summary("Found", false);
@@ -1135,8 +1352,9 @@ fn partial_lists_keep_rows_and_route_the_catalogue_link_to_its_own_problem() {
         generation: 2,
         packages: vec![found],
         managers: None,
+        store_unverified: BTreeSet::new(),
         store_managed: BTreeSet::new(),
-        issues: vec!["Search issue".into()],
+        issues: vec![ManagerIssue::new(ManagerKind::Pip, "Search issue")],
     });
     session.apply_list_outcome(ListOutcome::Failed {
         mode: ListMode::Discover,
@@ -1146,20 +1364,23 @@ fn partial_lists_keep_rows_and_route_the_catalogue_link_to_its_own_problem() {
         managers: None,
     });
     let snapshot = session.snapshot(&prefs);
-    assert_eq!(snapshot.installed_issues, ["Installed issue"]);
-    assert_eq!(snapshot.discover_issues, ["Search issue"]);
+    assert_eq!(snapshot.installed_issues[0].manager, ManagerKind::Npm);
+    assert_eq!(snapshot.discover_issues[0].manager, ManagerKind::Pip);
     assert_eq!(snapshot.discover_count, 1);
     assert_eq!(snapshot.total_installed, 1);
-    assert_eq!(snapshot.problem.unwrap().message, "Installed issue");
+    assert_eq!(snapshot.problem.unwrap().message(), "npm: Installed issue");
     session.show_discover_problem();
     let snapshot = session.snapshot(&prefs);
     assert_eq!(snapshot.drawer, DrawerView::History);
-    assert_eq!(snapshot.focus_problem.unwrap().message, "Search issue");
+    assert_eq!(
+        snapshot.focus_problem.unwrap().message(),
+        "pip: Search issue"
+    );
     assert_eq!(snapshot.diagnostics.len(), 2);
     session.dismiss_problem();
     assert_eq!(
-        session.snapshot(&prefs).problem.unwrap().message,
-        "Search issue"
+        session.snapshot(&prefs).problem.unwrap().message(),
+        "pip: Search issue"
     );
     session.clear_history();
     assert!(session.snapshot(&prefs).diagnostics.is_empty());
@@ -1216,4 +1437,225 @@ fn shutdown_cancels_the_running_operation_and_drops_the_queue() {
     assert_eq!(view.op.pending, 0);
     assert_eq!(bench.catalog.cancel_requests(), 1);
     assert!(bench.catalog.ran().is_empty());
+}
+
+#[test]
+fn an_empty_successful_check_is_known_zero() {
+    let mut bench = Bench::new(Vec::new());
+    assert_eq!(bench.view().check.count, None);
+    bench.session.check_now();
+    let v = bench.until("empty check", |v| !v.check.checking);
+    assert_eq!(v.status, Status::Ready);
+    assert_eq!(v.check.count, Some(0));
+}
+
+fn delayed_inventory(session: &mut Session) -> mpsc::Sender<ListOutcome> {
+    let (tx, rx) = mpsc::channel();
+    session.installed_receiver = Some(rx);
+    session.check_now();
+    tx
+}
+
+fn old_inventory(generation: u64, package: PackageSummary) -> ListOutcome {
+    ListOutcome::Done {
+        mode: ListMode::Installed,
+        generation,
+        packages: vec![package],
+        managers: Some(Vec::new()),
+        issues: vec![ManagerIssue::new(ManagerKind::Pip, "stale error")],
+        store_managed: Default::default(),
+        store_unverified: Default::default(),
+    }
+}
+
+#[test]
+fn manual_refresh_supersedes_a_check_and_coalesces_followups() {
+    let mut bench = Bench::new(vec![summary("Fresh", false)]);
+    let tx = delayed_inventory(&mut bench.session);
+    for _ in 0..5 {
+        bench.session.refresh_installed(true);
+    }
+    tx.send(old_inventory(0, summary("Old", true))).unwrap();
+    assert_eq!(bench.session.poll(&bench.prefs).1, None);
+    let pending = bench.view();
+    assert!(pending.check.checking && pending.check.last_checked.is_none());
+    assert!(pending.problem.is_none() && pending.packages.is_empty());
+    let v = bench.until("trailing read", |v| !v.check.checking);
+    assert_eq!(v.packages[0].name, "Fresh");
+    assert_eq!(bench.catalog.list_calls(), 1);
+}
+
+#[test]
+fn post_operation_check_cannot_be_lost_or_overwritten_by_an_earlier_read() {
+    let package = summary("Changed", true);
+    let mut bench = Bench::loaded(vec![package.clone()]);
+    let tx = delayed_inventory(&mut bench.session);
+    let revision = bench.session.installed_generation;
+    bench
+        .session
+        .request_operation(OperationKind::Update, &package.key, &bench.prefs);
+    bench.until("successful update", |v| v.op.last.is_some());
+    tx.send(old_inventory(revision, package)).unwrap();
+    assert_eq!(bench.session.poll(&bench.prefs).1, None);
+    assert_eq!(bench.view().packages[0].version, "2.0");
+    let v = bench.until("follow-up check", Bench::idle);
+    assert!(v.problem.is_none());
+    assert_eq!(v.packages[0].version, "2.0");
+    assert_eq!(v.check.count, Some(0));
+    assert_eq!(bench.catalog.list_calls(), 2);
+}
+
+#[test]
+fn unverified_store_rows_are_protected_until_a_fresh_scan() {
+    let pkg = summary("MSIX\\Unverified", true);
+    let mut session = new_session();
+    let prefs = PowerStorePreferences::default();
+    session.apply_list_outcome(ListOutcome::Done {
+        mode: ListMode::Installed,
+        generation: 0,
+        packages: vec![pkg.clone()],
+        managers: None,
+        issues: vec![],
+        store_managed: Default::default(),
+        store_unverified: BTreeSet::from([pkg.key.clone()]),
+    });
+    session.request_operation(OperationKind::Uninstall, &pkg.key, &prefs);
+    session.enqueue_updates(&prefs);
+    let v = session.snapshot(&prefs);
+    assert!(v.confirmation.is_none() && v.op.running.is_none());
+    assert_eq!(v.visible_updatable_count, 0);
+    assert_eq!(v.check.count, Some(0));
+    session.apply_list_outcome(ListOutcome::Done {
+        mode: ListMode::Installed,
+        generation: 0,
+        packages: vec![pkg.clone()],
+        managers: None,
+        issues: vec![],
+        store_managed: Default::default(),
+        store_unverified: Default::default(),
+    });
+    assert_eq!(session.snapshot(&prefs).visible_updatable_count, 1);
+}
+
+#[test]
+fn retained_rows_from_disabled_managers_offer_no_actions() {
+    let mut bench = Bench::loaded(vec![summary("Unavailable", true)]);
+    bench
+        .prefs
+        .managers
+        .entry(ManagerKind::WinGet)
+        .or_default()
+        .enabled = false;
+    let v = bench.view();
+    assert!(!v.packages[0].actionable_update && !v.packages[0].removable);
+    assert_eq!(v.visible_updatable_count, 0);
+    assert_eq!(v.check.count, Some(0));
+    bench.session.query.status = StatusFilter::UpdatesOnly;
+    assert!(bench.view().packages.is_empty());
+    bench.session.query.status = StatusFilter::Unchecked;
+    assert_eq!(bench.view().visible_count, 1);
+}
+
+#[test]
+fn search_burst_supersedes_old_work_with_only_the_last_request() {
+    let mut bench = Bench::new(Vec::new());
+    let mut found = summary("needle10", false);
+    found.version = None;
+    bench.catalog.set_found(vec![found]);
+    let (tx, rx) = mpsc::channel();
+    bench.session.discover_receiver = Some(rx);
+    bench.session.discover_status = Status::Loading;
+    let first_cancel = bench.session.discover_cancel.clone();
+    for i in 1..=10 {
+        bench.session.start_discover(format!("needle{i}"), None);
+    }
+    assert!(first_cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert!(Arc::ptr_eq(&bench.session.discover_cancel, &first_cancel));
+    tx.send(ListOutcome::Failed {
+        mode: ListMode::Discover,
+        generation: 0,
+        error: "late".into(),
+        unavailable: false,
+        managers: None,
+    })
+    .unwrap();
+    let view = bench.until("newest discovery", |v| v.discover_status == Status::Ready);
+    assert_eq!(view.discover_query, "needle10");
+    assert_eq!(view.discover_packages.len(), 1);
+    assert!(bench.session.discover_problem.is_none());
+}
+
+#[test]
+fn shutdown_discards_deferred_reads_before_reenable() {
+    let mut session = new_session();
+    let _held = delayed_inventory(&mut session);
+    session.refresh_installed(true);
+    session.start_discover("stale".into(), None);
+    session.start_discover("new".into(), None);
+    session.shutdown();
+    session.poll(&PowerStorePreferences::default());
+    assert!(!session.checking());
+    assert!(session.installed_receiver.is_none());
+    assert!(session.discover_receiver.is_none());
+}
+
+#[test]
+fn opening_the_page_joins_a_cold_background_read() {
+    let mut bench = Bench::new(vec![summary("Cold", true)]);
+    bench.session.check_now();
+    assert_eq!(bench.view().status, Status::Loading);
+    let generation = bench.session.installed_generation;
+    bench.session.ensure_loaded();
+    bench.session.show_installed();
+    assert_eq!(bench.session.installed_generation, generation);
+    bench.until("one shared list", |v| v.status == Status::Ready);
+    assert_eq!(bench.catalog.list_calls(), 1);
+}
+
+#[test]
+fn ambiguous_installations_cannot_count_twice_or_hide_other_selections() {
+    let installed = summary("Duplicate", true);
+    let hidden = summary("Hidden", false);
+    let mut bench = Bench::loaded(vec![installed.clone(), installed.clone(), hidden.clone()]);
+    bench.session.set_selected(hidden.key, true);
+    bench.session.set_filter_text("duplicate".into());
+    bench.session.set_selected(installed.key, true);
+    bench.session.set_select_all_visible(true, &bench.prefs);
+    let view = bench.view();
+    assert_eq!(view.selected_hidden_count, 1);
+    assert_eq!(view.selected_visible_count, 0);
+    assert!(!view.all_visible_selected);
+    assert!(
+        view.packages
+            .iter()
+            .all(|row| row.ambiguous && !row.removable && !row.selected)
+    );
+}
+
+#[test]
+fn update_does_not_inherit_an_unrelated_installation_scope() {
+    let row = summary("User.App", true);
+    let mut bench = Bench::loaded(vec![row.clone()]);
+    bench
+        .prefs
+        .managers
+        .entry(ManagerKind::WinGet)
+        .or_default()
+        .scope = Some("machine".into());
+    bench.catalog.hold_operations();
+    bench
+        .session
+        .request_operation(OperationKind::Update, &row.key, &bench.prefs);
+    assert_eq!(
+        bench
+            .session
+            .running
+            .as_ref()
+            .unwrap()
+            .options
+            .scope
+            .as_deref(),
+        Some("user")
+    );
+    bench.session.shutdown();
 }

@@ -1,6 +1,7 @@
 //! The table counts and command handlers share the same eligibility rules.
 //! A removal or retry authorizes only the keys and options in its preview.
 use super::*;
+use powerkit_core::power_store::InstalledTarget;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirmation {
@@ -23,6 +24,16 @@ pub(super) struct RetryLookup {
     receiver: Receiver<Result<Option<PackageSummary>, CatalogError>>,
 }
 
+/// Shared by row projection and command revalidation. A pending operation
+/// replaces the button but keeps the package in its current update group.
+pub(super) struct Capabilities {
+    pub(super) managed: bool,
+    pub(super) operation: Option<RowOperation>,
+    pub(super) update: bool,
+    pub(super) remove: bool,
+    pub(super) install: bool,
+}
+
 impl Session {
     pub(super) fn manager_available(
         &self,
@@ -40,24 +51,49 @@ impl Session {
                 .is_none_or(|manager| manager.presence == ManagerPresence::Available)
     }
 
+    pub(super) fn can_manage(&self, key: &PackageKey, prefs: &PowerStorePreferences) -> bool {
+        self.is_removable(key) && self.manager_available(key, prefs)
+    }
+
+    // Busy rows stay in the updates group while progress replaces the action.
+    pub(super) fn can_update(
+        &self,
+        package: &PackageSummary,
+        prefs: &PowerStorePreferences,
+    ) -> bool {
+        self.can_manage(&package.key, prefs) && package.has_actionable_update(&prefs.filters)
+    }
+
+    pub(super) fn capabilities(
+        &self,
+        package: &PackageSummary,
+        prefs: &PowerStorePreferences,
+    ) -> Capabilities {
+        let managed = self.can_manage(&package.key, prefs);
+        let operation = self.row_operation(&package.key);
+        let idle = managed && operation.is_none();
+        let installed = package.version.is_some();
+        Capabilities {
+            managed,
+            operation,
+            update: managed && installed && package.has_actionable_update(&prefs.filters),
+            remove: idle && installed,
+            install: idle && !installed && !self.installed_index.contains_key(&package.key),
+        }
+    }
+
     pub(super) fn eligible(
         &self,
         kind: OperationKind,
         package: &PackageSummary,
         prefs: &PowerStorePreferences,
     ) -> bool {
-        let key = &package.key;
-        self.is_removable(key)
-            && self.manager_available(key, prefs)
-            && self.row_operation(key).is_none()
-            && match kind {
-                OperationKind::Install => {
-                    package.version.is_none()
-                        && !self.installed_packages.iter().any(|row| row.key == *key)
-                }
-                OperationKind::Update => package.has_actionable_update(&prefs.filters),
-                OperationKind::Uninstall => package.version.is_some(),
-            }
+        let caps = self.capabilities(package, prefs);
+        match kind {
+            OperationKind::Install => caps.install,
+            OperationKind::Update => caps.update && caps.operation.is_none(),
+            OperationKind::Uninstall => caps.remove,
+        }
     }
 
     pub(super) fn ignorable(
@@ -65,9 +101,7 @@ impl Session {
         package: &PackageSummary,
         prefs: &PowerStorePreferences,
     ) -> bool {
-        self.is_removable(&package.key)
-            && self.row_operation(&package.key).is_none()
-            && !prefs.filters.is_ignored(&package.key)
+        self.capabilities(package, prefs).remove && !prefs.filters.is_ignored(&package.key)
     }
 
     pub(super) fn remaining_ignores(prefs: &PowerStorePreferences) -> usize {
@@ -362,22 +396,11 @@ impl Session {
         }
     }
 
-    /// Imported IDs need not occur in the current search results.
-    pub fn enqueue_import(&mut self, key: PackageKey, prefs: &PowerStorePreferences) {
-        if self.manager_available(&key, prefs) {
-            self.commit_targets(
-                vec![QueuedOperation {
-                    kind: OperationKind::Install,
-                    name: key.id.clone(),
-                    options: prefs.operation_options_for(&key),
-                    key,
-                }],
-                prefs,
-            );
-        }
-    }
-
-    fn commit_targets(&mut self, targets: Vec<QueuedOperation>, prefs: &PowerStorePreferences) {
+    pub(super) fn commit_targets(
+        &mut self,
+        targets: Vec<QueuedOperation>,
+        prefs: &PowerStorePreferences,
+    ) {
         for target in targets {
             if !self.is_removable(&target.key) || self.row_operation(&target.key).is_some() {
                 continue;
@@ -398,10 +421,32 @@ fn operation(
     package: &PackageSummary,
     prefs: &PowerStorePreferences,
 ) -> QueuedOperation {
+    // Installer defaults may refer to a different installation, e.g. system
+    // scope while this package belongs to the current user.
+    let options = if kind == OperationKind::Uninstall {
+        InstallOptions {
+            scope: package.scope.clone(),
+            ..Default::default()
+        }
+    } else {
+        let mut options = prefs.operation_options_for(&package.key);
+        if kind == OperationKind::Update
+            && package.key.manager == ManagerKind::WinGet
+            && prefs
+                .options
+                .get(&package.key)
+                .and_then(|entry| entry.scope.as_ref())
+                .is_none()
+        {
+            options.scope = package.scope.clone();
+        }
+        options
+    };
     QueuedOperation {
         kind,
         key: package.key.clone(),
         name: package.name.clone(),
-        options: prefs.operation_options_for(&package.key),
+        installed: InstalledTarget::from_row(package),
+        options,
     }
 }

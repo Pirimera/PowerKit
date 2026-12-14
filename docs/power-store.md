@@ -1,6 +1,6 @@
 # PowerStore design
 
-Implemented managers: WinGet, Scoop, Chocolatey and the developer CLIs (npm,
+PowerStore supports WinGet, Scoop, Chocolatey and the developer CLIs (npm,
 pip, Cargo, .NET Tool, Windows PowerShell, PowerShell 7, vcpkg). The
 Power Store workspace (installed table, expandable catalogue and activity,
 settings and details drawers) loads package lists on a worker thread
@@ -8,7 +8,7 @@ and runs a serial install / upgrade / uninstall queue. WinGet uses the
 `powerkit-winget-worker.exe` Packaged COM child; other managers run as CLI children
 off the UI thread (cancel ends the process tree). Opening Power Store (or returning
 to it) keeps the last Installed list on screen and refreshes managers in the
-background. Every finished Installed list is also saved to
+background. The latest accepted Installed list is also saved to
 `power-store-installed.txt` beside the settings file, so a cold start first shows
 that saved list (read on the list worker) with a fixed status line and progress
 indicator while the managers answer. A failed background refresh leaves the
@@ -24,6 +24,14 @@ software through existing Windows package managers. It is inspired by
 [UniGetUI](https://github.com/Devolutions/UniGetUI) (MIT), but it is not a port:
 it is written in Rust on PowerKit's own app window, WinUI 3 settings shell and
 settings writer. No code is copied from UniGetUI.
+
+The page, tray, periodic check and end of a successful batch use a shared
+inventory request. A check can reuse an active read. A refresh or mutation
+that invalidates it advances the generation and schedules a single follow-up.
+The session processes operation completion before list replies on each tick.
+An obsolete reply cannot change the rows, time, count, notification or cache.
+The first successful empty list reports zero updates. A missing check result
+remains unknown. Catalogue searches have their own generation and cancellation.
 
 ## Scope
 
@@ -77,10 +85,11 @@ Managers are identified by their icon in the settings drawers and the Source
 column. The icons are in `brand/package-managers/`, embedded by
 `window/manager_icon.rs`; most are unmodified copies of UniGetUI's (MIT) PNGs, and
 npm uses the npm organization avatar because UniGetUI's npm icon is the Node.js
-logo. The README there records the upstream commit, the license notice and the
-trademark note. Windows
-PowerShell and PowerShell 7 share one icon, as in UniGetUI. Replace or add icons
-only with assets whose license has been checked.
+logo. The [asset notes](../brand/package-managers/README.md) record the
+upstream commit, license notice and trademark information. Windows PowerShell
+and PowerShell 7 share one icon. These embedded manager logos remain visible
+when the user disables the optional icon database. Replace or add icons only
+with assets whose license has been checked.
 
 Each manager has a switch in the settings drawer and a `>` button beside it that
 opens that manager's own drawer (with a back button to the settings drawer). The
@@ -134,7 +143,9 @@ below 2.0 is treated as missing (the `list`/`outdated` shapes used here require
   so cancel and timeout terminate the processes it started too (`.cmd` shims run
   through `cmd.exe`); the job is not kill-on-close, so a finished install may
   leave processes it started on purpose. Stdout and stderr drain on separate
-  threads, so a chatty stderr cannot stall the child. List, search, details and
+  threads, so a chatty stderr cannot stall the child. Query stdout must be
+  complete and fit in 16 MiB. Operation output and stderr retain up to 256 KiB
+  per stream while the readers keep draining the pipes. List, search, details and
   probe calls (including the WinGet worker child) are bounded by
   `QUERY_TIMEOUT` (5 minutes) and then fail instead of loading forever;
   install, update and uninstall have no time limit and rely on cancel. A
@@ -150,8 +161,16 @@ below 2.0 is treated as missing (the `list`/`outdated` shapes used here require
 ## Developer CLI managers
 
 Global/user-scope only. Shared spawn/cancel remains `cli_process.rs`.
-`managers/mod.rs` asks every enabled manager at once, one thread per manager, and merges
-the answers in a fixed order, so the slowest manager sets the wait rather than the sum.
+`managers/queries.rs` permits one read at a time per manager across listing,
+discovery, details and probes. Different managers can run concurrently.
+Results merge in a fixed order. Starting another search cancels superseded
+catalogue work without cancelling installations. Chocolatey checks its version
+inside its listing job, once per list.
+
+The process port exposes exit code, stdout and stderr separately. Only
+`npm outdated` accepts exit code 1 when the output contains valid, nonempty
+update data. An empty successful comparison and invalid JSON have different
+outcomes. A failed npm or pip comparison keeps installed rows unchecked.
 
 | Manager | List | Updates | Discover | Ops |
 | --- | --- | --- | --- | --- |
@@ -210,16 +229,28 @@ Evidence: unpackaged native `aarch64-pc-windows-msvc` probe against
   `details <id> <source>` returns one `D` line with ten manifest fields
   (remote catalog first, then the installed one).
   Operations take `<verb> <id> <source> <scope> <architecture> <version>
-  <extra-args>` (empty arguments mean "unset"; install and upgrade apply them
-  through `InstallOptions`, uninstall applies only the scope), stream
-  `G\t<stage>\t<percent>` lines
-  (percent empty when WinGet reports none) and keep stdin open: any stdin line,
-  or the pipe closing because PowerKit exited, makes the child call `Cancel()`
+  <extra-args> <installed-version> <installed-scope>`. Empty arguments mean
+  unset. Installer preferences and the reviewed installation travel separately.
+  The operation verbs are `install`, `checked-update` and `checked-uninstall`.
+  Older workers cannot silently skip the target checks. Uninstall uses only the
+  installed scope, leaving it unset when unknown. A display name alone never
+  supplies a registry scope. Conflicting product-code scopes require WinGet
+  to identify the scope. An upgrade uses the installed scope unless the
+  package has its own explicit override.
+  The worker streams `G\t<stage>\t<percent>` lines, leaving percent empty
+  when WinGet reports none. A line on stdin or closing the pipe requests
+  cancellation. The parent checks before starting the child. The child checks
+  again after resolving the package and immediately before starting a change.
+  For an operation already in progress the child calls `Cancel()`
   on the WinGet async operation. The child polls the operation status on its
   own thread because `IAsyncOperationWithProgress` is not `Send`.
-- Upgrade resolves the package through the installed composite catalog (it
-  needs the installed version); install connects to the row's source catalog
-  (`winget` or `msstore`); uninstall uses the installed catalog.
+- Install connects to the row's source catalog (`winget` or `msstore`).
+  Upgrade and uninstall require a unique installed match for the reviewed ID,
+  source, version and scope. Upgrade also requires `IsUpdateAvailable`.
+  For WinGet MSIX identities the app distinguishes Store signatures, verified
+  non-Store signatures and unknown ownership. An incomplete enumeration or
+  unreadable signature leaves affected rows unverified. The worker repeats
+  the ownership check before an upgrade or removal.
 - Pin the ComInterop / winmd version deliberately and re-verify after WinGet
   upgrades. Prefer Size/GetAt over `for`/`IntoIterator` on projected WinRT
   vectors; the probe's iterator path hit `E_NOINTERFACE` while indexed access
@@ -263,11 +294,18 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
 - The installed table groups actionable updates above other packages in the
   All view. Local text filtering matches names, IDs and sources. Source
   checkboxes allow multiple choices, and scope filters by user or machine.
+  `PackageTextQuery` normalizes only search text and candidate fields. The
+  installed list and history match Turkish dotted and dotless I, Arabic-Indic
+  digits and text with or without common Arabic vowel marks. Original keys
+  and queries sent to external managers are unchanged.
   Status separates actionable, current, ignored or skipped, and unchecked
   packages. A comparison without a result cannot mark a package current.
   Partial manager failures keep the successful rows and report the failed
   sources. A failed npm, pip or Chocolatey outdated query also preserves that
-  manager's installed packages.
+  manager's installed packages. The session carries each manager identity
+  separately from its diagnostic text. Shortening a long message for history
+  preserves the source list and the distinction between a partial and total
+  failure.
 - Name, package ID, installed date and updated date support both sort directions.
   Missing dates sort last. The application column header toggles name order.
   Dates combine uninstall registry metadata, installation folder timestamps
@@ -295,9 +333,12 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   A failed lookup is retried after ten minutes. The UI thread only reads the
   in-memory cache; logos fill in as they finish. Rows still without an icon show
   the first letter of the name. The Settings drawer toggle (**on by default**)
-  controls steps 3 and the downloads of database icons; turning it off keeps
-  local and WinGet manifest logos. Not implemented: Microsoft Store API tile
-  icons for `msstore` rows and MSIX `Square44x44Logo` for local MSIX rows.
+  controls database lookup and downloads. Session-only fallback URLs stay
+  separate from manager metadata. Turning the switch off clears assignments
+  immediately and stops pending downloads. An in-flight request can finish
+  but late assignments are discarded. Local and WinGet manifest logos remain
+  available. Changing the switch requires no package-manager refresh.
+  Store API tiles and MSIX `Square44x44Logo` extraction remain open work.
 - Source, installed, catalogue and import checkboxes are binary. Only the
   header shows a dash for a partial selection of displayed rows. The WinUI
   checkbox template can leave a dash after clearing. PowerStore covers the
@@ -314,13 +355,16 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   Store-managed MSIX rows open `ms-windows-store://downloadsandupdates`.
   The overflow menu and inspector offer Uninstall for eligible packages.
   Store-managed packages and PowerKit are excluded from removal and update.
-  Single and bulk uninstall show names, sources and IDs. Confirmation checks
-  the original set, versions and options again. A changed set requires review
-  and cannot include a new package.
+  If MSIX ownership is uncertain, Refresh lets the user retry verification.
+  The row, inspector and selection counts consult the same operation rules.
+  Single and bulk uninstall show names, sources, IDs, versions and known
+  scopes. Confirmation checks the original set, versions and options again.
+  A changed set requires review and cannot include a new package.
 - Find packages opens a trailing-edge overlay, on the left in Arabic. The
   panel spans 520–620 DIPs where space permits and fills the pane when
   expanded or narrow. Its query, source, results and selection are independent
-  of installed filters. Each list rejects stale responses. Opening details
+  of installed filters. The closed panel retains its search state without
+  rebuilding catalogue rows for each application snapshot. Opening details
   keeps results mounted for Back. The editor and result use element references
   to restore keyboard focus. Closing the panel leaves the queue running.
 - Package details show supported options. Save and install or Save and update
@@ -351,9 +395,18 @@ automatically.
   package that moved into the same position. Clear pending leaves the running
   item alone. WinGet cancellation may wait for an external installer to finish
   a stage. Shutdown requests cancellation, waits up to two seconds and detaches.
+- Each queued update or removal carries the installed version and scope along
+  with the manager, source and package ID. The session rechecks eligibility
+  and identity before starting it. A changed installation invalidates the
+  previous approval. A fresh removal review may open when no other review
+  or retry lookup is pending. Conflicting or ambiguous requests are skipped.
 - History filters by package, operation and outcome. The output expander
   shows the retained log and supports copying it. List diagnostics are scoped
-  to the current session. A manual retry checks the current package, manager,
+  to the current session. A session sequence identifies expanded rows so two
+  identical attempts within one minute can be inspected independently.
+  Entries loaded from disk receive nonpositive IDs without changing the
+  history file format. History and diagnostics use virtualized rows in the
+  existing drawer viewport. A manual retry checks the current package, manager,
   eligibility and options before confirmation. Install retry looks up the
   exact ID on its source off the UI thread without replacing catalogue results.
 - All manager calls, network access and process waits run on worker threads.
@@ -393,8 +446,16 @@ Options are reused for later updates of the same package. Operation history is
 one tab-escaped line per operation), written through a temporary file and a
 rename after each finished operation. It keeps the 200 most recent operations
 and at most 4 KiB of log text per operation; the smoke test never loads or
-writes it. The queue, search results and update lists are not persisted; a
-restart starts with an empty queue.
+writes it. The queue, search results and update lists are temporary.
+
+`persistence.rs` runs an ordered worker for history reads, appends, clears
+and inventory writes. A pending inventory snapshot can be replaced by a newer
+one before serialization. A failed history read protects the existing file
+until a successful reload or an explicit clear. The UI reports read or write
+failures separately from package outcomes. Inventory files keep the
+`powerkit-installed=1` header. An `icons\tmanager` line identifies direct
+manager URLs. For older files, local icons are retained and network URLs
+are deferred until a fresh manager response identifies their origin.
 
 ## Export format
 
@@ -403,8 +464,14 @@ the WinGet part directly. Packages from other managers and per-package options
 are stored under a top-level `PowerKit` object in the same file. The product
 exports installed packages that WinGet correlates with a catalog (ARP-only rows
 cannot be reinstalled) and writes the file through a temporary file and a
-rename. Import parses both parts, shows every package with a checkbox,
-stores imported options and queues installs only for the rows left selected.
+rename. A partial export reports manager issues alongside the number written.
+Import reads and merges both sections on a worker, preserving file order.
+An unsupported PowerKit schema stops import. Invalid or duplicate entries
+that are skipped are counted. The preview shows the effective options
+for selected entries and flags unavailable managers, existing installations,
+invalid options and the 512-entry preference limit. Only eligible selected
+rows enter the queue with their reviewed options after any required save
+succeeds. Blocked rows remain available for review.
 
 Checked by hand: a `winget export` file with an added `PowerKit` section was
 accepted by `winget import --ignore-versions --no-upgrade
@@ -430,14 +497,19 @@ updates in case schema validation tightens.
   and tray (lists, selection, periodic checks, details, history,
   export/import) and runs a serial install/update/uninstall queue off the UI
   thread with progress and cancel. `mod.rs` keeps the state and the public
-  API. `listing.rs` loads both lists, `snapshot.rs` projects their state,
+  API. `listing.rs` loads both lists, `selection.rs` indexes installed keys and
+  applies the filters, `navigation.rs` handles the drawers,
+  `snapshot.rs` projects their state,
   `targets.rs` checks eligibility and confirmations, `operations.rs` runs the
   queue and `problems.rs` retains failures. `logo_loader.rs` loads logos.
+  `transfer.rs` handles import and export, and `persistence.rs` orders the
+  history and inventory file operations.
   `file_dialog.rs` in the platform crate holds the modal JSON open/save
   dialogs.
 - `crates/ui/reactor/src/window/store_page.rs` renders the installed workspace,
-  `store_catalogue.rs` the catalogue and `store_drawer.rs` the inspector, activity
-  and settings panels.
+  with `store_page/filters.rs` and `store_page/row.rs` for filters and row actions.
+  `store_catalogue.rs` renders the catalogue. The `store_drawer/` modules separate
+  the inspector, activity and settings panels.
 - `third_party/winget/Microsoft.Management.Deployment.winmd`: vendored build
   input (ComInterop 1.29.380). `build.rs` generates bindings into `OUT_DIR` and
   copies the winmd next to `powerkit.exe`; packaging copies it into the stage
@@ -456,6 +528,12 @@ updates in case schema validation tightens.
   so on) keep their technical detail text.
 
 ## Open questions
+
+- The latest queue checks, signature classification, cancellation, icon
+  preferences and inventory races have synthetic tests. The earlier WinGet
+  smoke runs above predate these changes. Live WinGet matching, changes to
+  installed packages, network downloads and Store signature failures have
+  not been retested by hand for this revision.
 
 - The revised workspace still needs a live WinUI check of layout, keyboard
   focus and scroll restoration at minimum and wide sizes, high contrast, text

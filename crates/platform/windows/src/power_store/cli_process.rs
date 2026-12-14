@@ -8,13 +8,14 @@
 use super::broker::terminate_pid;
 use super::winget::ManagerError;
 use powerkit_app::controller::power_store::CatalogError;
-use powerkit_app::controller::power_store::managers::{Cancel, Programs};
+use powerkit_app::controller::power_store::managers::{ProgramOutput, ProgramRun, Programs};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -28,6 +29,10 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(100);
 /// How long the pipes may stay open after the child exits or is terminated.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// A query must parse the entire document. Diagnostics and operation output
+/// only retain the final part of a long log.
+const MAX_QUERY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOG_BYTES: usize = 256 * 1024;
 
 /// Resolve `name` on PATH, returning the first existing file path.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -66,13 +71,13 @@ impl Programs for Runner {
         &self,
         program: &Path,
         args: &[&str],
-        cancel: Option<&Cancel>,
-    ) -> Result<String, CatalogError> {
+        mode: ProgramRun<'_>,
+    ) -> Result<ProgramOutput, CatalogError> {
         let mut command = Command::new(program);
         command.args(args);
         let label = program_label(program);
-        let timeout = cancel.is_none().then_some(QUERY_TIMEOUT);
-        Ok(run(&label, command, cancel, timeout)?.into_stdout(&label)?)
+        let timeout = matches!(mode, ProgramRun::Query(_)).then_some(QUERY_TIMEOUT);
+        Ok(run(&label, command, mode, timeout)?)
     }
 }
 
@@ -82,8 +87,9 @@ pub fn run_command_stdout(
     label: &str,
     command: Command,
     timeout: Duration,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, ManagerError> {
-    run(label, command, None, Some(timeout)).map(|captured| captured.stdout)
+    run(label, command, ProgramRun::Query(cancelled), Some(timeout)).map(|captured| captured.stdout)
 }
 
 fn program_label(program: &Path) -> String {
@@ -94,32 +100,15 @@ fn program_label(program: &Path) -> String {
         .to_string()
 }
 
-struct Captured {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-}
-
-impl Captured {
-    fn into_stdout(self, label: &str) -> Result<String, ManagerError> {
-        if self.status.success() {
-            return Ok(self.stdout);
-        }
-        let detail = self.stderr.trim();
-        Err(ManagerError::Operation(if detail.is_empty() {
-            format!("{label} exited with {}", self.status)
-        } else {
-            detail.to_string()
-        }))
-    }
-}
-
 fn run(
     label: &str,
     mut command: Command,
-    cancel: Option<&Cancel>,
+    mode: ProgramRun<'_>,
     timeout: Option<Duration>,
-) -> Result<Captured, ManagerError> {
+) -> Result<ProgramOutput, ManagerError> {
+    if mode.is_cancelled() {
+        return Err(ManagerError::Cancelled);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -130,17 +119,18 @@ fn run(
     // A grandchild started before this assignment escapes the job; DRAIN_GRACE still
     // bounds the wait for any pipe it keeps open.
     let tree = ProcessTree::adopt(&child);
-    if let Some(cancel) = cancel {
+    if let ProgramRun::Operation(cancel) = mode {
         // The direct child ends at once; the loop below then ends its tree.
         let pid = child.id();
         cancel.attach(move || {
             let _ = terminate_pid(pid);
         });
     }
-    let pipes = Pipes::drain(&mut child);
+    let query = matches!(mode, ProgramRun::Query(_));
+    let pipes = Pipes::drain(&mut child, query);
     let started = Instant::now();
     let outcome = loop {
-        if cancel.is_some_and(Cancel::is_cancelled) {
+        if mode.is_cancelled() {
             break Err(ManagerError::Cancelled);
         }
         if let Some(limit) = timeout.filter(|limit| started.elapsed() >= *limit) {
@@ -155,7 +145,7 @@ fn run(
             Err(error) => break Err(ManagerError::Operation(format!("wait failed: {error}"))),
         }
     };
-    if let Some(cancel) = cancel {
+    if let ProgramRun::Operation(cancel) = mode {
         cancel.detach();
     }
     if outcome.is_err() {
@@ -165,9 +155,10 @@ fn run(
         let _ = child.kill();
         let _ = child.wait();
     }
-    let (stdout, stderr) = pipes.collect(DRAIN_GRACE);
-    outcome.map(|status| Captured {
-        status,
+    let status = outcome?;
+    let (stdout, stderr) = pipes.collect(label, query, DRAIN_GRACE)?;
+    Ok(ProgramOutput {
+        code: status.code(),
         stdout,
         stderr,
     })
@@ -211,65 +202,100 @@ impl Drop for ProcessTree {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Stream {
-    Out,
-    Err,
+/// Each reader drains its entire stream independently and sends at most
+/// one bounded answer. Capping a channel of chunks would deadlock a child
+/// with more output than the channel can hold while the parent waits.
+struct Pipes {
+    stdout: Receiver<Capture>,
+    stderr: Receiver<Capture>,
 }
-
-/// Chunks from both pipes; a stream's sender drops when its pipe closes.
-struct Pipes(Receiver<(Stream, Vec<u8>)>);
 
 impl Pipes {
-    fn drain(child: &mut Child) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        if let Some(stdout) = child.stdout.take() {
-            spawn_reader(stdout, Stream::Out, sender.clone());
+    fn drain(child: &mut Child, query: bool) -> Self {
+        let limit = if query {
+            MAX_QUERY_BYTES
+        } else {
+            MAX_LOG_BYTES
+        };
+        Self {
+            stdout: spawn_reader(child.stdout.take().expect("piped stdout"), limit),
+            stderr: spawn_reader(child.stderr.take().expect("piped stderr"), MAX_LOG_BYTES),
         }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_reader(stderr, Stream::Err, sender);
-        }
-        Self(receiver)
     }
 
-    /// Everything both pipes delivered until they closed or `grace` ran out.
-    fn collect(self, grace: Duration) -> (String, String) {
+    fn collect(
+        self,
+        label: &str,
+        query: bool,
+        grace: Duration,
+    ) -> Result<(String, String), ManagerError> {
         let deadline = Instant::now() + grace;
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        while let Ok((stream, chunk)) = self
-            .0
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            match stream {
-                Stream::Out => out.extend_from_slice(&chunk),
-                Stream::Err => err.extend_from_slice(&chunk),
-            }
+        let receive = |rx: Receiver<Capture>| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        };
+        let stdout = receive(self.stdout);
+        if query && stdout.as_ref().is_none_or(|output| output.incomplete) {
+            return Err(ManagerError::Operation(format!(
+                "{label} output was incomplete or exceeded {MAX_QUERY_BYTES} bytes"
+            )));
         }
-        (
-            String::from_utf8_lossy(&out).into_owned(),
-            String::from_utf8_lossy(&err).into_owned(),
-        )
+        let stderr = receive(self.stderr);
+        Ok((
+            stdout.map(Capture::text).unwrap_or_default(),
+            stderr.map(Capture::text).unwrap_or_default(),
+        ))
     }
 }
 
-fn spawn_reader(
-    mut pipe: impl Read + Send + 'static,
-    stream: Stream,
-    sender: Sender<(Stream, Vec<u8>)>,
-) {
+struct Capture {
+    bytes: VecDeque<u8>,
+    incomplete: bool,
+}
+
+impl Capture {
+    fn text(mut self) -> String {
+        let text = String::from_utf8_lossy(self.bytes.make_contiguous());
+        if self.incomplete {
+            format!("[output truncated]\n{text}")
+        } else {
+            text.into_owned()
+        }
+    }
+}
+
+fn spawn_reader(mut pipe: impl Read + Send + 'static, limit: usize) -> Receiver<Capture> {
+    let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut buffer = [0u8; 8192];
-        while let Ok(read) = pipe.read(&mut buffer) {
-            if read == 0 || sender.send((stream, buffer[..read].to_vec())).is_err() {
-                break;
+        let mut bytes = VecDeque::new();
+        let mut incomplete = false;
+        loop {
+            let read = match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    incomplete = true;
+                    break;
+                }
+            };
+            let overflow = (bytes.len() + read).saturating_sub(limit);
+            if overflow > 0 {
+                incomplete = true;
+                bytes.drain(..overflow.min(bytes.len()));
             }
+            bytes.extend(&buffer[read.saturating_sub(limit)..read]);
         }
+        let _ = tx.send(Capture { bytes, incomplete });
     });
+    rx
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use powerkit_app::controller::power_store::managers::Cancel;
 
     fn cmd(script: &str) -> Command {
         let mut command = Command::new("cmd.exe");
@@ -300,8 +326,14 @@ mod tests {
     fn a_full_stderr_pipe_does_not_stall_stdout() {
         // ~200 KB on stderr is far past the pipe buffer; reading stdout first used to hang.
         let script = "\"(for /l %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789 1>&2) & echo done\"";
-        let captured = run("cmd", cmd(script), None, Some(Duration::from_secs(60))).unwrap();
-        assert!(captured.status.success());
+        let captured = run(
+            "cmd",
+            cmd(script),
+            ProgramRun::Query(None),
+            Some(Duration::from_secs(60)),
+        )
+        .unwrap();
+        assert_eq!(captured.code, Some(0));
         assert_eq!(captured.stdout.trim(), "done");
         assert!(captured.stderr.len() > 150_000);
     }
@@ -314,7 +346,7 @@ mod tests {
         let result = run(
             "cmd",
             cmd("ping -n 30 127.0.0.1"),
-            None,
+            ProgramRun::Query(None),
             Some(Duration::from_millis(500)),
         );
         assert!(
@@ -324,30 +356,70 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_handle_stops_the_child() {
+    fn pre_cancelled_operations_and_queries_never_attempt_to_spawn() {
         let cancel = Cancel::default();
         cancel.cancel();
+        let obsolete = std::sync::atomic::AtomicBool::new(true);
+        for mode in [
+            ProgramRun::Operation(&cancel),
+            ProgramRun::Query(Some(&obsolete)),
+        ] {
+            // Attempting to launch a missing tool would be a start error.
+            let result = run(
+                "missing",
+                Command::new("no-such-dir/definitely-missing-tool"),
+                mode,
+                None,
+            );
+            assert!(matches!(result, Err(ManagerError::Cancelled)));
+        }
+    }
+
+    #[test]
+    fn a_superseded_query_can_stop_a_slow_child() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(false);
         let started = Instant::now();
-        let result = run("cmd", cmd("ping -n 30 127.0.0.1"), Some(&cancel), None);
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                flag.store(true, Ordering::Release);
+            });
+            run(
+                "cmd",
+                cmd("ping -n 30 127.0.0.1"),
+                ProgramRun::Query(Some(&flag)),
+                Some(Duration::from_secs(5)),
+            )
+        });
         assert!(matches!(result, Err(ManagerError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
-    fn failure_reports_stderr_or_exit_status() {
-        let quiet = run("cmd", cmd("exit 3"), None, Some(Duration::from_secs(30))).unwrap();
-        assert!(
-            matches!(quiet.into_stdout("tool"), Err(ManagerError::Operation(message)) if message.starts_with("tool exited with"))
-        );
-        let loud = run(
+    fn failed_commands_keep_both_streams_and_their_exit_status() {
+        let output = run(
             "cmd",
-            cmd("echo broken 1>&2 & exit 1"),
-            None,
+            cmd("echo data & echo broken 1>&2 & exit 1"),
+            ProgramRun::Query(None),
             Some(Duration::from_secs(30)),
         )
         .unwrap();
-        assert!(
-            matches!(loud.into_stdout("tool"), Err(ManagerError::Operation(message)) if message == "broken")
-        );
+        assert_eq!(output.code, Some(1));
+        assert_eq!(output.stdout.trim(), "data");
+        assert_eq!(output.stderr.trim(), "broken");
+    }
+
+    #[test]
+    fn oversized_results_are_never_parsed_and_logs_keep_a_bounded_tail() {
+        let pipes = || Pipes {
+            stdout: spawn_reader(std::io::Cursor::new(vec![b'x'; 50_000]), 40),
+            stderr: spawn_reader(std::io::Cursor::new(b"0123456789"), 4),
+        };
+        let error = pipes().collect("sample", true, DRAIN_GRACE).unwrap_err();
+        assert!(error.to_string().contains("incomplete"));
+        let (stdout, stderr) = pipes().collect("sample", false, DRAIN_GRACE).unwrap();
+        assert_eq!(stdout, format!("[output truncated]\n{}", "x".repeat(40)));
+        assert_eq!(stderr, "[output truncated]\n6789");
     }
 }

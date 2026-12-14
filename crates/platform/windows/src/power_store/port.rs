@@ -42,6 +42,14 @@ impl PackageCatalog for Catalog {
     ) -> Result<powerkit_app::controller::power_store::managers::SearchList, CatalogError> {
         managers().search(query, source)
     }
+    fn search_current(
+        &self,
+        query: &str,
+        source: Option<&str>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<powerkit_app::controller::power_store::managers::SearchList, CatalogError> {
+        managers().search_current(query, source, cancelled)
+    }
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError> {
         managers().details(key)
     }
@@ -78,7 +86,19 @@ impl PackageCatalog for Catalog {
         icon_db::resolve(packages)
     }
     fn fetch_icons(&self, locations: &[String], on_ready: &(dyn Fn() + Sync)) {
-        icons::prefetch_remote(locations, on_ready);
+        icons::prefetch_remote(
+            locations,
+            &std::sync::atomic::AtomicBool::new(false),
+            on_ready,
+        );
+    }
+    fn fetch_current_icons(
+        &self,
+        locations: &[String],
+        cancelled: &std::sync::atomic::AtomicBool,
+        on_ready: &(dyn Fn() + Sync),
+    ) {
+        icons::prefetch_remote(locations, cancelled, on_ready);
     }
     fn write_text(&self, path: &Path, text: &str) -> io::Result<()> {
         file_write::write_replacing(path, text)

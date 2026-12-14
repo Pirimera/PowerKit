@@ -3,6 +3,9 @@
 use super::*;
 
 const HEADER: &str = "powerkit-installed=1";
+// Older readers skip this metadata line. Older writers could store database
+// URLs indistinguishably from WinGet manifest URLs in the same icon field.
+const MANAGER_ICONS: &str = "icons\tmanager";
 const CHECKED: &str = "checked";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,7 +18,10 @@ pub struct InstalledCache {
 
 impl InstalledCache {
     pub fn serialize(&self) -> String {
-        let mut text = format!("{HEADER}\n{CHECKED}\t{}\n", escape_field(&self.checked_at));
+        let mut text = format!(
+            "{HEADER}\n{MANAGER_ICONS}\n{CHECKED}\t{}\n",
+            escape_field(&self.checked_at)
+        );
         for package in &self.packages {
             let Some(key) = encode_package_key(&package.key) else {
                 continue;
@@ -46,6 +52,7 @@ impl InstalledCache {
         if lines.next() != Some(HEADER) {
             return None;
         }
+        let manager_icons = lines.clone().next() == Some(MANAGER_ICONS);
         let mut cache = Self::default();
         for line in lines {
             let fields: Vec<String> = line.split('\t').map(unescape_field).collect();
@@ -79,7 +86,17 @@ impl InstalledCache {
                         scope: optional(scope),
                         install_date: optional(install_date),
                         updated_at: optional(updated_at),
-                        icon: optional(icon),
+                        // Defer old, unattributed network locations to the next
+                        // manager response. Local icons remain usable immediately.
+                        icon: optional(icon).filter(|location| {
+                            manager_icons
+                                || !["https://", "http://"].iter().any(|scheme| {
+                                    location
+                                        .trim_start()
+                                        .get(..scheme.len())
+                                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                                })
+                        }),
                     });
                 }
                 _ => {}
@@ -91,4 +108,22 @@ impl InstalledCache {
 
 fn flag(value: bool) -> &'static str {
     if value { "1" } else { "0" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_inventory_preserves_rows_but_cannot_replay_ambiguous_network_icons() {
+        let old = "powerkit-installed=1\nchecked\tnow\n\
+            winget|winget|App\tApp\t1\t\t0\t\t\t\thttps://example.invalid/old.png\t0\n\
+            winget|winget|Local\tLocal\t1\t\t0\t\t\t\tlocal.ico\t0\n";
+        let mut cache = InstalledCache::parse(old).unwrap();
+        assert_eq!(cache.packages.len(), 2);
+        assert_eq!(cache.packages[0].icon, None);
+        assert_eq!(cache.packages[1].icon.as_deref(), Some("local.ico"));
+        cache.packages[0].icon = Some("https://example.invalid/manifest.png".into());
+        assert_eq!(InstalledCache::parse(&cache.serialize()), Some(cache));
+    }
 }
