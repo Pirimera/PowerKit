@@ -27,12 +27,15 @@ PowerStore, paket yöneticilerini arka planda denetlerken son kaydedilen
 listeyi gösterir. En üstte **Güncellemesi olanlar**, ardından **Yüklü
 uygulamalar** yer alır. Başlığın altındaki ince ilerleme çizgisi ve kısa
 ileti yenileme durumunu gösterir. Liste değişirken filtreler aynı yerde kalır.
+**Son denetim**, son başarılı denetimden beri geçen süreyi gösterir.
+Örneğin “5 dakika önce” yazısının üzerine geldiğinizde tam tarih ve saati
+görebilirsiniz.
 
 | Denetim | Ne yapar |
 | --- | --- |
 | Filtre kutusu | Yazdıkça yüklü paketleri ada, kimliğe veya kaynağa göre süzer |
 | Kaynaklar | Seçtiğiniz bir veya daha fazla kaynaktaki paketleri gösterir |
-| Durum | **Tümü**, **Güncelleme var**, **Güncel**, **Yoksayılan / Atlanan** veya **Denetlenemedi** seçeneklerini sunar |
+| Durum | **Tümü**, **Güncelleme var**, **Güncel**, **Yok sayılan ve atlanan** veya **Denetlenemedi** seçeneklerini sunar |
 | Kapsam | Yalnızca hesabınız için veya tüm bilgisayar için kurulan paketleri gösterir |
 | Sıralama | Ada, paket kimliğine, yüklenme tarihine veya son güncellemeye göre sıralar |
 | Yenile | Yöneticilerden güncel listeyi ister |
@@ -52,18 +55,20 @@ Paket seçmek için satırları işaretleyin. Tablo başlığındaki kutu, geçe
 sonuç listesindeki satırları seçer. 500'den fazla eşleşme varsa tabloda
 ilk 500 paket görünür. Diğer paketlere ulaşmak için listeyi filtreleyin.
 
-- Filtre değişince seçimleriniz korunur. İşlem çubuğunda görünen ve gizli
-  seçimlerin sayıları ayrı gösterilir. Her komutun yanındaki sayı, görünen
-  paketlerden kaçının o işleme uygun olduğunu belirtir.
-- **Güncelle**, **Güncellemeleri yoksay** ve **Kaldır** yalnızca listede
+- Filtreyi değiştirince seçimleriniz korunur. “5 seçili · 2 gizli” ifadesi,
+  seçtiğiniz beş paketten üçünün listede göründüğü anlamına gelir.
+  Komutun yanındaki sayı, görünen paketlerden kaçının işleme uygun olduğunu
+  belirtir.
+- **Güncelle**, **Güncellemeleri yok say** ve **Kaldır** yalnızca listede
   görünen, seçili ve işleme uygun paketlere uygulanır. Örneğin iki uygulama
   seçip birini filtreyle gizlerseniz kaldırma onayında yalnızca görünen
   uygulama yer alır. **Seçimi temizle** gizli seçimleri de temizler.
 - Seçim yokken **Görünenleri güncelle**, listedeki uygun güncellemeleri sıraya
   alır. Tepsi menüsündeki **Tümünü güncelle**, gizli paketler de dahil olmak
   üzere tüm uygun güncellemeleri kapsar.
-- Tek bir uygulamayı kaldırmak için satırdaki **⋯** menüsünden **Kaldır…**
-  komutunu veya **Ayrıntılar** panelindeki **Kaldır** düğmesini seçin.
+- Ayrıntıları açmak için paket adını veya **⋯** menüsündeki **Ayrıntıları
+  göster** komutunu seçin. Tek bir uygulamayı kaldırmak için **⋯** menüsündeki
+  ya da paket ayrıntılarındaki **Kaldır…** komutunu kullanın.
   Kaldırmayı onaylamadan önce paket adlarını ve kaynakları gözden geçirin.
   Vazgeçerseniz sıraya işlem eklenmez. Microsoft Store uygulamaları ve
   PowerKit buradan kaldırılamaz.
@@ -98,9 +103,9 @@ seçenekleri** bölümünü genişletin.
 
 | Seçenek | Destekleyen yöneticiler |
 | --- | --- |
-| Kapsam (Kullanıcı veya Makine), Mimari | WinGet |
+| Kapsam (Bu kullanıcı veya Tüm kullanıcılar), Mimari | WinGet |
 | Sürüm | WinGet, Scoop, Chocolatey, pip |
-| Ek yükleyici bağımsız değişkenleri | WinGet, Chocolatey |
+| Yükleyiciye iletilecek ek parametreler | WinGet, Chocolatey |
 
 Buradaki mimari seçimi, kurulumda kullanmak istediğiniz mimariyi belirtir.
 Tercihlerinizi saklamak için **Kaydet** düğmesini seçin. Hemen uygulamak
@@ -118,17 +123,18 @@ açabilirsiniz. **PowerStore güncellemeleri kendiliğinden kurmaz.**
 | Komut | Etkisi |
 | --- | --- |
 | Bu sürümü atla | Önerilen sürümü gizler. Daha yeni bir sürüm yeniden önerilebilir |
-| Güncellemeleri yoksay | **Yoksaymayı kaldır** komutunu seçene kadar bu paketin güncellemelerini gizler |
+| Güncellemeleri yok say | **Yok saymayı bırak** komutunu seçene kadar bu paketin güncellemelerini gizler |
 
-## Sıradakiler ve Geçmiş
+## İşlemler
 
-Başlıktaki saat simgesini veya canlı işlem özetini seçin. Açılan panelde
-iki sekme bulunur.
+Başlıktaki **İşlemler** düğmesini veya canlı işlem özetini seçin.
+İşlem yokken doğrudan geçmişi görürsünüz.
 
-- **Sıradakiler** çalışan işlemi ve bekleyen paketleri gösterir. İşlemler
-  sırayla, birer birer çalışır. Çalışan işlem için **İşlemi iptal et**,
-  tek bir bekleyen paket için **Sıradan çıkar** komutunu kullanın.
-  **Bekleyenleri iptal et**, çalışan işlemi etkilemeden bekleyenleri temizler.
+- İşlemler sırayla yürütülür. Panelin üstünde devam eden işlemin ilerlemesini
+  izleyebilir veya **İşlemi iptal et** düğmesini kullanabilirsiniz.
+- Kuyrukta başka paketler varsa **Bekleyenler** bölümünü genişletin. Tek bir
+  paket için **Kuyruktan çıkar** komutunu seçin. **Bekleyenleri iptal et**,
+  devam eden işlemi etkilemeden sırada bekleyen tüm işlemleri iptal eder.
 - **Geçmiş** son 200 işlemi saklar. Paket adı veya kimliğiyle arama
   yapabilir, işlem türüne ve sonuca göre filtreleyebilirsiniz. Kayıtlı metni
   okumak veya kopyalamak için **İşlem çıktısı** bölümünü açın. Her kayıtta
@@ -155,12 +161,12 @@ Dişli düğmesiyle **PowerStore ayarları** panelini açın.
 | Ayar | Ne yapar |
 | --- | --- |
 | Paket yöneticileri | Yöneticileri listeleme, arama ve güncelleme denetimi için açıp kapatır. Yöneticinin yanındaki okla kullanılacak programı, WinGet için varsayılan kapsam ve mimariyi veya vcpkg için varsayılan hedef üçlüsünü seçebilirsiniz |
-| Güncelleme denetim aralığı | 15 dakikadan 7 güne kadar ayarlanabilir |
-| Güncelleme bildirimi göster | Yeni güncellemeler için bildirim gösterir |
+| Güncelleme denetimi sıklığı | 15 dakikadan 7 güne kadar ayarlanabilir |
+| Güncelleme bildirimleri | Yeni güncellemeler için bildirim gösterir |
 | Kompakt satırlar | Paket satırları arasındaki boşluğu azaltır |
 | Paket kimliklerini göster, Tarihleri göster | Satırlardaki ek bilgilerin görünürlüğünü ayarlar |
-| Uzak paket logoları | Eksik logoları UniGetUI simge veritabanından indirir. Varsayılan olarak açıktır ve ağ bağlantısı gerektirir |
-| Yoksayılan paketler, Atlanan sürümler | Bu listelerden paket veya sürüm çıkarmanızı sağlar |
+| Paket logolarını indir | Eksik logoları UniGetUI simge veritabanından indirir. Varsayılan olarak açıktır ve ağ bağlantısı gerektirir |
+| Yok sayılan paketler, Atlanan sürümler | Bu listelerden paket veya sürüm çıkarmanızı sağlar |
 | Dışa aktar, İçe aktar | Kurulu paketleri dosyaya kaydeder veya dosyadan seçtiğiniz paketleri kurar |
 
 PowerStore yeniden başlatıldığında görünüm tercihlerinizi hatırlar.
@@ -175,7 +181,7 @@ istediğiniz paketleri işaretli bırakın.
 ## Bilmekte fayda var
 
 - `local` olarak listelenen yazılımların bilinen bir güncelleme kaynağı yoktur.
-- **Store'da güncelle** komutu, Store uygulamaları için Microsoft Store'un
+- **Store’da güncelle** komutu, Store uygulamaları için Microsoft Store'un
   güncellemeler sayfasını açar. PowerKit de güncellemelerini Microsoft
   Store üzerinden alır.
 - WinGet eksik veya eskiyse Microsoft Store'dan **App Installer**'ı kurun

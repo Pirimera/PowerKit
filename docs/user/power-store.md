@@ -27,12 +27,14 @@ PowerStore shows the last saved list while it checks the managers in the
 background. **Updates available** comes first, followed by **Installed
 applications**. A thin progress bar and a brief message below the title
 show the refresh status. The filters stay in place as the list changes.
+**Last checked** shows how long ago the last successful check ran. Hover
+over the message to see its exact local date and time.
 
 | Control | What it does |
 | --- | --- |
 | Filter box | Matches an installed package's name, ID or source as you type |
 | Sources | Shows packages from one or more selected sources |
-| Status | Choose **All**, **Updates**, **Up to date**, **Ignored / Skipped** or **Not checked** |
+| Status | Choose **All**, **Updates**, **Up to date**, **Ignored and skipped** or **Not checked** |
 | Scope | Filters by installations for your account or the whole computer |
 | Sort | Orders packages by name, package ID, install date or last update |
 | Refresh | Requests an updated list from the managers |
@@ -51,8 +53,8 @@ Tick rows to select packages. The checkbox in the table header selects
 the rows in the current results. If there are more than 500 matches, the
 table shows the first 500. Narrow the list to reach another package.
 
-- Changing a filter keeps your selection. The action bar counts visible
-  and hidden selections separately. Each command shows how many visible
+- Changing a filter keeps your selection. The action bar shows the total
+  selection and how many of those packages are hidden. Each command shows how many visible
   packages qualify for that action.
 - **Update**, **Ignore updates** and **Uninstall** act only on eligible
   selected rows in the current results. For example, if you select two apps
@@ -61,8 +63,9 @@ table shows the first 500. Narrow the list to reach another package.
 - With no selection, **Update visible** queues the eligible updates in
   the displayed list. The tray menu's **Update all** covers eligible
   updates across the whole list, including hidden packages.
-- To remove one app, choose **Uninstall…** from its **⋯** menu or open
-  **Details** and choose **Uninstall**. Review the package names and
+- Select the package name or choose **Show details** from its **⋯** menu
+  to inspect a package. To remove it, choose **Uninstall…** in that menu
+  or in the package details. Review the package names and
   sources before confirming any removal. Cancelling adds nothing to the
   queue. Microsoft Store apps and PowerKit itself cannot be removed here.
 
@@ -88,14 +91,14 @@ uninstalled packages, try another name or source.
 ## Package details and install options
 
 Choose a package name to see its source, versions and, when available,
-publisher, description, license and homepage. Expand **Install options**
+publisher, description, license and homepage. Expand **Installation options**
 to set preferences for this package and its future updates.
 
 | Option | Available for |
 | --- | --- |
-| Scope (User or Machine), Architecture | WinGet |
+| Scope (Current user or All users), Architecture | WinGet |
 | Version | WinGet, Scoop, Chocolatey, pip |
-| Extra installer arguments | WinGet, Chocolatey |
+| Additional installer arguments | WinGet, Chocolatey |
 
 Architecture here is a preference for the installer. Choose **Save** to
 keep your changes, or **Save and install** or **Save and update** to
@@ -114,15 +117,16 @@ automatically.**
 | Skip this version | Hides the offered version. A later version can appear again |
 | Ignore updates | Hides updates for this package until you choose **Stop ignoring** |
 
-## Queue and history
+## Operations
 
-Choose the clock or the live operation summary in the header. The same
-panel has two tabs.
+Choose **Operations** or the live summary in the header. When nothing
+is running, the panel opens directly to your history.
 
-- **Queue** shows the current operation and the packages waiting behind it.
-  Operations run one at a time. Use **Cancel operation** for the running
-  item, **Remove from queue** for one waiting item, or **Cancel pending**
-  to clear all waiting items and leave the current operation running.
+- Operations run one at a time. The current operation appears above
+  history with a progress bar and **Cancel operation**.
+- When more packages are waiting, expand **Pending** to review them.
+  Choose **Remove from queue** for a single item. **Cancel all pending**
+  clears the waiting items and leaves the current operation running.
 - **History** keeps the latest 200 operations. Search by package name or
   ID and filter by operation and result. Expand **Operation output** to
   read or copy the saved text. PowerStore saves up to 4 KiB per entry and
@@ -150,10 +154,10 @@ Use the gear to open **PowerStore settings**.
 | --- | --- |
 | Package managers | Turns managers on or off for lists, searches and update checks. Use the arrow beside a manager to choose its program, the default WinGet scope and architecture, or the default vcpkg triplet |
 | Update check interval | From 15 minutes to 7 days |
-| Notify about updates | Shows a notification for new updates |
+| Update notifications | Shows a notification for new updates |
 | Compact rows | Reduces the spacing between package rows |
 | Show package IDs, Show dates | Controls the extra information in each row |
-| Remote package logos | Downloads missing logos from the UniGetUI icon database. On by default and requires a network connection |
+| Download package logos | Downloads missing logos from the UniGetUI icon database. On by default and requires a network connection |
 | Ignored packages, Skipped versions | Lets you remove a package or version from these lists |
 | Export, Import | Saves installed packages to a file or installs selected packages from a file |
 

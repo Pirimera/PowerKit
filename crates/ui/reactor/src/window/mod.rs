@@ -13,6 +13,8 @@ mod rename_page;
 mod store_catalogue;
 mod store_drawer;
 mod store_page;
+#[cfg(test)]
+mod store_render_tests;
 mod view_helpers;
 
 use super::{resize_dialog, settings_ui};

@@ -129,6 +129,23 @@ pub fn local_stamp(utc: UtcTicks) -> String {
         })
         .unwrap_or_default()
 }
+/// Inverse of `local_stamp` for installed caches that only contain a local
+/// minute. The round trip rejects normalized dates and missing spring hours.
+pub fn local_stamp_utc(stamp: &str) -> Option<UtcTicks> {
+    if stamp.len() != 16 || !stamp.is_ascii() {
+        return None;
+    }
+    let local = SYSTEMTIME {
+        wYear: stamp[0..4].parse().ok()?,
+        wMonth: stamp[5..7].parse().ok()?,
+        wDay: stamp[8..10].parse().ok()?,
+        wHour: stamp[11..13].parse().ok()?,
+        wMinute: stamp[14..16].parse().ok()?,
+        ..Default::default()
+    };
+    let instant = UtcTicks(to_utc(&local)?);
+    (local_stamp(instant) == stamp).then_some(instant)
+}
 /// ISO 8601 UTC text in the shape `winget export` writes for `CreationDate`.
 pub fn iso_utc(utc: UtcTicks) -> String {
     fields(utc.0)
@@ -213,6 +230,20 @@ mod tests {
         assert_eq!(&today[2..3], ":");
         let other = label(UtcTicks(now.0 + 3 * TICKS_PER_DAY), now);
         assert_eq!(other.len(), 16);
+    }
+    #[test]
+    fn local_cache_stamps_round_trip_and_reject_invalid_input() {
+        let leap_day = "2024-02-29 12:00";
+        assert_eq!(local_stamp(local_stamp_utc(leap_day).unwrap()), leap_day);
+        for invalid in [
+            "",
+            "2026-02-29 10:29",
+            "2026-11-23T10:00",
+            "2026-11-23 25:99",
+            "🌍2026-11-23",
+        ] {
+            assert_eq!(local_stamp_utc(invalid), None);
+        }
     }
     #[test]
     fn stamps_have_fixed_shapes() {

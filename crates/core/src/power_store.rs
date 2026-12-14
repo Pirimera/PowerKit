@@ -18,6 +18,7 @@ mod operation;
 mod package;
 mod parsers;
 mod preferences;
+mod relative_time;
 #[cfg(test)]
 mod tests;
 
@@ -33,3 +34,4 @@ pub use operation::*;
 pub use package::*;
 pub use parsers::*;
 pub use preferences::*;
+pub use relative_time::*;

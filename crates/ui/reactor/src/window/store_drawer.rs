@@ -111,7 +111,7 @@ impl Shell {
                     self.inspector_drawer_body(context, inspector),
                 )
             }
-            DrawerView::Queue | DrawerView::History => (
+            DrawerView::History => (
                 Some(drawer_icon_badge(GLYPH_HISTORY)),
                 self.snapshot
                     .ui_language
@@ -120,7 +120,7 @@ impl Shell {
                     .to_string(),
                 None,
                 String::new(),
-                Some(self.activity_sticky_bar(context)),
+                self.activity_sticky_bar(context),
                 self.activity_body(context),
             ),
             DrawerView::Settings => {
@@ -129,9 +129,9 @@ impl Shell {
                     String::new()
                 } else {
                     format!(
-                        "{installed}/{} {}",
-                        store.managers.len(),
-                        t.power_store_manager_installed
+                        "{} · {installed}/{}",
+                        t.power_store_manager_installed,
+                        store.managers.len()
                     )
                 };
                 (
@@ -289,15 +289,13 @@ impl Shell {
                         .vertical_alignment(VerticalAlignment::Center),
                 )),
         ));
-        let scope = match inspector.scope.as_str() {
-            "user" => Some(t.power_store_scope_user),
-            "machine" => Some(t.power_store_scope_machine),
-            _ => None,
-        };
-        if let Some(scope) = scope {
+        if !inspector.scope.is_empty() {
             facts.push(fact_row(
                 t.power_store_scope,
-                TextBlock::new().text(scope).font_size(13.0).into(),
+                TextBlock::new()
+                    .text(t.power_store_scope_label(&inspector.scope))
+                    .font_size(13.0)
+                    .into(),
             ));
         }
         if !inspector.install_date.is_empty() {
@@ -371,11 +369,14 @@ impl Shell {
                     t.power_store_stage_queued
                 ),
             };
+            let activity = self.snapshot.ui_language.store_drawer().activity;
             primary_actions.push(
                 Button::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_click(message(Action::ShowQueue))
-                    .content(status),
+                    .automation_name(format!("{activity} · {status}"))
+                    .on_click(message(Action::ShowHistory))
+                    .content(icon_label(GLYPH_HISTORY, &status))
+                    .tooltip(activity),
             );
         } else if !own {
             if let Some(button) = self.inspector_install_button(context, inspector, options) {
@@ -397,7 +398,10 @@ impl Shell {
                             inspector.key.clone(),
                             inspector.name.clone(),
                         )))
-                        .content(icon_label(GLYPH_DELETE, t.power_store_uninstall)),
+                        .content(icon_label(
+                            GLYPH_DELETE,
+                            &format!("{}…", t.power_store_uninstall),
+                        )),
                 );
             }
         }
@@ -1221,14 +1225,6 @@ impl Shell {
         rows.push(settings_ui::surface(settings_ui::stack(
             vec![
                 TextBlock::new()
-                    .text(format!(
-                        "{} / {}",
-                        t.power_store_export, t.power_store_import
-                    ))
-                    .font_size(13.5)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .into(),
-                TextBlock::new()
                     .text(t.power_store_transfer_lead)
                     .font_size(12.0)
                     .opacity(0.72)
@@ -1258,7 +1254,7 @@ impl Shell {
             let import_items: Vec<View> = store
                 .import
                 .iter()
-                .map(|row| import_row(context, row))
+                .map(|row| import_row(t, context, row))
                 .collect();
             rows.push(grouped_surface(import_items));
             rows.push(equal_button_row(vec![
@@ -1389,6 +1385,7 @@ fn segmented_picker(
                     TextBlock::new()
                         .text(label)
                         .font_size(12.0)
+                        .text_wrapping(TextWrapping::Wrap)
                         .font_weight(if active {
                             FontWeight::SEMI_BOLD
                         } else {
@@ -1552,9 +1549,13 @@ fn pinned_package_row(
     )
 }
 
-fn import_row(context: &ViewContext<Shell>, row: &ImportRow) -> View {
+fn import_row(
+    t: &powerkit_core::locale::Strings,
+    context: &ViewContext<Shell>,
+    row: &ImportRow,
+) -> View {
     let key = row.package.key.clone();
-    let opts = options_summary(&row.package.options);
+    let opts = options_summary(t, &row.package.options);
     let mut label_lines: Vec<View> = vec![
         TextBlock::new()
             .text(key.id.as_str())
@@ -1585,6 +1586,7 @@ fn import_row(context: &ViewContext<Shell>, row: &ImportRow) -> View {
                 CheckBox::new()
                     .grid_column(0)
                     .vertical_alignment(VerticalAlignment::Center)
+                    .automation_name(package_label(&key))
                     .is_checked(row.selected)
                     .on_is_checked_changed(context.callback(move |selected| {
                         Message::PowerStore(Action::SetImport(key.clone(), selected))
@@ -1607,9 +1609,12 @@ fn import_row(context: &ViewContext<Shell>, row: &ImportRow) -> View {
     )
 }
 
-fn options_summary(options: &InstallOptions) -> String {
+fn options_summary(t: &powerkit_core::locale::Strings, options: &InstallOptions) -> String {
     [
-        options.scope.as_deref(),
+        options
+            .scope
+            .as_deref()
+            .map(|scope| t.power_store_scope_label(scope)),
         options.architecture.as_deref(),
         options.version.as_deref(),
         options.extra_args.as_deref(),
@@ -1764,7 +1769,13 @@ mod tests {
             version: Some("2.0".into()),
             extra_args: Some("--silent".into()),
         };
-        assert_eq!(options_summary(&opts), "user · 2.0 · --silent");
-        assert_eq!(options_summary(&InstallOptions::default()), "");
+        for language in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+            let t = language.strings();
+            assert_eq!(
+                options_summary(t, &opts),
+                format!("{} · 2.0 · --silent", t.power_store_scope_user)
+            );
+            assert_eq!(options_summary(t, &InstallOptions::default()), "");
+        }
     }
 }

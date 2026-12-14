@@ -785,8 +785,18 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
         self.state().written.insert(path.to_path_buf(), text.into());
         Ok(())
     }
-    fn now_local_stamp(&self) -> String {
-        "2026-11-23 10:00".into()
+    fn now_local_stamp(&self) -> (UtcTicks, String) {
+        (
+            UtcTicks::from_unix_ms(1_795_417_200_000),
+            "2026-11-23 10:00".into(),
+        )
+    }
+    fn cached_check_utc(&self, stamp: &str) -> Option<UtcTicks> {
+        match stamp {
+            "2026-11-23 10:00" => Some(self.now_local_stamp().0),
+            "2026-11-19 09:00" => Some(UtcTicks::from_unix_ms(1_795_068_000_000)),
+            _ => None,
+        }
     }
     fn now_iso_utc(&self) -> String {
         "2026-11-23T07:00:00.000-00:00".into()

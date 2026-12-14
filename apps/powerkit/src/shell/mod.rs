@@ -1156,16 +1156,22 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_TIMER if w == POLL_TIMER => {
                 let Tick { changed, updates } =
                     with_state_mut(|s| s.app.tick(std::time::Instant::now()));
+                let age_changed = window::current_page() == window::Page::PowerStore
+                    && winui_host::settings_visible()
+                    && with_state_mut(|s| s.app.power_store.advance_check_clock(clock::now_utc()));
                 top::remember_foreground(hwnd);
                 if top::reconcile() || changed {
                     update_view(hwnd, true);
+                } else if age_changed {
+                    // Only the visible label changed. No tray write or catalogue refresh.
+                    window::publish(snapshot(tooltip()));
                 }
                 if let Some(count) = updates {
                     let t = ui_strings();
                     tray_balloon(
                         hwnd,
                         t.power_store_balloon_title,
-                        &format!("{count} {}", t.power_store_balloon_body),
+                        &t.power_store_balloon(count),
                         Balloon::PowerStoreUpdates,
                     );
                 }

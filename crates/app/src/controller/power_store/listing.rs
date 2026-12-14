@@ -273,10 +273,12 @@ impl Session {
             &self.installed_packages,
             &mut packages,
         );
-        let checked_at = self.catalog.now_local_stamp();
+        let (now, checked_at) = self.catalog.now_local_stamp();
         self.save_installed_cache(&packages, &store_managed, &checked_at);
         self.installed_status = Status::Ready;
-        self.last_checked = Some(checked_at);
+        self.last_checked = Some(checked_at).filter(|stamp| !stamp.is_empty());
+        self.checked_utc = Some(now);
+        self.check_age = Some(CheckAge::JustNow);
         self.from_cache = false;
         // An unchanged answer only confirms the rows already on screen.
         if packages == self.installed_packages && store_managed == self.store_managed {
@@ -297,7 +299,9 @@ impl Session {
         self.store_managed = cache.store_managed;
         self.installed_packages = packages;
         self.installed_status = Status::Ready;
-        self.last_checked = Some(cache.checked_at).filter(|stamp| !stamp.is_empty());
+        self.checked_utc = self.catalog.cached_check_utc(&cache.checked_at);
+        self.last_checked = self.checked_utc.map(|_| cache.checked_at);
+        self.advance_check_clock(self.catalog.now_local_stamp().0);
         self.refreshing = true;
         self.from_cache = true;
         self.prune_selection();

@@ -171,6 +171,26 @@ impl TableLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    Operation(RowOperation),
+    Store,
+    Update,
+}
+
+// Package names and the overflow menu already open the inspector.
+fn row_action(row: &PackageRow) -> Option<RowAction> {
+    if let Some(operation) = row.operation {
+        Some(RowAction::Operation(operation))
+    } else if row.store_managed {
+        Some(RowAction::Store)
+    } else if row.actionable_update && !row.key.is_own_package() {
+        Some(RowAction::Update)
+    } else {
+        None
+    }
+}
+
 fn adaptive_label(glyph: &str, label: &str, compact: bool) -> View {
     if compact {
         sized_icon(glyph, 14.0)
@@ -224,23 +244,26 @@ impl Shell {
         let busy =
             matches!(store.status, Status::Loading) || store.refreshing || store.check.checking;
 
-        let queue_summary = match &store.op.running {
-            Some(op) => format!(
-                "{} · {} {} · {}",
-                power_store_row_label(t, op.kind, store.op.progress, store.op.cancelling),
-                store.op.pending,
-                t.power_store_queue_pending,
-                op.name
-            ),
-            None if store.op.pending > 0 => {
-                format!("{} {}", store.op.pending, t.power_store_queue_pending)
+        let mut queue_summary = labels.activity.to_owned();
+        if let Some(op) = &store.op.running {
+            let stage = power_store_row_label(t, op.kind, store.op.progress, store.op.cancelling);
+            queue_summary = format!("{stage} · {}", op.name);
+        }
+        if store.op.pending > 0 {
+            let pending = t.power_store_queue_pending_count(store.op.pending);
+            queue_summary = if store.op.running.is_some() {
+                format!("{pending} · {queue_summary}")
+            } else {
+                pending
+            };
+        }
+        let queue_label = if compact {
+            let count = store.op.pending + usize::from(store.op.running.is_some());
+            if count == 0 {
+                String::new()
+            } else {
+                count.to_string()
             }
-            _ => labels.activity.to_string(),
-        };
-        let queue_label = if compact && store.op.running.is_some() {
-            format!("1 + {}", store.op.pending)
-        } else if compact && store.op.pending == 0 {
-            String::new()
         } else {
             queue_summary.clone()
         };
@@ -250,13 +273,7 @@ impl Shell {
             .style(ButtonStyle::Subtle)
             .horizontal_alignment(HorizontalAlignment::Right)
             .automation_name(queue_summary.clone())
-            .on_click(context.message(Message::PowerStore(
-                if store.op.running.is_some() || store.op.pending > 0 {
-                    Action::ShowQueue
-                } else {
-                    Action::ToggleHistoryDrawer
-                },
-            )))
+            .on_click(context.message(Message::PowerStore(Action::ToggleHistoryDrawer)))
             .content(
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::STAR])
@@ -322,6 +339,7 @@ impl Shell {
     fn power_store_status_line(&self, context: &ViewContext<Self>) -> View {
         let store = &self.snapshot.power_store;
         let t = self.t();
+        let mut exact_time = None;
         let (text, error, dismiss) = if let Some(problem) = &store.problem {
             let label = if let Some(kind) = problem.kind {
                 format!(
@@ -362,7 +380,8 @@ impl Shell {
                 t.power_store_loading.to_owned()
             } else if store.check.checking {
                 t.power_store_checking.to_owned()
-            } else if let Some(time) = &store.check.last_checked {
+            } else if let Some(time) = store.check.last_checked_text(self.snapshot.ui_language) {
+                exact_time = store.check.last_checked.as_deref();
                 format!("{} · {}", t.power_store_last_checked, time)
             } else {
                 String::new()
@@ -387,6 +406,11 @@ impl Shell {
             label.foreground(ThemeBrush::SystemCritical)
         } else {
             label.opacity(0.78)
+        };
+        let label: View = if let Some(stamp) = exact_time {
+            label.tooltip(format!("{} · {stamp}", t.power_store_last_checked))
+        } else {
+            label.into()
         };
         let mut items = vec![KeyedView::new("status", label)];
         if store.problem.is_some() {
@@ -443,28 +467,28 @@ impl Shell {
             )));
             if confirm.retry {
                 let opt = &target.options;
+                let scope = opt
+                    .scope
+                    .as_deref()
+                    .map(|scope| t.power_store_scope_label(scope));
                 let manager = target.key.manager;
                 let installing = target.kind != OperationKind::Uninstall;
                 for (supported, label, value) in [
-                    (
-                        manager.supports_default_scope(),
-                        t.power_store_scope,
-                        &opt.scope,
-                    ),
+                    (manager.supports_default_scope(), t.power_store_scope, scope),
                     (
                         installing && manager.supports_default_architecture(),
                         t.power_store_architecture,
-                        &opt.architecture,
+                        opt.architecture.as_deref(),
                     ),
                     (
                         installing && manager.supports_version(),
                         t.power_store_version,
-                        &opt.version,
+                        opt.version.as_deref(),
                     ),
                     (
                         installing && manager.supports_extra_args(),
                         t.power_store_extra_args,
-                        &opt.extra_args,
+                        opt.extra_args.as_deref(),
                     ),
                 ] {
                     if !supported {
@@ -473,7 +497,7 @@ impl Shell {
                     lines.push(settings_ui::caption(&format!(
                         "{} · {}",
                         label,
-                        value.as_deref().unwrap_or(t.power_store_default)
+                        value.unwrap_or(t.power_store_default)
                     )));
                 }
             }
@@ -481,12 +505,18 @@ impl Shell {
         let id = confirm.id;
         let title = if confirm.retry {
             t.power_store_confirm_retry
+        } else if confirm.targets.len() == 1 {
+            t.power_store_confirm_remove_one
         } else {
             t.power_store_confirm_remove
         };
         ContentDialog::new()
             .is_open(true)
-            .title(format!("{} ({})", title, confirm.targets.len()))
+            .title(if confirm.targets.len() > 1 {
+                format!("{} ({})", title, confirm.targets.len())
+            } else {
+                title.to_owned()
+            })
             .primary_button_text(if confirm.kind == OperationKind::Uninstall {
                 t.power_store_uninstall
             } else {
@@ -845,18 +875,11 @@ impl Shell {
         let t = self.t();
         let compact = self.store_width < 945.0;
         let stacked = self.store_width < 730.0 && store.selected_hidden_count > 0;
-        let mut selected = format!("{} {}", store.selected_visible_count, t.power_store_visible);
-        if store.selected_hidden_count > 0 {
-            selected.push_str(&format!(
-                "{}{} {}",
-                if stacked { "\n" } else { " · " },
-                store.selected_hidden_count,
-                t.power_store_hidden
-            ));
-        }
-        if !compact {
-            selected = format!("{} · {}", t.power_store_selected, selected);
-        }
+        let selected = t.power_store_selection_counts(
+            store.selected_count,
+            store.selected_hidden_count,
+            stacked,
+        );
         let left = TextBlock::new()
             .text(&selected)
             .font_weight(FontWeight::SEMI_BOLD)
@@ -1406,6 +1429,7 @@ impl Shell {
         }
         let name_text = settings_ui::stack(lines, if context.compact { 0.0 } else { 2.0 });
         let open_details = Button::new()
+            .automation_name(format!("{} · {}", t.power_store_show_details, package.name))
             .is_enabled(context.interactive)
             .grid_column(1)
             .style(ButtonStyle::Subtle)
@@ -1416,8 +1440,8 @@ impl Shell {
             ))))
             .content(name_text)
             .tooltip(format!(
-                "{} · {} · {}",
-                package.name, package.key.source, package.key.id
+                "{} · {} · {} · {}",
+                t.power_store_show_details, package.name, package.key.source, package.key.id
             ));
         let app_cell = Grid::new()
             .grid_column(1)
@@ -1487,11 +1511,8 @@ impl Shell {
         };
 
         // Column 3: Source (+ subtle scope)
-        let scope_caption = match package.scope.as_str() {
-            "user" => Some(t.power_store_scope_user),
-            "machine" => Some(t.power_store_scope_machine),
-            _ => None,
-        };
+        let scope_caption =
+            (!package.scope.is_empty()).then(|| t.power_store_scope_label(&package.scope));
         let source_name = if package.store_managed {
             t.power_store_source_store
         } else {
@@ -1545,83 +1566,80 @@ impl Shell {
 
         // Column 4: Primary CTA + Overflow Menu (`⋯`)
         let row_operation = package.operation;
-        let primary_btn = if let Some(operation) = row_operation {
-            // The queue state lives on the package's own row: inline ring + stage/percent
-            // while running, clock + "waiting" while queued.
-            match operation {
-                RowOperation::Running {
-                    kind,
-                    progress,
-                    cancelling,
-                    ..
-                } => {
-                    let label = power_store_row_label(t, kind, progress, cancelling);
-                    let ring = match progress.and_then(|p| p.percent) {
-                        Some(percent) if !cancelling => ProgressRing::new()
-                            .width(12.0)
-                            .height(12.0)
-                            .is_active(true)
-                            .is_indeterminate(false)
-                            .minimum(0.0)
-                            .maximum(100.0)
-                            .value(f64::from(percent)),
-                        _ => ProgressRing::new()
-                            .width(12.0)
-                            .height(12.0)
-                            .is_active(true)
-                            .is_indeterminate(true),
-                    };
-                    Button::new().is_enabled(false).content(
+        let primary_btn: Option<View> = match row_action(package) {
+            Some(RowAction::Operation(operation)) => Some({
+                // The queue state lives on the package's own row: inline ring + stage/percent
+                // while running, clock + "waiting" while queued.
+                match operation {
+                    RowOperation::Running {
+                        kind,
+                        progress,
+                        cancelling,
+                        ..
+                    } => {
+                        let label = power_store_row_label(t, kind, progress, cancelling);
+                        let ring = match progress.and_then(|p| p.percent) {
+                            Some(percent) if !cancelling => ProgressRing::new()
+                                .width(12.0)
+                                .height(12.0)
+                                .is_active(true)
+                                .is_indeterminate(false)
+                                .minimum(0.0)
+                                .maximum(100.0)
+                                .value(f64::from(percent)),
+                            _ => ProgressRing::new()
+                                .width(12.0)
+                                .height(12.0)
+                                .is_active(true)
+                                .is_indeterminate(true),
+                        };
+                        Button::new().is_enabled(false).content(
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(6.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((
+                                    ring,
+                                    TextBlock::new()
+                                        .text(label)
+                                        .font_size(12.5)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                )),
+                        )
+                    }
+                    RowOperation::Pending { .. } => Button::new().is_enabled(false).content(
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(6.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .children((
-                                ring,
+                                sized_icon(GLYPH_CLOCK, 12.0),
                                 TextBlock::new()
-                                    .text(label)
+                                    .text(t.power_store_waiting)
                                     .font_size(12.5)
                                     .vertical_alignment(VerticalAlignment::Center),
                             )),
-                    )
+                    ),
                 }
-                RowOperation::Pending { .. } => Button::new().is_enabled(false).content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(6.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            sized_icon(GLYPH_CLOCK, 12.0),
-                            TextBlock::new()
-                                .text(t.power_store_waiting)
-                                .font_size(12.5)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        )),
-                ),
-            }
-        } else if package.actionable_update && !own {
-            Button::new()
-                .is_enabled(context.interactive)
-                .style(ButtonStyle::Accent)
-                .on_click(context.message(Message::PowerStore(Action::Queue(
-                    OperationKind::Update,
-                    package.key.clone(),
-                    package.name.clone(),
-                ))))
-                .content(t.power_store_update)
-        } else if package.store_managed {
-            Button::new()
-                .is_enabled(context.interactive)
-                .on_click(context.message(Message::PowerStore(Action::OpenStoreUpdates)))
-                .content(t.power_store_update_in_store)
-        } else {
-            Button::new()
-                .is_enabled(context.interactive)
-                .style(ButtonStyle::Subtle)
-                .on_click(context.message(Message::PowerStore(Action::OpenInspector(
-                    package.key.clone(),
-                ))))
-                .content(t.power_store_details)
+            }),
+            Some(RowAction::Update) => Some(
+                Button::new()
+                    .is_enabled(context.interactive)
+                    .style(ButtonStyle::Accent)
+                    .on_click(context.message(Message::PowerStore(Action::Queue(
+                        OperationKind::Update,
+                        package.key.clone(),
+                        package.name.clone(),
+                    ))))
+                    .content(t.power_store_update),
+            ),
+            Some(RowAction::Store) => Some(
+                Button::new()
+                    .is_enabled(context.interactive)
+                    .on_click(context.message(Message::PowerStore(Action::OpenStoreUpdates)))
+                    .content(t.power_store_update_in_store),
+            ),
+            None => None,
         };
 
         // While an operation is queued or running the overflow menu gives way to a cancel
@@ -1632,10 +1650,18 @@ impl Shell {
                 .height(32.0)
                 .style(ButtonStyle::Subtle)
                 .is_enabled(context.interactive && !cancelling)
+                .automation_name(format!(
+                    "{} · {}",
+                    t.power_store_cancel_running, package.name
+                ))
                 .on_click(context.message(Message::PowerStore(Action::CancelRunning(id))))
                 .content(sized_icon(GLYPH_CANCEL, 12.0))
                 .tooltip(t.power_store_cancel_running),
             Some(RowOperation::Pending { id, .. }) => Button::new()
+                .automation_name(format!(
+                    "{} · {}",
+                    t.power_store_remove_pending, package.name
+                ))
                 .is_enabled(context.interactive)
                 .width(icon_button_width(12.0, 32.0))
                 .height(32.0)
@@ -1652,7 +1678,12 @@ impl Shell {
             .spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Center)
-            .children((primary_btn, more_btn));
+            .keyed_children(
+                primary_btn
+                    .into_iter()
+                    .map(|button| KeyedView::new("primary", button))
+                    .chain([KeyedView::new("more", more_btn)]),
+            );
 
         let check_key = package.key.clone();
         let radius = if is_last {
@@ -1739,7 +1770,7 @@ impl Shell {
     fn row_overflow_menu(context: &RowScope, package: &PackageRow) -> View {
         let t = context.t;
         let own = package.key.is_own_package();
-        let inspect_label = format!("{} & {}", t.power_store_details, t.power_store_options);
+        let inspect_label = t.power_store_show_details.to_string();
         let skip_label = format!("{} ({})", t.power_store_skip_version, package.available);
         let ignore_label = if package.ignored {
             t.power_store_unignore.to_string()
@@ -2126,7 +2157,7 @@ pub(super) fn power_store_row_label(
         (_, Some(stage)) => power_store_stage(t, stage),
     };
     match progress.and_then(|progress| progress.percent) {
-        Some(percent) => format!("{stage} %{percent}"),
+        Some(percent) => format!("{stage} {}", t.percent(i32::from(percent))),
         None => stage.to_string(),
     }
 }
@@ -2142,11 +2173,11 @@ fn power_store_stage(t: &powerkit_core::locale::Strings, stage: ProgressStage) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use powerkit_core::power_store::{ManagerKind, PackageKey};
 
-    fn row(id: &str, update: bool) -> PackageRow {
+    pub(in super::super) fn row(id: &str, update: bool) -> PackageRow {
         PackageRow {
             key: PackageKey::new(ManagerKind::WinGet, "winget", id),
             operation: None,
@@ -2166,6 +2197,40 @@ mod tests {
             install_date: String::new(),
             updated_at: String::new(),
             icon: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_rows_have_only_the_overflow_menu_until_there_is_an_action() {
+        let mut app = row("Contoso.Editor", false);
+        assert_eq!(row_action(&app), None);
+        app.actionable_update = true;
+        assert_eq!(row_action(&app), Some(RowAction::Update));
+        app.store_managed = true;
+        assert_eq!(row_action(&app), Some(RowAction::Store));
+        let pending = RowOperation::Pending {
+            id: 42,
+            kind: OperationKind::Update,
+        };
+        app.operation = Some(pending);
+        assert_eq!(row_action(&app), Some(RowAction::Operation(pending)));
+    }
+
+    #[test]
+    fn operation_progress_uses_local_percent_format() {
+        use powerkit_core::locale::UiLanguage;
+        for language in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+            let t = language.strings();
+            let label = power_store_row_label(
+                t,
+                OperationKind::Install,
+                Some(OperationProgress {
+                    stage: ProgressStage::Installing,
+                    percent: Some(45),
+                }),
+                false,
+            );
+            assert!(label.ends_with(&t.percent(45)));
         }
     }
 

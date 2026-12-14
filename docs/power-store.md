@@ -255,6 +255,11 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   keep their places across refreshes, selections and failures. Empty, loading
   and unavailable states occupy the body. Errors take priority over transient
   messages until dismissed. History opens the relevant record or diagnostic.
+- Last checked shows elapsed whole minutes, hours or days, with the original
+  local timestamp in a tooltip. While the page is visible, the existing timer
+  updates the label when its unit or count changes. Live checks record UTC.
+  The Windows clock converts the saved local minute for older installed caches.
+  No extra manager query is needed.
 - The installed table groups actionable updates above other packages in the
   All view. Local text filtering matches names, IDs and sources. Source
   checkboxes allow multiple choices, and scope filters by user or machine.
@@ -299,7 +304,9 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   their counts use the same eligible subset. Clear selection clears the whole
   current list, including hidden checks. Update visible uses the displayed set.
   The tray's Update all covers all actionable updates.
-- A regular installed row opens Details. Updatable rows offer Update and
+- Select the package name or Show details in the overflow menu to open the
+  inspector. Ordinary rows have no separate details button. Updatable rows
+  offer Update and
   Store-managed MSIX rows open `ms-windows-store://downloadsandupdates`.
   The overflow menu and inspector offer Uninstall for eligible packages.
   Store-managed packages and PowerKit are excluded from removal and update.
@@ -313,8 +320,9 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   keeps results mounted for Back. The editor and result use element references
   to restore keyboard focus. Closing the panel leaves the queue running.
 - Package details show supported options. Save and install or Save and update
-  validates the draft before queueing. The queue and history share an activity
-  drawer. Settings includes manager and display preferences. All labels are
+  validates the draft before queueing. Operations keeps the filterable history
+  mounted while the current operation and pending expander appear above it.
+  Settings includes manager and display preferences. All labels are
   localized in Turkish, English and Arabic.
 
 The notify-area menu has a PowerStore submenu after the other tools' submenus: a
@@ -334,7 +342,7 @@ automatically.
 ## Operations
 
 - Install, update and uninstall share one serial queue. The header opens
-  activity, and package rows show progress or waiting state. Cancellation
+  Operations, and package rows show progress or waiting state. Cancellation
   and removal target an operation ID. A stale click cannot affect a different
   package that moved into the same position. Clear pending leaves the running
   item alone. WinGet cancellation may wait for an external installer to finish
@@ -447,7 +455,9 @@ updates in case schema validation tightens.
 
 - The revised workspace still needs a live WinUI check of layout, keyboard
   focus and scroll restoration at minimum and wide sizes, high contrast, text
-  scaling and Arabic mirroring. Automated tests cover state and layout rules.
+  scaling and Arabic mirroring. The Reactor recording test exercises the
+  control tree across languages, window sizes and theme settings without
+  launching a native window.
 
 - Microsoft Store policy review for an app that installs third-party software.
   UniGetUI is listed in the Store, but PowerKit's submission still has to pass

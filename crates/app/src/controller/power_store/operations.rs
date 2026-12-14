@@ -39,7 +39,7 @@ impl Session {
         };
         let succeeded = result == OpResult::Succeeded;
         self.history.push(HistoryEntry {
-            time: self.catalog.now_local_stamp(),
+            time: self.catalog.now_local_stamp().1,
             kind: operation.kind,
             key: operation.key.clone(),
             name: operation.name.clone(),

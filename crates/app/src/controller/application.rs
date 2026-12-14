@@ -739,7 +739,6 @@ impl App {
             }
             StoreAction::ClearSelection => store.clear_selection(),
             StoreAction::OpenInspector(key) => store.open_inspector(key),
-            StoreAction::ShowQueue => store.show_queue(),
             StoreAction::ShowHistory => store.show_history(),
             StoreAction::ShowProblem => store.show_problem(),
             StoreAction::ShowDiscoverProblem => store.show_discover_problem(),

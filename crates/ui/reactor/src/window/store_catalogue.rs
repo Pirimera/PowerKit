@@ -573,7 +573,7 @@ impl Shell {
                         TextBlock::new()
                             .vertical_alignment(VerticalAlignment::Center)
                             .font_weight(FontWeight::SEMI_BOLD)
-                            .text(format!("{} · {count}", t.power_store_selected)),
+                            .text(t.power_store_selection_counts(count, 0, false)),
                         Button::new()
                             .grid_column(1)
                             .style(ButtonStyle::Subtle)

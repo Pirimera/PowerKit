@@ -11,6 +11,9 @@ publish = false
 powerkit-app = { path = "../../app" }
 powerkit-core = { path = "../../core" }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-reactor = { version = "=0.100.0", features = ["test"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-reactor = "=0.100.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

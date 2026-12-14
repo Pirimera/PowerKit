@@ -163,6 +163,7 @@ fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
     assert!(session.refreshing && session.from_cache);
     assert!(session.installed_receiver.is_some());
     assert_eq!(session.last_checked.as_deref(), Some("2026-11-19 09:00"));
+    assert_eq!(session.check_age, Some(CheckAge::Days(4)));
     assert_eq!(session.update_count(&UpdateFilters::default()), Some(1));
 
     sender
@@ -178,8 +179,37 @@ fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
     assert!(session.poll_list());
     assert!(!session.refreshing && !session.from_cache);
     assert!(session.installed_receiver.is_none());
+    assert_eq!(session.check_age, Some(CheckAge::JustNow));
     assert_eq!(session.installed_packages[0].key.id, "Fresh.App");
     assert_eq!(session.update_count(&UpdateFilters::default()), Some(0));
+}
+
+#[test]
+fn last_check_age_advances_without_new_work_and_resets_even_for_unchanged_rows() {
+    let mut session = new_session();
+    let prefs = PowerStorePreferences::default();
+    let label = |session: &Session| {
+        session
+            .snapshot(&prefs)
+            .check
+            .last_checked_text(UiLanguage::Turkish)
+    };
+    let now = session.catalog.now_local_stamp().0;
+    assert!(!session.advance_check_clock(now));
+    assert_eq!(label(&session), None);
+    session.apply_installed(Vec::new(), BTreeSet::new());
+    assert_eq!(label(&session).as_deref(), Some("az önce"));
+    assert!(!session.advance_check_clock(now.plus_ms(59_999)));
+    assert!(session.advance_check_clock(now.plus_ms(5 * 60_000)));
+    assert_eq!(label(&session).as_deref(), Some("5 dakika önce"));
+    assert!(session.advance_check_clock(now.plus_ms(3_600_000)));
+    assert!(!session.advance_check_clock(now.plus_ms(3_660_000)));
+    assert_eq!(label(&session).as_deref(), Some("1 saat önce"));
+    assert!(!session.checking && session.jobs.is_empty());
+    assert!(session.advance_check_clock(UtcTicks::from_unix_ms(now.unix_ms() - 60_000)));
+    assert_eq!(label(&session).as_deref(), Some("2026-11-23 10:00"));
+    session.apply_installed(Vec::new(), BTreeSet::new());
+    assert_eq!(label(&session).as_deref(), Some("az önce"));
 }
 
 #[test]
@@ -546,6 +576,35 @@ fn queued_operations_run_one_at_a_time_in_order_and_are_recorded() {
 }
 
 #[test]
+fn activity_keeps_history_open_while_live_work_changes() {
+    let (a, b) = (summary("Alpha", true), summary("Beta", true));
+    let mut bench = Bench::loaded(vec![a.clone(), b.clone()]);
+    let previous = failed_entry(&a, OperationKind::Update);
+    bench.session.history.push(previous.clone());
+    bench.session.toggle_history_drawer();
+    assert_eq!(bench.view().history, std::slice::from_ref(&previous));
+
+    bench.catalog.hold_operations();
+    bench.session.enqueue_updates(&bench.prefs);
+    let active = bench.view();
+    assert_eq!(active.drawer, DrawerView::History);
+    assert_eq!(active.op.running.unwrap().key, a.key);
+    assert_eq!(active.op.pending_items[0].key, b.key);
+    assert_eq!(active.history, std::slice::from_ref(&previous));
+    assert!(bench.session.remove_pending(active.op.pending_items[0].id));
+    assert!(bench.view().op.pending_items.is_empty());
+    bench.catalog.release_operations();
+
+    let idle = bench.until("activity to become idle", Bench::idle);
+    assert_eq!(idle.drawer, DrawerView::History);
+    assert_eq!(idle.history.len(), 2);
+    assert_eq!(idle.history[0].outcome, HistoryOutcome::Succeeded);
+    assert_eq!(idle.history[1], previous);
+    bench.session.toggle_history_drawer();
+    assert_eq!(bench.view().drawer, DrawerView::Hidden);
+}
+
+#[test]
 fn cancelling_stops_the_running_operation_and_records_it_as_cancelled() {
     let a = summary("Alpha.App", true);
     let mut bench = Bench::loaded(vec![a.clone()]);
@@ -598,8 +657,8 @@ fn a_failed_operation_is_reported_and_the_queue_continues() {
     bench.session.copied("Beta.App".into());
     bench.session.show_problem();
     assert_eq!(bench.view().focus_problem, Some(problem.clone()));
-    bench.session.show_queue();
-    assert_eq!(bench.view().history_count, 2);
+    bench.session.show_history();
+    assert_eq!(bench.view().history.len(), 2);
     assert!(bench.view().focus_problem.is_none());
     // Dismissing the banner clears the last result.
     bench.session.dismiss_notice();

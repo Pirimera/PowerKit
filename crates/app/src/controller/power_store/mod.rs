@@ -7,6 +7,8 @@
 //! through [`PackageCatalog`], so the main thread never waits on one. Only one
 //! install, update or uninstall runs at a time; the rest wait in the queue.
 use crate::ports::PackageCatalog;
+use powerkit_core::locale::UiLanguage;
+use powerkit_core::power_store::CheckAge;
 use powerkit_core::power_store::{
     ExportPackage, History, HistoryEntry, HistoryOutcome, InstallOptions, InstalledCache,
     LIST_WORKER_STOPPED, ListMode, ListViewQuery, ManagerKind, ManagerSettings, OperationKind,
@@ -14,6 +16,7 @@ use powerkit_core::power_store::{
     PowerStorePreferences, QueuedOperation, ScopeFilter, SortKey, StatusFilter, UpdateFilters,
     available_sources, export_document, filter_updatable, query_packages_with_store,
 };
+use powerkit_core::primitives::UtcTicks;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
@@ -290,7 +293,6 @@ pub enum DrawerView {
     #[default]
     Hidden,
     Discover,
-    Queue,
     Inspector(Box<InspectorView>),
     History,
     Settings,
@@ -308,7 +310,6 @@ enum ActiveDrawer {
         name: String,
         from_discover: bool,
     },
-    Queue,
     History,
     Settings,
     Manager(ManagerKind),
@@ -340,6 +341,15 @@ pub struct UpdateCheck {
     pub count: Option<usize>,
     pub checking: bool,
     pub last_checked: Option<String>,
+    pub age: Option<CheckAge>,
+}
+
+impl UpdateCheck {
+    pub fn last_checked_text(&self, language: UiLanguage) -> Option<String> {
+        self.age
+            .map(|age| age.label(language))
+            .or_else(|| self.last_checked.clone())
+    }
 }
 
 /// Page requests from the settings shell, applied on the UI thread by the app window.
@@ -378,7 +388,6 @@ pub enum Action {
     IgnoreSelected,
     OpenInspector(PackageKey),
     ToggleHistoryDrawer,
-    ShowQueue,
     ShowHistory,
     ShowProblem,
     ShowDiscoverProblem,
@@ -464,7 +473,6 @@ pub struct Snapshot {
     pub check: UpdateCheck,
     pub drawer: DrawerView,
     pub history: Vec<HistoryEntry>,
-    pub history_count: usize,
     pub retry_checking: bool,
     pub import: Vec<ImportRow>,
     pub notice: Option<Notice>,
@@ -535,7 +543,6 @@ impl Default for Snapshot {
             check: UpdateCheck::default(),
             drawer: DrawerView::Hidden,
             history: Vec::new(),
-            history_count: 0,
             retry_checking: false,
             import: Vec::new(),
             notice: None,
@@ -619,6 +626,8 @@ pub struct Session {
     checking: bool,
     next_check: Option<Instant>,
     last_checked: Option<String>,
+    checked_utc: Option<UtcTicks>,
+    check_age: Option<CheckAge>,
     notified: usize,
     drawer: ActiveDrawer,
     details: DetailsView,
@@ -683,6 +692,8 @@ impl Session {
             checking: false,
             next_check: None,
             last_checked: None,
+            checked_utc: None,
+            check_age: None,
             notified: 0,
             drawer: ActiveDrawer::Hidden,
             details: DetailsView::Hidden,
@@ -977,12 +988,6 @@ impl Session {
         }
     }
 
-    pub fn show_queue(&mut self) {
-        self.reset_retry();
-        self.focus_problem = None;
-        self.drawer = ActiveDrawer::Queue;
-    }
-
     pub fn show_history(&mut self) {
         self.reset_retry();
         self.focus_problem = None;
@@ -1216,6 +1221,16 @@ impl Session {
         if self.managers.is_empty() {
             self.refresh_managers();
         }
+    }
+
+    /// Refresh only the displayed unit. This never queries a manager or runs a check.
+    pub fn advance_check_clock(&mut self, now: UtcTicks) -> bool {
+        let age = self
+            .checked_utc
+            .and_then(|checked| CheckAge::between(checked, now));
+        let changed = age != self.check_age;
+        self.check_age = age;
+        changed
     }
 
     /// Starts a periodic check when due. Call from the UI timer.

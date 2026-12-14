@@ -5,6 +5,10 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- PowerStore opens details from package names and the overflow menu. Operations
+  shows active work and pending items above history when needed. Last checked
+  shows relative time with an exact timestamp on hover. Turkish, English and
+  Arabic labels and notifications have been revised.
 - PowerStore keeps the installed list in place during refresh and catalogue
   search. Find packages opens an expandable panel with its own results,
   selection and package details. Narrow windows group secondary filters.

@@ -1,9 +1,10 @@
 //! The queue and recent operations share one drawer. History filters belong to
 //! this window only and never narrow the installed or catalogue package lists.
-use super::super::{Command, store_page::list_error_text};
+use super::super::{Command, store_page::list_error_text, view_helpers::fill_item_width};
 use super::*;
 use powerkit_app::controller::power_store::{OperationLabel, Problem};
 use powerkit_core::power_store::{HistoryEntry, HistoryOutcome, MAX_HISTORY_LOG_BYTES};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const KINDS: [OperationKind; 3] = [
     OperationKind::Install,
@@ -68,55 +69,25 @@ impl HistoryFilter {
 }
 
 impl Shell {
-    pub(super) fn activity_sticky_bar(&self, context: &ViewContext<Self>) -> View {
+    pub(super) fn activity_sticky_bar(&self, context: &ViewContext<Self>) -> Option<View> {
         let store = &self.snapshot.power_store;
         let t = self.t();
-        let labels = self.snapshot.ui_language.store_drawer();
-        let queue = matches!(store.drawer, DrawerView::Queue);
-        let tab = |label: &str, count: usize, active: bool, action: Action| {
-            Button::new()
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .style(if active {
-                    ButtonStyle::Accent
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .on_click(context.message(Message::PowerStore(action)))
-                .content(format!("{label} ({count})"))
-        };
-        let mut rows = vec![equal_button_row(vec![
-            tab(
-                labels.queue,
-                store.op.pending + usize::from(store.op.running.is_some()),
-                queue,
-                Action::ShowQueue,
-            ),
-            tab(
-                t.power_store_history,
-                store.history_count + store.diagnostics.len(),
-                !queue,
-                Action::ShowHistory,
-            ),
-        ])];
-        if !queue {
-            if store.focus_problem.is_some() {
-                rows.push(
-                    Button::new()
-                        .style(ButtonStyle::Subtle)
-                        .on_click(context.message(Message::PowerStore(Action::ShowHistory)))
-                        .content(icon_label(
-                            back_glyph(self.snapshot.ui_language),
-                            labels.show_history,
-                        )),
-                );
-            } else if !store.history.is_empty() {
-                rows.push(self.history_controls(context));
-            }
+        let mut rows = Vec::new();
+        if store.focus_problem.is_some() {
+            rows.push(
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .on_click(context.message(Message::PowerStore(Action::ShowHistory)))
+                    .content(icon_label(
+                        back_glyph(self.snapshot.ui_language),
+                        self.snapshot.ui_language.store_drawer().show_history,
+                    )),
+            );
         }
         if store.retry_checking {
             rows.push(
                 ProgressBar::new()
-                    .automation_name(t.power_store_checking)
+                    .automation_name(t.power_store_manager_checking)
                     .height(3.0)
                     .is_indeterminate(true)
                     .into(),
@@ -124,7 +95,7 @@ impl Shell {
         } else if let Some(notice) = &store.notice {
             let feedback = match notice {
                 Notice::OperationUnavailable => Some((GLYPH_ERROR, power_store_notice(t, notice))),
-                Notice::Copied(id) if id.is_empty() && !queue => {
+                Notice::Copied(id) if id.is_empty() => {
                     Some((GLYPH_CHECK, t.power_store_copied.to_string()))
                 }
                 _ => None,
@@ -150,7 +121,7 @@ impl Shell {
                 );
             }
         }
-        settings_ui::stack(rows, 8.0)
+        (!rows.is_empty()).then(|| settings_ui::stack(rows, 8.0))
     }
 
     fn history_controls(&self, context: &ViewContext<Self>) -> View {
@@ -193,9 +164,6 @@ impl Shell {
 
     pub(super) fn activity_body(&self, context: &ViewContext<Self>) -> Vec<View> {
         let store = &self.snapshot.power_store;
-        if matches!(store.drawer, DrawerView::Queue) {
-            return self.queue_body(context);
-        }
         if let Some(problem) = &store.focus_problem {
             return vec![match &problem.entry {
                 Some(entry) => self.history_row(context, entry, true),
@@ -203,11 +171,41 @@ impl Shell {
             }];
         }
 
+        // Key by section so the history search retains its control and focus
+        // when the active operation or the last queued item disappears.
+        let op = &store.op;
+        let mut sections = Vec::new();
+        if let Some(running) = &op.running {
+            sections.push(KeyedView::new(
+                "running",
+                self.running_card(context, running),
+            ));
+        }
+        if !op.pending_items.is_empty() {
+            sections.push(KeyedView::new(
+                "pending",
+                self.pending_expander(context, &op.pending_items),
+            ));
+        }
+        sections.push(KeyedView::new("history", self.history_body(context)));
+        vec![StackPanel::new().spacing(12.0).keyed_children(sections)]
+    }
+
+    fn history_body(&self, context: &ViewContext<Self>) -> View {
+        let store = &self.snapshot.power_store;
         let labels = self.snapshot.ui_language.store_drawer();
         let t = self.t();
         let filter = &self.store_history_filter;
         let filtered = filter.entries(&store.history);
-        let mut rows = Vec::new();
+        let mut rows = vec![drawer_section(
+            GLYPH_HISTORY,
+            t.power_store_history,
+            (!store.history.is_empty()).then_some(filtered.len()),
+            true,
+        )];
+        if !store.history.is_empty() || filter.active() {
+            rows.push(self.history_controls(context));
+        }
         if filtered.is_empty() && filter.active() {
             rows.push(empty_card(GLYPH_HISTORY, labels.no_matches));
             rows.push(
@@ -229,7 +227,7 @@ impl Shell {
                 GLYPH_ERROR,
                 labels.diagnostics,
                 Some(store.diagnostics.len()),
-                rows.is_empty(),
+                false,
             ));
             rows.extend(
                 store
@@ -238,91 +236,123 @@ impl Shell {
                     .map(|problem| self.problem_row(context, problem, false)),
             );
         }
-        if rows.is_empty() {
-            rows.push(empty_card(GLYPH_HISTORY, t.power_store_history_empty));
+        if store.history.is_empty() && store.diagnostics.is_empty() && !filter.active() {
+            rows.push(compact_empty_row(t.power_store_history_empty));
         }
-        rows
+        settings_ui::stack(rows, 10.0)
     }
 
-    fn queue_body(&self, context: &ViewContext<Self>) -> Vec<View> {
+    fn running_card(&self, context: &ViewContext<Self>, running: &OperationLabel) -> View {
         let op = &self.snapshot.power_store.op;
         let t = self.t();
         let labels = self.snapshot.ui_language.store_drawer();
-        let mut rows = Vec::new();
-        if let Some(running) = &op.running {
-            rows.push(drawer_section(GLYPH_SYNC, labels.running, None, true));
-            let stage = power_store_row_label(t, running.kind, op.progress, op.cancelling);
-            let bar = match op.progress.and_then(|p| p.percent) {
-                Some(percent) if !op.cancelling => ProgressBar::new()
-                    .minimum(0.0)
-                    .maximum(100.0)
-                    .value(f64::from(percent))
-                    .is_indeterminate(false),
-                _ => ProgressBar::new().is_indeterminate(true),
-            };
-            rows.push(settings_ui::surface(settings_ui::stack(
-                vec![
-                    operation_heading(running, &stage),
-                    bar.height(3.0).into(),
-                    Button::new()
-                        .automation_name(format!(
-                            "{} · {}",
-                            t.power_store_cancel_running, running.name
-                        ))
-                        .is_enabled(!op.cancelling)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .on_click(
-                            context.message(Message::PowerStore(Action::CancelRunning(running.id))),
-                        )
-                        .content(t.power_store_cancel_running),
-                ],
-                10.0,
-            )));
-        }
-        if !op.pending_items.is_empty() {
-            rows.push(drawer_section(
-                GLYPH_HISTORY,
-                labels.waiting,
-                Some(op.pending),
-                rows.is_empty(),
+        let stage = power_store_row_label(t, running.kind, op.progress, op.cancelling);
+        let bar = match op.progress.and_then(|p| p.percent) {
+            Some(percent) if !op.cancelling => ProgressBar::new()
+                .minimum(0.0)
+                .maximum(100.0)
+                .value(f64::from(percent))
+                .is_indeterminate(false),
+            _ => ProgressBar::new().is_indeterminate(true),
+        };
+        let cancel = Button::new()
+            .grid_column(1)
+            .automation_name(format!(
+                "{} · {}",
+                t.power_store_cancel_running, running.name
+            ))
+            .style(ButtonStyle::Subtle)
+            .is_enabled(!op.cancelling)
+            .on_click(context.message(Message::PowerStore(Action::CancelRunning(running.id))))
+            .content(t.power_store_cancel_running);
+        let heading = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.0)
+            .children((
+                TextBlock::new()
+                    .text(labels.running)
+                    .font_size(13.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .text_wrapping(TextWrapping::Wrap),
+                cancel,
             ));
-            rows.push(
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .on_click(context.message(Message::Command(Command::PowerStoreCancelPending)))
-                    .content(icon_label(GLYPH_CLOSE, t.power_store_cancel_pending)),
-            );
-            let waiting = op.pending_items.iter().map(|pending| {
+        settings_ui::surface(settings_ui::stack(
+            vec![
+                heading,
+                operation_heading(running, &stage),
+                bar.automation_name(format!("{} · {}", running.name, stage))
+                    .height(3.0)
+                    .into(),
+            ],
+            6.0,
+        ))
+    }
+
+    fn pending_expander(
+        &self,
+        context: &ViewContext<Self>,
+        pending_items: &[OperationLabel],
+    ) -> View {
+        let t = self.t();
+        let labels = self.snapshot.ui_language.store_drawer();
+        let clear = Button::new()
+            .style(ButtonStyle::Subtle)
+            .on_click(context.message(Message::Command(Command::PowerStoreCancelPending)))
+            .content(icon_label(GLYPH_CLOSE, t.power_store_cancel_pending));
+        // Materialize only displayed rows in potentially large batches. The
+        // serial IDs keep removal attached to the intended queued operation.
+        let keys: Vec<_> = pending_items.iter().map(|op| op.id).collect();
+        let mut hasher = DefaultHasher::new();
+        keys.hash(&mut hasher);
+        let sender = context.sender();
+        let items = pending_items.to_vec();
+        let source = VirtualSource::new(
+            hasher.finish(),
+            items.len(),
+            move |index| keys[index],
+            move |index| {
+                let pending = &items[index];
                 let name = power_store_operation_name(t, pending.kind);
                 let remove = icon_button(
                     GLYPH_CLOSE,
                     13.0,
                     34.0,
-                    context.message(Message::PowerStore(Action::RemovePending(pending.id))),
+                    sender.message(Message::PowerStore(Action::RemovePending(pending.id))),
                     &format!("{} · {}", t.power_store_remove_pending, pending.name),
                 );
-                KeyedView::new(
-                    pending.id,
-                    settings_ui::surface(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .column_spacing(10.0)
-                            .children((
-                                operation_heading(pending, name),
-                                StackPanel::new()
-                                    .grid_column(1)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .children((remove,)),
-                            )),
-                    ),
-                )
-            });
-            rows.push(StackPanel::new().spacing(8.0).keyed_children(waiting));
-        }
-        if rows.is_empty() {
-            rows.push(empty_card(GLYPH_HISTORY, labels.empty_queue));
-        }
-        rows
+                fill_item_width(settings_ui::surface(
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
+                        .column_spacing(10.0)
+                        .children((
+                            operation_heading(pending, name),
+                            StackPanel::new()
+                                .grid_column(1)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((remove,)),
+                        )),
+                ))
+            },
+        );
+        let list = ScrollViewer::new()
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .max_height(220.0)
+            .content(ItemsRepeater::new().virtual_source(source));
+        Expander::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .slots([
+                SlotView::new(
+                    ExpanderSlot::Header,
+                    TextBlock::new()
+                        .text(format!("{} ({})", labels.waiting, pending_items.len()))
+                        .font_weight(FontWeight::SEMI_BOLD),
+                ),
+                SlotView::new(
+                    ExpanderSlot::Content,
+                    StackPanel::new().spacing(8.0).children((clear, list)),
+                ),
+            ])
     }
 
     fn history_summary(&self, context: &ViewContext<Self>, entries: &[&HistoryEntry]) -> View {

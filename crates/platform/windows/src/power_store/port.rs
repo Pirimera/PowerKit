@@ -1,6 +1,6 @@
 //! The Windows package catalog as the `powerkit_app` PowerStore port: WinGet
 //! through the worker child, the CLI managers, the logo cache and the files
-//! PowerStore writes. Every method runs on a session worker thread.
+//! PowerStore writes. Manager, network and filesystem operations run on workers.
 use super::super::clock;
 use super::broker::CancelHandle;
 use super::catalog::managers;
@@ -14,6 +14,7 @@ use powerkit_app::ports::PackageCatalog;
 use powerkit_core::power_store::{
     ManagerKind, PackageDetails, PackageKey, PackageSummary, QueuedOperation,
 };
+use powerkit_core::primitives::UtcTicks;
 use std::{io, path::Path, sync::Arc};
 
 impl From<ManagerError> for CatalogError {
@@ -82,8 +83,12 @@ impl PackageCatalog for Catalog {
     fn write_text(&self, path: &Path, text: &str) -> io::Result<()> {
         file_write::write_replacing(path, text)
     }
-    fn now_local_stamp(&self) -> String {
-        clock::local_stamp(clock::now_utc())
+    fn now_local_stamp(&self) -> (UtcTicks, String) {
+        let now = clock::now_utc();
+        (now, clock::local_stamp(now))
+    }
+    fn cached_check_utc(&self, stamp: &str) -> Option<UtcTicks> {
+        clock::local_stamp_utc(stamp)
     }
     fn now_iso_utc(&self) -> String {
         clock::iso_utc(clock::now_utc())

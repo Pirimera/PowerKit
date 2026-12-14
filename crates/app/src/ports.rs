@@ -189,9 +189,9 @@ pub trait MediaProber {
 /// The package managers of this machine, their logos, and the files PowerStore
 /// writes.
 ///
-/// One value is shared with the session's worker threads, which make every
-/// call here; none of them may be made on the main thread. A manager the user
-/// switched off is located but never started.
+/// The session shares one value with worker threads. Manager calls, network
+/// requests and file IO run on those workers. An in-memory icon or clock
+/// reading is safe to request synchronously.
 pub trait PackageCatalog: Send + Sync {
     /// Which managers are installed, without starting any of them.
     fn manager_statuses(&self) -> Vec<ManagerStatus>;
@@ -217,8 +217,10 @@ pub trait PackageCatalog: Send + Sync {
     fn fetch_icons(&self, locations: &[String], on_ready: &(dyn Fn() + Sync));
     /// Replaces a file as a whole; a failure leaves the previous file intact.
     fn write_text(&self, path: &Path, text: &str) -> io::Result<()>;
-    /// Now, as local date and time text for history rows and check times.
-    fn now_local_stamp(&self) -> String;
+    /// One clock reading as a UTC instant and as local text for history and cache.
+    fn now_local_stamp(&self) -> (UtcTicks, String);
+    /// Interpret the local minute saved in an installed-list cache.
+    fn cached_check_utc(&self, stamp: &str) -> Option<UtcTicks>;
     /// Now, as ISO 8601 UTC text for an export document.
     fn now_iso_utc(&self) -> String;
 }
