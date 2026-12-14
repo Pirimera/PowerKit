@@ -47,6 +47,7 @@ pub(super) fn icon_button(
         .width(side)
         .height(side)
         .style(ButtonStyle::Subtle)
+        .automation_name(tooltip)
         .horizontal_content_alignment(HorizontalAlignment::Center)
         .vertical_content_alignment(VerticalAlignment::Center)
         .on_click(on_click)
@@ -462,6 +463,7 @@ pub(super) fn fact_row(label: &str, value: View) -> View {
                 .text(label)
                 .font_size(12.0)
                 .opacity(0.66)
+                .text_wrapping(TextWrapping::Wrap)
                 .vertical_alignment(VerticalAlignment::Center),
             StackPanel::new()
                 .grid_column(1)
@@ -481,24 +483,38 @@ pub(super) struct DrawerChrome<'a> {
     pub close_tooltip: &'a str,
 }
 
-/// Renders a 460 px trailing-edge drawer over a semi-transparent dimming scrim.
-pub(super) fn drawer_shell(
-    chrome: DrawerChrome<'_>,
-    make_close: impl Fn() -> Callback<()>,
-) -> View {
-    let scrim = Grid::new().grid_column(0).children((
+pub(super) fn drawer_scrim(rtl: bool, enabled: bool, label: &str, close: Callback<()>) -> View {
+    Grid::new().grid_column(if rtl { 1 } else { 0 }).children((
         Border::new()
             .background(Color::argb(104, 0, 0, 0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch),
         Button::new()
             .style(ButtonStyle::Subtle)
+            .automation_name(label)
+            .is_enabled(enabled)
             .opacity(0.01)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .on_click(make_close())
+            .on_click(close)
             .content(""),
-    ));
+    ))
+}
+
+/// Renders a 460 px trailing-edge drawer over a semi-transparent dimming scrim.
+pub(super) fn drawer_shell(
+    chrome: DrawerChrome<'_>,
+    make_close: impl Fn() -> Callback<()>,
+) -> View {
+    drawer_shell_rtl(chrome, make_close, false)
+}
+
+pub(super) fn drawer_shell_rtl(
+    chrome: DrawerChrome<'_>,
+    make_close: impl Fn() -> Callback<()>,
+    rtl: bool,
+) -> View {
+    let scrim = drawer_scrim(rtl, true, chrome.close_tooltip, make_close());
 
     let title_text = TextBlock::new()
         .text(chrome.title)
@@ -604,26 +620,40 @@ pub(super) fn drawer_shell(
                 .children((settings_ui::stack(chrome.body, 10.0),)),
         );
 
-    let panel = Border::new()
-        .grid_column(1)
-        .width(DRAWER_WIDTH)
+    let panel = drawer_frame(rtl).width(DRAWER_WIDTH).content(
+        Grid::new()
+            .rows([
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::STAR,
+            ])
+            .children((header, divider, sticky_slot, scroll)),
+    );
+
+    Grid::new()
+        .columns(if rtl {
+            [GridLength::Auto, GridLength::STAR]
+        } else {
+            [GridLength::STAR, GridLength::Auto]
+        })
+        .children((scrim, panel))
+}
+
+pub(super) fn drawer_frame(rtl: bool) -> Border {
+    Border::new()
+        .grid_column(if rtl { 0 } else { 1 })
         .vertical_alignment(VerticalAlignment::Stretch)
         .background(ThemeBrush::SolidBackground)
         .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::new(1.0, 0.0, 0.0, 0.0))
-        .corner_radius(CornerRadius::new(12.0, 0.0, 0.0, 12.0))
-        .content(
-            Grid::new()
-                .rows([
-                    GridLength::Auto,
-                    GridLength::Auto,
-                    GridLength::Auto,
-                    GridLength::STAR,
-                ])
-                .children((header, divider, sticky_slot, scroll)),
-        );
-
-    Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .children((scrim, panel))
+        .border_thickness(if rtl {
+            Thickness::new(0.0, 0.0, 1.0, 0.0)
+        } else {
+            Thickness::new(1.0, 0.0, 0.0, 0.0)
+        })
+        .corner_radius(if rtl {
+            CornerRadius::new(0.0, 12.0, 12.0, 0.0)
+        } else {
+            CornerRadius::new(12.0, 0.0, 0.0, 12.0)
+        })
 }

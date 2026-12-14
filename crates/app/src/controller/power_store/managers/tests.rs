@@ -336,11 +336,17 @@ fn a_search_asks_only_the_managers_the_source_names() {
         ..FakeNative::default()
     };
     let (managers, programs, native) = managers(programs, native);
-    assert!(managers.search("git", Some("npm")).unwrap().is_empty());
+    assert!(
+        managers
+            .search("git", Some("npm"))
+            .unwrap()
+            .packages
+            .is_empty()
+    );
     assert_eq!(programs.ran().len(), 1);
     assert!(native.calls.lock().unwrap().is_empty());
     // A native source goes to the native service alone, with its name.
-    let found = managers.search("git", Some("msstore")).unwrap();
+    let found = managers.search("git", Some("msstore")).unwrap().packages;
     assert_eq!(found.len(), 1);
     assert_eq!(programs.ran().len(), 1);
     assert_eq!(
@@ -348,7 +354,13 @@ fn a_search_asks_only_the_managers_the_source_names() {
         [r#"search git Some("msstore")"#]
     );
     // An empty query is answered without starting npm.
-    assert!(managers.search("  ", Some("npm")).unwrap().is_empty());
+    assert!(
+        managers
+            .search("  ", Some("npm"))
+            .unwrap()
+            .packages
+            .is_empty()
+    );
     assert_eq!(programs.ran().len(), 1);
 }
 
@@ -397,5 +409,53 @@ fn an_operation_runs_cancellably_and_the_native_service_keeps_its_own() {
             |_| {}
         ),
         None
+    );
+}
+
+#[test]
+fn one_failed_source_preserves_successful_installed_and_search_rows() {
+    let programs = FakePrograms {
+        installed: vec!["npm"],
+        ..Default::default()
+    };
+    let native = FakeNative {
+        rows: vec![row(ManagerKind::WinGet, "winget", "Git.Git")],
+        ..Default::default()
+    };
+    let (catalog, _, _) = managers(programs, native);
+    let list = catalog.list_installed().unwrap();
+    let search = catalog.search("git", None).unwrap();
+    for (rows, issues) in [
+        (list.packages, list.issues),
+        (search.packages, search.issues),
+    ] {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.id, "Git.Git");
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("npm"));
+    }
+}
+
+#[test]
+fn failed_update_comparison_retains_installed_packages_as_unchecked() {
+    use powerkit_core::power_store::{StatusFilter, UpdateFilters};
+    let mut programs = npm();
+    programs.output.retain(|((_, verb), _)| *verb != "outdated");
+    let (catalog, _, _) = managers(programs, FakeNative::default());
+    let list = catalog.list_installed().unwrap();
+    assert_eq!(list.packages.len(), 1);
+    assert!(list.issues[0].contains("outdated"));
+    assert_eq!(
+        list.packages[0].status(&UpdateFilters::default(), false),
+        StatusFilter::Unchecked
+    );
+    let mut programs = npm();
+    programs.output[1].1 = "{}";
+    let (catalog, _, _) = managers(programs, FakeNative::default());
+    let list = catalog.list_installed().unwrap();
+    assert!(list.issues.is_empty());
+    assert_eq!(
+        list.packages[0].status(&UpdateFilters::default(), false),
+        StatusFilter::UpToDate
     );
 }

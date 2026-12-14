@@ -26,8 +26,8 @@ use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::locale::{Strings, UiLanguage};
 use powerkit_core::power_mouse::{self, device};
 use powerkit_core::power_store::{
-    ExportPackage, ManagerKind, ManagerSettings, OperationKind, PowerStorePreferences,
-    QueuedOperation,
+    ExportPackage, InstallOptions, ManagerKind, ManagerSettings, OperationKind, PackageKey,
+    PowerStorePreferences,
 };
 use powerkit_core::primitives::{KeyCode, Rgb};
 use powerkit_core::settings::Preferences;
@@ -160,6 +160,9 @@ pub enum Ask {
 pub enum Then {
     Nothing,
     StoreNotice(Notice),
+    /// Resolve the current target again, using only successfully saved options.
+    StoreOperation(PackageKey, OperationKind),
+    StoreIgnored(Vec<PackageKey>),
     /// Reload the installed list and probe the manager again.
     RelistManager(ManagerKind),
     /// The check interval changed.
@@ -281,7 +284,7 @@ impl App {
         if self.prefs.modules.power_store {
             self.power_store
                 .tick(now, self.prefs.power_store.check_minutes);
-            let (changed, found) = self.power_store.poll(&self.prefs.power_store.filters);
+            let (changed, found) = self.power_store.poll(&self.prefs.power_store);
             tick.changed = changed;
             tick.updates = found.filter(|_| self.prefs.power_store.notify);
         }
@@ -304,6 +307,17 @@ impl App {
         match then {
             Then::Nothing => {}
             Then::StoreNotice(notice) => self.power_store.set_notice(notice),
+            Then::StoreIgnored(keys) => {
+                for key in keys {
+                    self.power_store.set_selected(key, false);
+                }
+            }
+            Then::StoreOperation(key, kind) => {
+                self.power_store
+                    .set_notice(Notice::OptionsSaved(key.id.clone()));
+                self.power_store
+                    .request_operation(kind, &key, &self.prefs.power_store)
+            }
             Then::RelistManager(kind) => {
                 self.power_store.refresh_installed(true);
                 // The drawer shows the program and version, which the edit may have changed.
@@ -661,19 +675,24 @@ impl App {
     }
     fn enqueue_import(&mut self, packages: Vec<ExportPackage>) {
         for package in packages {
-            let options = self.prefs.power_store.operation_options_for(&package.key);
-            self.power_store.enqueue(QueuedOperation {
-                kind: OperationKind::Install,
-                name: package.key.id.clone(),
-                key: package.key,
-                options,
-            });
+            self.power_store
+                .enqueue_import(package.key, &self.prefs.power_store);
         }
+    }
+
+    fn save_store_options(&mut self, key: PackageKey, options: InstallOptions, then: Then) -> Step {
+        let step = self.store_edit(then, |prefs| prefs.set_options(key, options));
+        if step == Step::Done {
+            self.power_store.set_notice(Notice::OptionsRejected);
+            return Step::Refresh;
+        }
+        step
     }
 
     pub fn power_store(&mut self, action: StoreAction) -> Step {
         let store = &mut self.power_store;
         match action {
+            StoreAction::ResetFilters => store.reset_filters(),
             StoreAction::SetFilterText(text) => store.set_filter_text(text),
             StoreAction::SetSourceChecked(source, checked) => {
                 store.set_source_checked(&source, checked)
@@ -683,17 +702,19 @@ impl App {
             StoreAction::SetScopeFilter(scope) => store.set_scope_filter(scope),
             StoreAction::SetSortKey(key) => store.set_sort_key(key),
             StoreAction::SetSort(key, ascending) => store.set_sort(key, ascending),
+            StoreAction::OpenDiscover => store.open_discover(),
+            StoreAction::SetDiscoverSelected(key, selected) => {
+                store.set_discover_selected(key, selected)
+            }
+            StoreAction::ClearDiscoverSelection => store.clear_discover_selection(),
             StoreAction::StartDiscover { query, source } => store.start_discover(query, source),
             StoreAction::ExitDiscover => store.exit_discover(),
-            StoreAction::Queue(kind, key, name) => {
-                let options = self.prefs.power_store.operation_options_for(&key);
-                store.enqueue(QueuedOperation {
-                    kind,
-                    key,
-                    name,
-                    options,
-                });
+            StoreAction::Queue(kind, key, _) => {
+                store.request_operation(kind, &key, &self.prefs.power_store)
             }
+            StoreAction::Confirm(id) => store.confirm(id, &self.prefs.power_store),
+            StoreAction::CancelConfirmation => store.cancel_confirmation(),
+            StoreAction::Retry(entry) => store.retry(entry, &self.prefs.power_store),
             StoreAction::QueueSelected(kind) => {
                 store.enqueue_selected(kind, &self.prefs.power_store);
             }
@@ -704,13 +725,12 @@ impl App {
                 return Step::Open(Destination::StoreUpdates);
             }
             StoreAction::IgnoreSelected => {
-                let keys = store.take_selected_non_own();
-                return self.store_edit(Then::Nothing, |prefs| {
-                    let mut changed = false;
-                    for key in keys {
-                        changed |= prefs.filters.ignore(key);
-                    }
-                    changed
+                let keys = store.ignorable_selection(&self.prefs.power_store);
+                if keys.is_empty() {
+                    return Step::Done;
+                }
+                return self.store_edit(Then::StoreIgnored(keys.clone()), |prefs| {
+                    keys.into_iter().all(|key| prefs.filters.ignore(key))
                 });
             }
             StoreAction::SetSelected(key, selected) => store.set_selected(key, selected),
@@ -719,19 +739,24 @@ impl App {
             }
             StoreAction::ClearSelection => store.clear_selection(),
             StoreAction::OpenInspector(key) => store.open_inspector(key),
+            StoreAction::ShowQueue => store.show_queue(),
+            StoreAction::ShowHistory => store.show_history(),
+            StoreAction::ShowProblem => store.show_problem(),
+            StoreAction::ShowDiscoverProblem => store.show_discover_problem(),
+            StoreAction::DismissProblem => store.dismiss_problem(),
             StoreAction::ToggleHistoryDrawer => store.toggle_history_drawer(),
             StoreAction::ToggleSettingsDrawer => store.toggle_settings_drawer(),
             StoreAction::CloseDrawer => store.close_drawer(),
             StoreAction::SaveOptions(key, options) => {
-                let id = key.id.clone();
-                let step = self.store_edit(Then::StoreNotice(Notice::OptionsSaved(id)), |prefs| {
-                    prefs.set_options(key, options)
-                });
-                if step == Step::Done {
-                    self.power_store.set_notice(Notice::OptionsRejected);
-                    return Step::Refresh;
+                let notice = Notice::OptionsSaved(key.id.clone());
+                return self.save_store_options(key, options, Then::StoreNotice(notice));
+            }
+            StoreAction::SaveAndQueue(key, options, kind) => {
+                if kind == OperationKind::Uninstall {
+                    return Step::Done;
                 }
-                return step;
+                let then = Then::StoreOperation(key.clone(), kind);
+                return self.save_store_options(key, options, then);
             }
             StoreAction::SkipVersion(key, version) => {
                 return self.store_edit(Then::Nothing, |prefs| {
@@ -753,7 +778,14 @@ impl App {
                     true
                 });
             }
-            StoreAction::CopyId(id) => return Step::CopyText(id),
+            StoreAction::CopyId(id) => {
+                store.begin_copy(false);
+                return Step::CopyText(id);
+            }
+            StoreAction::CopyLog(text) => {
+                store.begin_copy(true);
+                return Step::CopyText(text);
+            }
             StoreAction::DismissNotice => store.dismiss_notice(),
             StoreAction::StepCheckMinutes(up) => {
                 return self.store_edit(Then::Reschedule, |prefs| {
@@ -780,6 +812,21 @@ impl App {
                     self.apply_remote_icons();
                 }
                 return step;
+            }
+            StoreAction::SetCompactRows(value) => {
+                return self.store_edit(Then::Nothing, |prefs| {
+                    std::mem::replace(&mut prefs.compact_rows, value) != value
+                });
+            }
+            StoreAction::SetShowIds(value) => {
+                return self.store_edit(Then::Nothing, |prefs| {
+                    std::mem::replace(&mut prefs.show_ids, value) != value
+                });
+            }
+            StoreAction::SetShowDates(value) => {
+                return self.store_edit(Then::Nothing, |prefs| {
+                    std::mem::replace(&mut prefs.show_dates, value) != value
+                });
             }
             StoreAction::SetManagerEnabled(kind, enabled) => {
                 return self.manager_edit(kind, true, |settings| settings.enabled = enabled);
@@ -827,15 +874,16 @@ impl App {
                 self.enqueue_import(packages);
             }
             StoreAction::ClearHistory => store.clear_history(),
-            StoreAction::RemovePending(index) => {
-                store.remove_pending(index);
+            StoreAction::CancelRunning(id) => store.cancel_running_id(id),
+            StoreAction::RemovePending(id) => {
+                store.remove_pending(id);
             }
         }
         Step::Done
     }
-    /// The clipboard took the package id.
-    pub fn copied(&mut self, id: String) {
-        self.power_store.set_notice(Notice::Copied(id));
+    /// The clipboard took the package ID or a diagnostic log.
+    pub fn copied(&mut self, text: String) {
+        self.power_store.copied(text);
     }
     /// The answer to [`Ask::ManagerProgram`].
     pub fn program_picked(&mut self, kind: ManagerKind, program: PathBuf) -> Step {
@@ -1368,6 +1416,82 @@ mod tests {
     }
 
     #[test]
+    fn store_preferences_and_validated_operations_only_apply_after_a_successful_save() {
+        use powerkit_core::power_store::PackageSummary;
+        let mut app = bench().app;
+        let catalog = Arc::new(FakeCatalog::default());
+        let key = PackageKey::new(ManagerKind::WinGet, "winget", "Git.Git");
+        catalog.set_installed(vec![PackageSummary {
+            key: key.clone(),
+            name: "Git".into(),
+            version: Some("1".into()),
+            available_version: Some("2".into()),
+            update_available: true,
+            scope: None,
+            install_date: None,
+            updated_at: None,
+            icon: None,
+        }]);
+        app.power_store = power_store::Session::new(Arc::new(catalog.clone()));
+        app.power_store.ensure_loaded();
+        let start = Instant::now();
+        while app.power_store.snapshot(&app.prefs.power_store).status != power_store::Status::Ready
+        {
+            app.power_store.poll(&app.prefs.power_store);
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for action in [
+            StoreAction::SetCompactRows(true),
+            StoreAction::SetShowIds(false),
+            StoreAction::SetShowDates(false),
+        ] {
+            let step = app.power_store(action);
+            save(&mut app, step);
+        }
+        let view = app.power_store.snapshot(&app.prefs.power_store);
+        assert!(view.compact_rows && !view.show_ids && !view.show_dates);
+        let build_action = |scope: &str| {
+            StoreAction::SaveAndQueue(
+                key.clone(),
+                InstallOptions {
+                    scope: Some(scope.into()),
+                    ..Default::default()
+                },
+                OperationKind::Update,
+            )
+        };
+        assert_eq!(app.power_store(build_action("invalid")), Step::Refresh);
+        let view = app.power_store.snapshot(&app.prefs.power_store);
+        assert_eq!(view.notice, Some(Notice::OptionsRejected));
+        assert!(view.op.running.is_none());
+        let step = app.power_store(build_action("user"));
+        assert!(app.prefs.power_store.options.is_empty());
+        assert!(
+            app.power_store
+                .snapshot(&app.prefs.power_store)
+                .op
+                .running
+                .is_none()
+        );
+        save(&mut app, step);
+        assert_eq!(
+            app.prefs.power_store.options_for(&key).scope.as_deref(),
+            Some("user")
+        );
+        assert_eq!(
+            app.power_store
+                .snapshot(&app.prefs.power_store)
+                .op
+                .running
+                .unwrap()
+                .key,
+            key
+        );
+        app.power_store.shutdown();
+    }
+
+    #[test]
     fn requests_that_need_the_platform_say_so() {
         let mut app = bench().app;
         assert_eq!(
@@ -1399,6 +1523,16 @@ mod tests {
         assert_eq!(
             app.power_store.snapshot(&app.prefs.power_store).notice,
             Some(Notice::Copied("Git.Git".into()))
+        );
+        let log = "first line\nsecond line".to_owned();
+        assert_eq!(
+            app.power_store(StoreAction::CopyLog(log.clone())),
+            Step::CopyText(log.clone())
+        );
+        app.copied(log);
+        assert_eq!(
+            app.power_store.snapshot(&app.prefs.power_store).notice,
+            Some(Notice::Copied(String::new()))
         );
         assert_eq!(
             app.media_renamer(RenameAction::AddFiles),

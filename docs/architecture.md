@@ -111,9 +111,10 @@ What a second platform or UI kit meets first:
 | crates/platform/windows/src/intents.rs | Queue that carries `Intent` values from the settings shell to the app window on the UI thread |
 | crates/ui/reactor/src/window/ | WinUI 3 settings shell (windows-reactor): renders `powerkit_app::view::Snapshot` and sends intents through `powerkit_app::ui::Host` |
 | crates/ui/reactor/src/window/pages.rs | Per-tool settings pages composed from shared surfaces |
-| crates/ui/reactor/src/window/store_page.rs | Power Store workspace: sticky toolbar, unified package table and Discover dialog |
+| crates/ui/reactor/src/window/store_page.rs | Power Store workspace with a fixed status line, adaptive filters, installed table and confirmation dialog |
+| crates/ui/reactor/src/window/store_catalogue.rs | Expandable catalogue overlay with separate results, selection and an in-place inspector |
 | crates/ui/reactor/src/window/view_helpers.rs | Fluent helpers shared by the Power Store and MediaRenamer pages: icon labels, button rows, sized icons and the virtualized item width filler |
-| crates/ui/reactor/src/window/store_drawer.rs | Power Store right-side overlay drawers (package inspector, history, Settings) |
+| crates/ui/reactor/src/window/store_drawer.rs | Power Store overlay drawers (package inspector, queue and history, Settings) |
 | crates/ui/reactor/src/settings_ui.rs | Shared Fluent card/stack/stepper/hotkey/color surfaces for shell and dialogs |
 | crates/ui/reactor/src/winui_host.rs | Claims WinUI HWNDs by explicit `WindowRole`; hide-on-close, start hidden, exit and key capture |
 | crates/platform/windows/src/icons.rs | Branded window and notify-area icons from brand/windows ICOs |
@@ -218,7 +219,7 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   ScreenRuler activation, default mode, capture, edge detection, units and line
   color, Image Resizer presets, custom size, filename, encoder and quality
   options, PowerStore update-check interval, update notification,
-  ignored/skipped packages and per-package install options, and MediaRenamer
+  table display preferences, ignored/skipped packages and per-package install options, and MediaRenamer
   default template, subfolder, modified-date fallback and lowercase-extension
   defaults, and PowerMouse enable plus per-trigger bindings (absent triggers
   are pass-through). PowerStore operation history and the MediaRenamer rename

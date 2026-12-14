@@ -202,7 +202,7 @@ pub trait PackageCatalog: Send + Sync {
         &self,
         query: &str,
         source: Option<&str>,
-    ) -> Result<Vec<PackageSummary>, CatalogError>;
+    ) -> Result<crate::controller::power_store::managers::SearchList, CatalogError>;
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError>;
     /// Where a manager's program is and which version it reports.
     fn probe_manager(&self, kind: ManagerKind) -> ManagerProbe;

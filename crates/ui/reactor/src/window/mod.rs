@@ -10,6 +10,7 @@ mod mouse_page;
 mod pages;
 mod rename_drawer;
 mod rename_page;
+mod store_catalogue;
 mod store_drawer;
 mod store_page;
 mod view_helpers;
@@ -272,11 +273,10 @@ enum Message {
     Tray(TrayEdit),
     TrayShown(TrayTool, bool),
     TrayShortcuts(bool),
-    OpenDiscoverDialog,
-    EditDiscoverQuery(String),
-    PickDiscoverSource(Option<usize>),
-    SubmitDiscover,
-    DiscoverDialogClosed(ContentDialogResult),
+    WindowSizeChanged(WindowSize),
+    Catalogue(store_catalogue::CatalogueMessage),
+    FilterStoreHistory(store_drawer::HistoryEdit),
+    SaveAndQueuePowerStoreOptions(powerkit_core::power_store::OperationKind),
     OpenResetDialog,
     ResetDialogClosed(ContentDialogResult),
     EditPowerStoreOptions(OptionsField, String),
@@ -305,9 +305,9 @@ struct Shell {
     mouse_trigger: powerkit_core::power_mouse::Trigger,
     mouse_ring_slot: powerkit_core::power_mouse::Trigger,
     mouse_gesture_slot: powerkit_core::power_mouse::ActionSlot,
-    discover_dialog_open: bool,
-    discover_query_draft: String,
-    discover_source_index: usize,
+    store_width: f64,
+    catalogue: store_catalogue::CatalogueState,
+    store_history_filter: store_drawer::HistoryFilter,
     /// The Settings page "restore defaults" confirmation is showing.
     reset_dialog_open: bool,
     /// Unsaved options for the package open in the inspector drawer.
@@ -344,9 +344,9 @@ impl Component for Shell {
             mouse_trigger: powerkit_core::power_mouse::Trigger::Middle,
             mouse_ring_slot: powerkit_core::power_mouse::Trigger::Ring1,
             mouse_gesture_slot: powerkit_core::power_mouse::ActionSlot::Click,
-            discover_dialog_open: false,
-            discover_query_draft: String::new(),
-            discover_source_index: 0,
+            store_width: CLIENT_WIDTH - settings_ui::RAIL_ITEM_WIDTH - 8.0,
+            catalogue: Default::default(),
+            store_history_filter: Default::default(),
             reset_dialog_open: false,
             power_store_options_draft: None,
             expiry_date: None,
@@ -361,7 +361,9 @@ impl Component for Shell {
                     DrawerView::Inspector(inspector) => Some(inspector.key.clone()),
                     _ => None,
                 };
-                if inspected(&snapshot) != inspected(&self.snapshot) {
+                if inspected(&snapshot) != inspected(&self.snapshot)
+                    || matches!(&snapshot.power_store.drawer, DrawerView::Inspector(i) if self.power_store_options_draft.clone().and_then(|d|d.normalized()).as_ref() == Some(&i.options))
+                {
                     self.power_store_options_draft = None;
                 }
                 self.snapshot = *snapshot;
@@ -380,7 +382,11 @@ impl Component for Shell {
                 if entered {
                     self.expiry_date = None;
                     self.expiry_time = None;
-                    self.discover_dialog_open = false;
+                    if self.page == Page::PowerStore
+                        && self.snapshot.power_store.confirmation.is_some()
+                    {
+                        self.post_power_store(PowerStoreAction::CancelConfirmation);
+                    }
                     self.reset_dialog_open = false;
                 }
                 self.page = page;
@@ -422,7 +428,15 @@ impl Component for Shell {
                 }
             }
             Message::EditFilename(text) => self.filename_draft = Some(text),
-            Message::PowerStore(action) => self.post_power_store(action),
+            Message::PowerStore(action) => {
+                if matches!(action, PowerStoreAction::ClearHistory)
+                    || (matches!(action, PowerStoreAction::ShowHistory)
+                        && self.snapshot.power_store.focus_problem.is_some())
+                {
+                    self.store_history_filter = Default::default();
+                }
+                self.post_power_store(action);
+            }
             Message::PowerStoreFilterText(text) => {
                 if text != self.snapshot.power_store.query.filter_text {
                     self.post_power_store(PowerStoreAction::SetFilterText(text));
@@ -500,40 +514,24 @@ impl Component for Shell {
                     self.post_tray(TrayEdit::ToggleShortcuts);
                 }
             }
-            Message::OpenDiscoverDialog => {
-                if self.discover_query_draft.is_empty()
-                    && !self.snapshot.power_store.discover_query.is_empty()
-                {
-                    self.discover_query_draft = self.snapshot.power_store.discover_query.clone();
-                }
-                self.discover_source_index = self.power_store_discover_source_index(
-                    self.snapshot.power_store.discover_source.as_deref(),
-                );
-                self.discover_dialog_open = true;
-            }
-            Message::EditDiscoverQuery(text) => self.discover_query_draft = text,
-            Message::PickDiscoverSource(index) => {
-                if let Some(index) = index {
-                    self.discover_source_index = index;
+            Message::WindowSizeChanged(size) => {
+                if size.width > 0.0 {
+                    self.store_width = size.width - settings_ui::RAIL_ITEM_WIDTH - 8.0;
                 }
             }
-            Message::SubmitDiscover => {
-                let query = self.discover_query_draft.trim().to_string();
-                if !query.is_empty() {
-                    self.discover_dialog_open = false;
-                    let source = self.power_store_discover_source_value(self.discover_source_index);
-                    self.post_power_store(PowerStoreAction::StartDiscover { query, source });
-                }
-            }
-            Message::DiscoverDialogClosed(result) => {
-                self.discover_dialog_open = false;
-                if result == ContentDialogResult::Primary {
-                    let query = self.discover_query_draft.trim().to_string();
-                    if !query.is_empty() {
-                        let source =
-                            self.power_store_discover_source_value(self.discover_source_index);
-                        self.post_power_store(PowerStoreAction::StartDiscover { query, source });
-                    }
+            Message::Catalogue(msg) => self.update_catalogue(msg),
+            Message::FilterStoreHistory(edit) => self.store_history_filter.apply(edit),
+            Message::SaveAndQueuePowerStoreOptions(kind) => {
+                if let DrawerView::Inspector(inspector) = &self.snapshot.power_store.drawer {
+                    let options = self
+                        .power_store_options_draft
+                        .clone()
+                        .unwrap_or_else(|| inspector.options.clone());
+                    self.post_power_store(PowerStoreAction::SaveAndQueue(
+                        inspector.key.clone(),
+                        options,
+                        kind,
+                    ));
                 }
             }
             Message::OpenResetDialog => self.reset_dialog_open = true,
@@ -561,7 +559,7 @@ impl Component for Shell {
                 if let DrawerView::Inspector(inspector) = &self.snapshot.power_store.drawer {
                     let options = self
                         .power_store_options_draft
-                        .take()
+                        .clone()
                         .unwrap_or_else(|| inspector.options.clone());
                     self.post_power_store(PowerStoreAction::SaveOptions(
                         inspector.key.clone(),
@@ -594,6 +592,8 @@ impl Component for Shell {
     }
     fn view(&self, _: &AppWindow, context: &mut ViewContext<Self>) -> View {
         context.window_title(LABEL_WINDOW_TITLE);
+        context.on_window_size(context.callback(Message::WindowSizeChanged));
+        self.catalogue_effects(context);
         let theme = match self.snapshot.theme {
             powerkit_core::settings::AppTheme::Light => WindowTheme::Light,
             powerkit_core::settings::AppTheme::Dark => WindowTheme::Dark,

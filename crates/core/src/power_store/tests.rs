@@ -717,3 +717,51 @@ fn installed_cache_rejects_foreign_files_and_skips_broken_rows() {
     assert_eq!(cache.packages.len(), 1);
     assert_eq!(cache.packages[0].key, key("Git.Git"));
 }
+
+#[test]
+fn status_filters_distinguish_comparison_evidence_from_policy_and_store_ownership() {
+    let mut prefs = PowerStorePreferences::default();
+    let make = |id: &str| PackageSummary {
+        key: key(id),
+        name: id.to_string(),
+        version: Some("1.0".into()),
+        available_version: Some("1.0".into()),
+        update_available: false,
+        scope: None,
+        install_date: None,
+        updated_at: None,
+        icon: None,
+    };
+    let mut skipped = make("Skipped");
+    skipped.update_available = true;
+    skipped.available_version = Some("2.0".into());
+    prefs.filters.skip_version(skipped.key.clone(), "2.0");
+    let mut external = make("Cargo");
+    external.key = PackageKey::new(ManagerKind::Cargo, "cargo", "tool");
+    let mut store = make("Store");
+    store.update_available = true;
+    let managed = BTreeSet::from([store.key.clone()]);
+    let mut unknown = make("Unknown");
+    unknown.available_version = None;
+    let packages = [store, external, skipped, unknown, make("Current")];
+    let names = |status| {
+        let query = ListViewQuery {
+            status,
+            ..Default::default()
+        };
+        query_packages_with_store(&packages, ListMode::Installed, &query, &prefs, &managed)
+            .into_iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(StatusFilter::UpToDate), ["Current"]);
+    assert_eq!(
+        names(StatusFilter::Unchecked),
+        ["Cargo", "Store", "Unknown"]
+    );
+    assert_eq!(names(StatusFilter::Pinned), ["Skipped"]);
+    assert!(names(StatusFilter::UpdatesOnly).is_empty());
+    for status in StatusFilter::ALL {
+        assert_eq!(StatusFilter::from_index(status.index()), Some(status));
+    }
+}

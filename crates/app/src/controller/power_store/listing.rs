@@ -15,6 +15,7 @@ pub(super) enum ListOutcome {
         mode: ListMode,
         generation: u64,
         packages: Vec<PackageSummary>,
+        issues: Vec<String>,
         managers: Option<Vec<ManagerStatus>>,
         store_managed: BTreeSet<PackageKey>,
     },
@@ -59,6 +60,7 @@ impl Session {
                     mode: ListMode::Installed,
                     generation,
                     packages: list.packages,
+                    issues: list.issues,
                     managers: Some(list.managers),
                     store_managed: list.store_managed,
                 },
@@ -90,10 +92,11 @@ impl Session {
         let catalog = self.catalog.clone();
         std::thread::spawn(move || {
             let outcome = match catalog.search(&trimmed, source.as_deref()) {
-                Ok(packages) => ListOutcome::Done {
+                Ok(list) => ListOutcome::Done {
                     mode: ListMode::Discover,
                     generation,
-                    packages,
+                    packages: list.packages,
+                    issues: list.issues,
                     managers: None,
                     store_managed: BTreeSet::new(),
                 },
@@ -158,7 +161,7 @@ impl Session {
     }
 
     /// Applies a list answer unless a newer load of the same mode has replaced it.
-    fn apply_list_outcome(&mut self, outcome: ListOutcome) {
+    pub(super) fn apply_list_outcome(&mut self, outcome: ListOutcome) {
         match outcome {
             ListOutcome::Cached { generation, cache } => {
                 // An update check may already have put a fresh list on screen.
@@ -169,7 +172,8 @@ impl Session {
             ListOutcome::Done {
                 mode,
                 generation,
-                mut packages,
+                packages,
+                issues,
                 managers,
                 store_managed,
             } => {
@@ -179,15 +183,13 @@ impl Session {
                 if let Some(managers) = managers {
                     self.managers = managers;
                 }
+                self.set_issues(mode, issues);
                 match mode {
                     ListMode::Installed => {
                         self.apply_installed(packages, store_managed);
                         self.refreshing = false;
                     }
                     ListMode::Discover => {
-                        let installed_keys: BTreeSet<&PackageKey> =
-                            self.installed_packages.iter().map(|pkg| &pkg.key).collect();
-                        packages.retain(|pkg| !installed_keys.contains(&pkg.key));
                         self.discover_packages = packages;
                         self.discover_status = Status::Ready;
                         self.prune_selection();
@@ -208,6 +210,7 @@ impl Session {
                 if let Some(managers) = managers {
                     self.managers = managers;
                 }
+                self.report_list_problem(mode, error.clone());
                 let status = if unavailable {
                     Status::Unavailable(error.clone())
                 } else {
@@ -230,7 +233,7 @@ impl Session {
                     ListMode::Discover => {
                         self.discover_packages.clear();
                         self.discover_status = status;
-                        self.selected.clear();
+                        self.discover_selected.clear();
                     }
                 }
             }
@@ -239,26 +242,22 @@ impl Session {
 
     /// The worker ended without an answer; the load fails in its own mode.
     fn list_worker_stopped(&mut self, mode: ListMode) -> bool {
-        let failed = Status::Failed(LIST_WORKER_STOPPED.into());
-        match mode {
-            ListMode::Installed
-                if matches!(self.installed_status, Status::Loading) || self.refreshing =>
-            {
-                if self.refreshing && !self.installed_packages.is_empty() {
-                    self.refreshing = false;
-                    self.notice = Some(Notice::RefreshFailed(LIST_WORKER_STOPPED.into()));
-                } else {
-                    self.installed_status = failed;
-                    self.refreshing = false;
-                }
-                true
+        let loading = match mode {
+            ListMode::Installed => {
+                matches!(self.installed_status, Status::Loading) || self.refreshing
             }
-            ListMode::Discover if matches!(self.discover_status, Status::Loading) => {
-                self.discover_status = failed;
-                true
-            }
-            _ => false,
+            ListMode::Discover => matches!(self.discover_status, Status::Loading),
+        };
+        if loading {
+            self.apply_list_outcome(ListOutcome::Failed {
+                mode,
+                generation: self.list_generation(mode),
+                error: LIST_WORKER_STOPPED.into(),
+                unavailable: false,
+                managers: None,
+            });
         }
+        loading
     }
 
     /// The one path for a finished Installed list, whether a list load or a background
@@ -301,6 +300,7 @@ impl Session {
         self.last_checked = Some(cache.checked_at).filter(|stamp| !stamp.is_empty());
         self.refreshing = true;
         self.from_cache = true;
+        self.prune_selection();
         self.start_icon_load();
     }
 

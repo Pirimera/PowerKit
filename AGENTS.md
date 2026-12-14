@@ -165,10 +165,11 @@ put durable architecture details in docs rather than duplicating them everywhere
   sticky filter/action bar and select-all header (actionable updates pinned
   above installed apps, instant local filter, source/status/scope filters,
   name/ID/install-date/last-updated sort), show the last cached list immediately
-  then refresh managers in the background (optimistic update), a modal Discover
-  dialog for uninstalled packages rendering in the same table, and right-side
-  overlay drawers for Package Info/Options, History and Settings instead of
-  separate subpages.
+  then refresh managers in the background. Keep the installed table in place
+  and open Discover in an expandable trailing-edge overlay with independent
+  search, selection and package details. Use the same overlay pattern for
+  Package Info/Options, Queue/History and Settings. Page actions apply only
+  to visible eligible rows. Confirm removals by package name and source.
 - Never call WinGet COM in-process from the WinUI host: Windows App Runtime's
   dynamic package dependency (`AddPackageDependency`) breaks in-process
   `Microsoft.Management.Deployment` calls (`Package Microsoft.WindowsAppRuntime…

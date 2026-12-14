@@ -2,19 +2,17 @@
 
 Implemented managers: WinGet, Scoop, Chocolatey and the developer CLIs (npm,
 pip, Cargo, .NET Tool, Windows PowerShell, PowerShell 7, vcpkg). The
-settings-shell Power Store page (unified installed/updates table, Discover
-dialog, History / Settings / Info drawers) loads package lists on a worker thread
+Power Store workspace (installed table, expandable catalogue and activity,
+settings and details drawers) loads package lists on a worker thread
 and runs a serial install / upgrade / uninstall queue. WinGet uses the
 `powerkit-winget-worker.exe` Packaged COM child; other managers run as CLI children
 off the UI thread (cancel ends the process tree). Opening Power Store (or returning
 to it) keeps the last Installed list on screen and refreshes managers in the
 background. Every finished Installed list is also saved to
 `power-store-installed.txt` beside the settings file, so a cold start first shows
-that saved list (read on the list worker) with a "showing the last saved list"
-strip and an indeterminate progress bar while the managers answer; only the very
-first run, with nothing saved, blanks the table. An answer equal to the rows on
-screen only confirms them. A failed background refresh leaves the previous rows
-and says so in the notice strip. Missing managers are hidden from Discover / filters
+that saved list (read on the list worker) with a fixed status line and progress
+indicator while the managers answer. A failed background refresh leaves the
+previous rows in place. Missing managers are hidden from catalogue searches
 and listed as "not installed" in Settings. Partial list success is allowed. Developer CLIs cover **global/user tools only** (no project
 `node_modules` / venv / crate path trees). ARP-only installed rows stay visible
 with source `local`. What has and has not been verified is listed under
@@ -253,22 +251,25 @@ five-column table header (`CheckBox`, `Application`, `Version`, `Source`,
 `Actions`) stay pinned at the top while only the package rows scroll. The rows are
 virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are built:
 
-- **Unified list:** Installed packages and updates share one table. When the
-  status filter is "All statuses", actionable updates are always pinned in a top
-  group (`Updates available`), followed by the remaining installed packages
-  (`Installed applications`).
-- **Filters and sorting:** A client-side filter box narrows the visible rows by
-  name, package ID or source without confusing local filtering with remote
-  catalog search. A source button opens a flyout with one icon-labelled checkbox
-  per available source (several may be ticked; none means all sources). A
-  segmented pill bar filters by status (all, updates, up to date,
-  ignored/skipped), and a ComboBox filters by scope (`user`, `machine`). One
-  sort ComboBox lists name, package ID, install date and last update date each
-  with ↑ (ascending) and ↓ (descending); rows without a known date always sort
-  last. Clicking the Application header still flips the name sort.
-  Install and update dates combine Windows Uninstall registry metadata
-  (`InstallDate` and key `LastWriteTime`), install folder timestamps and
-  PowerStore's own operation history (`arp.rs`).
+- The title, live activity summary, one-line status and thin progress indicator
+  keep their places across refreshes, selections and failures. Empty, loading
+  and unavailable states occupy the body. Errors take priority over transient
+  messages until dismissed. History opens the relevant record or diagnostic.
+- The installed table groups actionable updates above other packages in the
+  All view. Local text filtering matches names, IDs and sources. Source
+  checkboxes allow multiple choices, and scope filters by user or machine.
+  Status separates actionable, current, ignored or skipped, and unchecked
+  packages. A comparison without a result cannot mark a package current.
+  Partial manager failures keep the successful rows and report the failed
+  sources. A failed npm, pip or Chocolatey outdated query also preserves that
+  manager's installed packages.
+- Name, package ID, installed date and updated date support both sort directions.
+  Missing dates sort last. The application column header toggles name order.
+  Dates combine uninstall registry metadata, installation folder timestamps
+  and PowerStore operation history.
+- At narrower widths the source, scope and sort controls move to a flyout.
+  The status picker replaces the full row of status buttons. Source and then
+  version join the application metadata as the available width shrinks.
 - **Logos (UniGetUI-style, layered):** (1) Uninstall registry `DisplayIcon`
   when present; (2) otherwise the first HTTP(S) URL from WinGet
   `CatalogPackageMetadata.Icons`; (3) otherwise UniGetUI's public icon database
@@ -292,34 +293,32 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   controls steps 3 and the downloads of database icons; turning it off keeps
   local and WinGet manifest logos. Not implemented: Microsoft Store API tile
   icons for `msstore` rows and MSIX `Square44x44Logo` for local MSIX rows.
-- **Actions and selection:** Header `CheckBox` selects or clears all visible
-  rows. Top actions provide smart `Update all` / `Update selected` / `Install
-  selected`, bulk `Uninstall`, bulk `Ignore updates` and `Refresh`. Page
-  `Update all` counts and queues only packages that match the current list
-  filters; the tray `Update all` still covers every actionable update. Clicking
-  an application name opens its Package Info drawer.
-- **Microsoft Store-delivered packages:** installed MSIX packages whose
-  `PackageSignatureKind` is `Store` (`store_managed.rs`, computed on the catalog
-  worker) show the source `Microsoft Store`. WinGet's catalog misses most of them
-  (OEM codecs, Windows App Runtime, inbox-style apps), so they never enter the
-  update count. Their primary button is `Store'da güncelle` / `Update in Store`,
-  which opens `ms-windows-store://downloadsandupdates`. They are excluded from
-  bulk and row uninstall. A WinGet-known update on such a row still shows `Update`.
-  Each row has one primary button (`Update`, `Install`, `Uninstall` or `Info`)
-  plus a `⋯` `MenuFlyout` for details/options, skipping the offered version,
-  ignoring/unignoring updates, uninstalling an updatable package, and copying
-  the package ID.
-- **Discover search dialog:** Clicking "Find Packages" opens a `ContentDialog`
-  to search remote catalogs (`winget` / `msstore`) by name, ID and moniker for
-  packages that are not yet installed. Results render in the same unified table
-  with a mode banner (`Discover results: "…" · Back to installed`).
-- **Right-side overlay drawers:** Package Info (manifest details + per-package
-  install options), History and Settings open as right-docked overlay drawers with
-  light-dismiss backdrop rather than separate pages. Strings live in
-  `crates/core/src/locale.rs` in Turkish, English and Arabic.
+- The header selects or deselects the displayed rows, including those reached
+  by scrolling. The 500-row cap applies after filtering and sorting. Selections
+  outside that set remain checked and counted separately. Bulk commands and
+  their counts use the same eligible subset. Clear selection clears the whole
+  current list, including hidden checks. Update visible uses the displayed set.
+  The tray's Update all covers all actionable updates.
+- A regular installed row opens Details. Updatable rows offer Update and
+  Store-managed MSIX rows open `ms-windows-store://downloadsandupdates`.
+  The overflow menu and inspector offer Uninstall for eligible packages.
+  Store-managed packages and PowerKit are excluded from removal and update.
+  Single and bulk uninstall show names, sources and IDs. Confirmation checks
+  the original set, versions and options again. A changed set requires review
+  and cannot include a new package.
+- Find packages opens a trailing-edge overlay, on the left in Arabic. The
+  panel spans 520–620 DIPs where space permits and fills the pane when
+  expanded or narrow. Its query, source, results and selection are independent
+  of installed filters. Each list rejects stale responses. Opening details
+  keeps results mounted for Back. The editor and result use element references
+  to restore keyboard focus. Closing the panel leaves the queue running.
+- Package details show supported options. Save and install or Save and update
+  validates the draft before queueing. The queue and history share an activity
+  drawer. Settings includes manager and display preferences. All labels are
+  localized in Turkish, English and Arabic.
 
 The notify-area menu has a PowerStore submenu after the other tools' submenus: a
-disabled status row (update count, "up to date", "not checked yet" or
+disabled status row (update count, "no applicable updates", "not checked yet" or
 "checking"), "Update all" (enabled only with updates), "Check for updates" and
 "Open PowerStore". The root label shows the count, for example
 "Power Store (3)".
@@ -334,18 +333,17 @@ automatically.
 
 ## Operations
 
-- One serial queue owns all install, update and uninstall operations. Queue state
-  shows on each package's own table row: the primary button becomes a disabled
-  `Updating %45` / `Installing` / `Uninstalling` caption while the item runs and
-  `Waiting` while it is queued, and the `⋯` button becomes a cancel (running) or
-  remove-from-queue (waiting) button. The page header summary also names the
-  running package and the waiting count, and the action bar offers
-  `Cancel pending (N)` to clear the queue. A banner above the filters appears
-  only for failed operations and one-shot notices. The running item can be
-  cancelled when the manager supports it (WinGet typically
-  stops between stages once an external installer has started; exit cancels and
-  waits at most two seconds, then detaches). Search and update checks may run
-  alongside the queue.
+- Install, update and uninstall share one serial queue. The header opens
+  activity, and package rows show progress or waiting state. Cancellation
+  and removal target an operation ID. A stale click cannot affect a different
+  package that moved into the same position. Clear pending leaves the running
+  item alone. WinGet cancellation may wait for an external installer to finish
+  a stage. Shutdown requests cancellation, waits up to two seconds and detaches.
+- History filters by package, operation and outcome. The output expander
+  shows the retained log and supports copying it. List diagnostics are scoped
+  to the current session. A manual retry checks the current package, manager,
+  eligibility and options before confirmation. Install retry looks up the
+  exact ID on its source off the UI thread without replacing catalogue results.
 - All manager calls, network access and process waits run on worker threads.
   Results return to the UI thread as messages; the UI thread never blocks on a
   manager. COM objects stay on the worker that created them unless explicitly
@@ -359,6 +357,10 @@ automatically.
   and exit waits for or cancels the running operation before power cleanup.
 
 ## Persistence
+
+Display preferences use `power_store_compact_rows` (default false),
+`power_store_show_ids` and `power_store_show_dates` (both default true).
+Open drawers, queries and selections live only in memory.
 
 Persisted through the existing settings writer: `power_store_check_minutes`,
 `power_store_notify`, `power_store_ignore`, `power_store_skip` and
@@ -416,12 +418,14 @@ updates in case schema validation tightens.
   and tray (lists, selection, periodic checks, details, history,
   export/import) and runs a serial install/update/uninstall queue off the UI
   thread with progress and cancel. `mod.rs` keeps the state and the public
-  API; `listing.rs` loads and applies the Installed and Discover lists,
-  `logo_loader.rs` runs the logo loader, and `tests.rs` holds its unit tests.
+  API. `listing.rs` loads both lists, `snapshot.rs` projects their state,
+  `targets.rs` checks eligibility and confirmations, `operations.rs` runs the
+  queue and `problems.rs` retains failures. `logo_loader.rs` loads logos.
   `file_dialog.rs` in the platform crate holds the modal JSON open/save
   dialogs.
-- `crates/ui/reactor/src/window/store_page.rs`: the Power Store page composed
-  from `settings_ui.rs` surfaces.
+- `crates/ui/reactor/src/window/store_page.rs` renders the installed workspace,
+  `store_catalogue.rs` the catalogue and `store_drawer.rs` the inspector, activity
+  and settings panels.
 - `third_party/winget/Microsoft.Management.Deployment.winmd`: vendored build
   input (ComInterop 1.29.380). `build.rs` generates bindings into `OUT_DIR` and
   copies the winmd next to `powerkit.exe`; packaging copies it into the stage
@@ -440,6 +444,10 @@ updates in case schema validation tightens.
   so on) keep their technical detail text.
 
 ## Open questions
+
+- The revised workspace still needs a live WinUI check of layout, keyboard
+  focus and scroll restoration at minimum and wide sizes, high contrast, text
+  scaling and Arabic mirroring. Automated tests cover state and layout rules.
 
 - Microsoft Store policy review for an app that installs third-party software.
   UniGetUI is listed in the Store, but PowerKit's submission still has to pass

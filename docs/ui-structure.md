@@ -54,6 +54,11 @@ place; the button turns Accent and prompts for keys while recording.
 3. Right-side overlay drawers: item details, History and Settings. Drawers open
    from the trailing edge, so they mirror under right-to-left layout.
 
+PowerStore reserves a status line and progress indicator below the title.
+Its installed table stays mounted when the catalogue opens. Search results and
+package details share one expandable drawer, and the activity drawer switches
+between the queue and history. Selection commands reuse the action row.
+
 Batch file edits (MediaRenamer) follow this order in the workspace: add files,
 preview old name to new name with collision state, apply, then recover from the
 History drawer.

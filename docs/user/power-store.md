@@ -2,89 +2,94 @@
 
 [User guide](README.md) · [Türkçe](tr/power-store.md)
 
-PowerStore shows the software installed on your computer in one table and
-installs, updates and removes it through the package managers you already
-have. It does not replace those managers; it runs them for you.
+PowerStore lists your installed software and runs installations, updates and
+removals through the package managers on your computer. Use the filter above
+the table to find an installed app. Choose **Find packages…** to search
+online catalogs.
 
 ## Package managers
 
 | Manager | Notes |
 | --- | --- |
-| WinGet | Part of Windows as App Installer. Covers the `winget` and `msstore` sources |
-| Scoop | |
-| Chocolatey | Version 2.0 or later |
-| npm, pip, Cargo, .NET Tool | Globally installed tools only, not the packages of a project |
-| Windows PowerShell, PowerShell 7 | Installed modules |
-| vcpkg | |
+| WinGet | Included with App Installer on Windows. Supports the `winget` and `msstore` sources |
+| Scoop | Uses the buckets available to Scoop |
+| Chocolatey | Requires version 2.0 or later |
+| npm, pip, Cargo, .NET Tool | Lists globally installed tools only |
+| Windows PowerShell, PowerShell 7 | Lists installed modules |
+| vcpkg | Uses the configured triplet for installations |
 
-A manager that is not installed is left out of the table. PowerStore does not
-install managers; its settings show the command or link to install each one.
+Missing managers do not appear in the table. PowerStore settings show the
+command or link you can use to install a manager yourself.
 
 ## The package table
 
-The Power Store page lists installed packages. Packages with an update are
-grouped at the top under **Updates available**, followed by **Installed
-applications**. The last list is shown at once when you open the page, and the
-managers are asked again in the background.
+PowerStore shows the last saved list while it checks the managers in the
+background. **Updates available** comes first, followed by **Installed
+applications**. A thin progress bar and a brief message below the title
+show the refresh status. The filters stay in place as the list changes.
 
 | Control | What it does |
 | --- | --- |
-| Filter box | Narrows the list by name or package ID as you type. It searches the list, not the online catalogs |
-| Sources | Shows only the chosen sources |
-| All statuses, Updates available, Up to date, Ignored / Skipped | Filters by update status |
-| All scopes | Filters by packages installed for you or for the whole computer |
-| Sort | By name, package ID, install date or last update |
-| Refresh | Asks the managers again |
+| Filter box | Matches an installed package's name, ID or source as you type |
+| Sources | Shows packages from one or more selected sources |
+| Status | Choose **All**, **Updates**, **Up to date**, **Ignored / Skipped** or **Not checked** |
+| Scope | Filters by installations for your account or the whole computer |
+| Sort | Orders packages by name, package ID, install date or last update |
+| Refresh | Requests an updated list from the managers |
 
-Each row has one main button (**Update**, **Uninstall**, **Install** or
-**Info**) and a **⋯** menu with the other commands. Tick rows to act on
-several packages with **Update selected**, **Uninstall** or **Ignore
-updates**. **Update all** updates the packages that match the current
-filters.
+In a narrow window, open **Filters** for source, scope and sorting. Point to
+an icon to read its command. **Clear filters** restores the full list.
+
+**Not checked** includes packages whose update status PowerStore cannot
+verify. If only some managers respond, you can still use the available
+results. If a refresh fails, the previous list stays on screen. Open
+**History** from the error message for details.
+
+## Select, update or uninstall
+
+Tick rows to select packages. The checkbox in the table header selects
+the rows in the current results. If there are more than 500 matches, the
+table shows the first 500. Narrow the list to reach another package.
+
+- Changing a filter keeps your selection. The action bar counts visible
+  and hidden selections separately. Each command shows how many visible
+  packages qualify for that action.
+- **Update**, **Ignore updates** and **Uninstall** act only on eligible
+  selected rows in the current results. For example, if you select two apps
+  and a filter hides one, only the visible app can appear in the uninstall
+  confirmation. **Clear selection** also clears hidden selections.
+- With no selection, **Update visible** queues the eligible updates in
+  the displayed list. The tray menu's **Update all** covers eligible
+  updates across the whole list, including hidden packages.
+- To remove one app, choose **Uninstall…** from its **⋯** menu or open
+  **Details** and choose **Uninstall**. Review the package names and
+  sources before confirming any removal. Cancelling adds nothing to the
+  queue. Microsoft Store apps and PowerKit itself cannot be removed here.
 
 ## Find and install new software
 
-Choose **Find Packages**, type a name and search. The results appear in the
-same table; **Install** adds one, or tick several and choose **Install
-selected**. **Back to installed** returns to your list.
+1. Choose **Find packages…**. A panel opens over your installed list.
+   Choose **Expand panel** for more space. In a narrow window it already
+   fills the workspace.
+2. Enter a name or package ID, choose a source if needed, then press
+   **Enter** or choose **Search**. The installed list's filters do not
+   affect this search.
+3. Choose a package name to see details in the same panel. Use **Back to
+   search results** to return to your query, source and selections.
+   Starting a new search clears the previous results and their checkboxes.
+4. Choose **Install** for one package, or tick several and choose
+   **Install selected**. Closing the panel returns you to the installed
+   list. Queued operations continue.
 
-## Updates
-
-PowerStore checks for updates in the background, first one minute after
-PowerKit starts and then at the interval you set. It shows the count in the
-tray menu, for example "Power Store (3)", and a notification when new updates
-appear. **It never installs an update by itself.**
-
-For a package you do not want to update:
-
-| Command | Effect |
-| --- | --- |
-| Skip this version | Hides the offered version. A later version is offered again |
-| Ignore updates | Hides all updates for the package until you choose **Stop ignoring** |
-
-## Operations
-
-Installs, updates and removals run one at a time, in the order you started
-them. The row shows the progress, or **Waiting** for a queued package.
-
-- The **⋯** button of a running package cancels it, and that of a waiting
-  package removes it from the queue. **Cancel pending** clears the queue.
-- An installer may ask for administrator permission in its own window.
-  PowerStore itself never runs as administrator.
-- Once an installer has opened its own window, cancelling may only take effect
-  when that installer finishes its current step.
-- **History** lists finished operations with their output, which helps when an
-  installation fails. It keeps the 200 most recent operations.
-- When an operation fails, a notice above the table shows the first line of
-  the error. Its clock button opens History with the full output, and its
-  **✕** button closes the notice.
+A search may return results from only some sources. Use **History** on
+the error message to see which requests failed. If there are no matching
+uninstalled packages, try another name or source.
 
 ## Package details and install options
 
-Click a package's name to open its details, such as publisher, license and
-homepage. For managers that support them, the same panel has install
-options, which PowerStore uses for the installation and for later updates of
-that package:
+Choose a package name to see its source, versions and, when available,
+publisher, description, license and homepage. Expand **Install options**
+to set preferences for this package and its future updates.
 
 | Option | Available for |
 | --- | --- |
@@ -92,38 +97,85 @@ that package:
 | Version | WinGet, Scoop, Chocolatey, pip |
 | Extra installer arguments | WinGet, Chocolatey |
 
+Architecture here is a preference for the installer. Choose **Save** to
+keep your changes, or **Save and install** or **Save and update** to
+apply them now. If a value is invalid, your edits stay in the panel for
+correction and the operation does not start.
+
+## Updates
+
+PowerStore checks for updates one minute after PowerKit starts and then at
+the interval you set. The tray menu shows the count. You can choose to get
+notifications when new updates appear. **PowerStore never installs updates
+automatically.**
+
+| Command | Effect |
+| --- | --- |
+| Skip this version | Hides the offered version. A later version can appear again |
+| Ignore updates | Hides updates for this package until you choose **Stop ignoring** |
+
+## Queue and history
+
+Choose the clock or the live operation summary in the header. The same
+panel has two tabs.
+
+- **Queue** shows the current operation and the packages waiting behind it.
+  Operations run one at a time. Use **Cancel operation** for the running
+  item, **Remove from queue** for one waiting item, or **Cancel pending**
+  to clear all waiting items and leave the current operation running.
+- **History** keeps the latest 200 operations. Search by package name or
+  ID and filter by operation and result. Expand **Operation output** to
+  read or copy the saved text. PowerStore saves up to 4 KiB per entry and
+  marks shortened output. Errors from refreshes and catalog searches are
+  available for the current session.
+
+An error stays below the title until you dismiss it with **×**. Choose
+**History** beside it to open the related record directly. **Show all
+history** returns to the full history.
+
+For a failed operation, choose **Retry**. PowerStore checks the package
+and source again. Review the current install options before confirming.
+An uninstall needs your confirmation again. If a retry is unavailable,
+refresh the list and check that the manager is enabled.
+
+An installer can ask for administrator permission in its own window.
+PowerStore itself runs without elevation. Cancellation can take effect
+after the installer finishes its current step.
+
 ## Settings
 
-The gear button opens the settings.
+Use the gear to open **PowerStore settings**.
 
 | Setting | What it does |
 | --- | --- |
-| Package managers | A switch for each manager. A manager that is off is left out of the list, search and update checks. The arrow beside it opens that manager's own settings: the program to use, and for WinGet a default scope and architecture, for vcpkg a default triplet |
+| Package managers | Turns managers on or off for lists, searches and update checks. Use the arrow beside a manager to choose its program, the default WinGet scope and architecture, or the default vcpkg triplet |
 | Update check interval | From 15 minutes to 7 days |
-| Notify about updates | Shows the notification described above |
-| Remote package logos | Downloads missing logos from the UniGetUI icon database. On by default; needs the network |
-| Ignored packages, Skipped versions | The lists you built with the commands above, with a button to remove an entry |
-| Export, Import | Saves the installed packages to a file, or installs packages from such a file |
+| Notify about updates | Shows a notification for new updates |
+| Compact rows | Reduces the spacing between package rows |
+| Show package IDs, Show dates | Controls the extra information in each row |
+| Remote package logos | Downloads missing logos from the UniGetUI icon database. On by default and requires a network connection |
+| Ignored packages, Skipped versions | Lets you remove a package or version from these lists |
+| Export, Import | Saves installed packages to a file or installs selected packages from a file |
 
-**Export and import:** the file has the format of `winget export`, so
-`winget import` can read its WinGet part. Packages of other managers and your
-install options are stored in a separate section. Import shows every package
-with a check box and installs only the ones you leave ticked. Only packages a
-manager can install again are exported.
+PowerStore remembers display preferences after a restart. Open panels,
+searches, selections and pending operations are temporary.
+
+The export file uses the `winget export` format so `winget import` can read
+its WinGet entries. Packages from other managers and your install options
+are stored in a separate section. Export includes only packages a manager
+can install again. When importing, leave only the packages you want checked.
 
 ## Good to know
 
-- Software that no package manager knows appears with the source `local`. It
-  can be listed but not updated here.
-- Apps delivered by the Microsoft Store show **Update in Store**, which opens
-  the Store's own updates page. They cannot be uninstalled from PowerStore.
-- PowerKit itself is not updated or removed by PowerStore; the Store does
-  that.
-- If WinGet is reported as not installed or too old, install or update **App
-  Installer** from the Microsoft Store.
-- PowerStore does not detect updates for Cargo, .NET tool, vcpkg and
-  PowerShell packages. **Update** on such a package asks the manager for the
-  newest version.
-- Not yet checked by hand: installing from the `msstore` source, installers
-  that ask for administrator permission, and the Chocolatey and vcpkg
-  managers on a computer that has them.
+- Software listed as `local` has no known package source for updates.
+- **Update in Store** opens the Microsoft Store updates page for Store apps.
+  PowerKit also receives its own updates through Microsoft Store.
+- If WinGet is missing or too old, install or update **App Installer** from
+  Microsoft Store.
+- PowerStore cannot check for updates to Cargo, .NET Tool, vcpkg or
+  PowerShell packages.
+
+The new panel, filtering, confirmation, retry and display flows have not
+yet been checked by hand across window sizes, themes, languages and text
+scales. Real package changes using these flows, `msstore` installations,
+administrator prompts, Chocolatey and vcpkg also await manual verification.

@@ -25,10 +25,11 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         return Ok(None);
     };
     let listed = cx.run_output(&program, &["list", "-g", "--depth=0", "--json"])?;
-    let outdated = cx
-        .run_output(&program, &["outdated", "-g", "--json"])
-        .unwrap_or_default();
-    let updates = parse_npm_outdated_json(&outdated);
+    let outdated = cx.update_output(
+        ManagerKind::Npm,
+        cx.run_output(&program, &["outdated", "-g", "--json"]),
+    );
+    let updates = parse_npm_outdated_json(outdated.as_deref().unwrap_or_default());
     let mut packages = Vec::new();
     for (id, version) in parse_npm_list_json(&listed) {
         let latest = updates
@@ -41,8 +42,9 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         packages.push(PackageSummary {
             key: PackageKey::new(ManagerKind::Npm, SOURCE, id.clone()),
             name: id,
-            version: Some(version),
-            available_version: latest,
+            version: Some(version.clone()),
+            // A completed check with no newer release confirms the installed version.
+            available_version: latest.or_else(|| outdated.as_ref().map(|_| version)),
             update_available,
             scope: Some("user".into()),
             install_date: None,

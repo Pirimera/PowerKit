@@ -5,7 +5,16 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
-- PowerStore: a failed install, update or removal no longer fills the page with the package manager's whole output. The notice shows the first line of the error, can always be closed, and has a button that opens History, where the full output is kept.
+- PowerStore keeps the installed list in place during refresh and catalogue
+  search. Find packages opens an expandable panel with its own results,
+  selection and package details. Narrow windows group secondary filters.
+- PowerStore counts hidden selections and limits page actions to eligible
+  visible packages. Removals require a review of names, sources and IDs.
+- PowerStore shows active and pending work in the header. The activity panel
+  supports queue cancellation, filtered history, copying saved output and
+  manual retry with current options. Failures remain visible until dismissed.
+- PowerStore separates unchecked packages from up-to-date ones and reports
+  partial manager failures. Settings can change row spacing and hide IDs or dates.
 
 ## 0.1.0
 

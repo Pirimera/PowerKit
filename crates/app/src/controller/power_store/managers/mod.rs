@@ -21,6 +21,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchList {
+    pub packages: Vec<PackageSummary>,
+    pub issues: Vec<String>,
+}
+
 mod cargo_mgr;
 mod chocolatey;
 mod dotnet_tool;
@@ -131,8 +137,28 @@ impl Cancel {
 pub(crate) struct Cx<'a> {
     programs: &'a dyn Programs,
     settings: BTreeMap<ManagerKind, ManagerSettings>,
+    update_errors: Mutex<Vec<String>>,
 }
 impl Cx<'_> {
+    /// An outdated query can fail after a successful installed listing.
+    /// Keep those packages available to the user with no comparison result.
+    fn update_output(
+        &self,
+        kind: ManagerKind,
+        result: Result<String, CatalogError>,
+    ) -> Option<String> {
+        match result {
+            Ok(text) => Some(text),
+            Err(error) => {
+                self.update_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("{}: {error}", kind.as_str()));
+                None
+            }
+        }
+    }
+
     fn settings(&self, kind: ManagerKind) -> ManagerSettings {
         self.settings.get(&kind).cloned().unwrap_or_default()
     }
@@ -266,6 +292,7 @@ impl Managers {
     fn cx(&self) -> Cx<'_> {
         Cx {
             programs: &*self.programs,
+            update_errors: Mutex::default(),
             settings: self
                 .settings
                 .read()
@@ -316,6 +343,7 @@ impl Managers {
         let mut packages = Vec::new();
         let mut statuses = self.statuses();
         let mut any_ok = false;
+        let mut issues = Vec::new();
         let mut last_error: Option<CatalogError> = None;
 
         // A switched-off native service is not called at all.
@@ -366,12 +394,14 @@ impl Managers {
                 Err(CatalogError::Unavailable(message)) if kind == native => {
                     let presence = self.native.presence_when_unavailable(&message);
                     set_presence(&mut statuses, kind, presence);
+                    issues.push(format!("{}: {message}", kind.as_str()));
                     last_error = Some(CatalogError::Unavailable(message));
                 }
                 Err(error) => {
                     if kind != native {
                         set_presence(&mut statuses, kind, ManagerPresence::Available);
                     }
+                    issues.push(format!("{}: {error}", kind.as_str()));
                     last_error = Some(error);
                 }
             }
@@ -379,8 +409,10 @@ impl Managers {
 
         let all_disabled = statuses.iter().all(|status| !cx.is_enabled(status.kind));
         if any_ok || all_disabled {
+            issues.append(&mut cx.update_errors.lock().unwrap_or_else(|e| e.into_inner()));
             let store_managed = self.native.after_listing(&packages);
             Ok(InstalledList {
+                issues,
                 packages,
                 managers: statuses,
                 store_managed,
@@ -392,11 +424,7 @@ impl Managers {
     }
 
     /// Packages matching `query`; `source` narrows the search to one source.
-    pub fn search(
-        &self,
-        query: &str,
-        source: Option<&str>,
-    ) -> Result<Vec<PackageSummary>, CatalogError> {
+    pub fn search(&self, query: &str, source: Option<&str>) -> Result<SearchList, CatalogError> {
         let cx = &self.cx();
         let native = self.native.kind();
         let source = source.map(str::trim).filter(|value| !value.is_empty());
@@ -475,19 +503,23 @@ impl Managers {
 
         let mut packages = Vec::new();
         let mut any_ok = false;
+        let mut issues = Vec::new();
         let mut last_error: Option<CatalogError> = None;
-        for (_, answer) in gather(jobs) {
+        for (kind, answer) in gather(jobs) {
             match answer {
                 Ok(Some(rows)) => {
                     packages.extend(rows);
                     any_ok = true;
                 }
                 Ok(None) => {}
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    issues.push(format!("{}: {error}", kind.as_str()));
+                    last_error = Some(error);
+                }
             }
         }
         if any_ok {
-            Ok(packages)
+            Ok(SearchList { packages, issues })
         } else {
             Err(last_error.unwrap_or_else(|| CatalogError::Failed(NO_SEARCH_ANSWER.into())))
         }

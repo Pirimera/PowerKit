@@ -16,10 +16,17 @@ pub enum StatusFilter {
     UpdatesOnly,
     UpToDate,
     Pinned,
+    Unchecked,
 }
 
 impl StatusFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::UpdatesOnly, Self::UpToDate, Self::Pinned];
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::UpdatesOnly,
+        Self::UpToDate,
+        Self::Pinned,
+        Self::Unchecked,
+    ];
 
     pub fn index(self) -> usize {
         match self {
@@ -27,6 +34,7 @@ impl StatusFilter {
             Self::UpdatesOnly => 1,
             Self::UpToDate => 2,
             Self::Pinned => 3,
+            Self::Unchecked => 4,
         }
     }
 
@@ -173,6 +181,16 @@ pub fn query_packages<'a>(
     query: &ListViewQuery,
     prefs: &PowerStorePreferences,
 ) -> Vec<&'a PackageSummary> {
+    query_packages_with_store(packages, mode, query, prefs, &BTreeSet::new())
+}
+
+pub fn query_packages_with_store<'a>(
+    packages: &'a [PackageSummary],
+    mode: ListMode,
+    query: &ListViewQuery,
+    prefs: &PowerStorePreferences,
+    store_managed: &BTreeSet<PackageKey>,
+) -> Vec<&'a PackageSummary> {
     let needle = query.filter_text.trim().to_lowercase();
     let mut visible: Vec<&'a PackageSummary> = packages
         .iter()
@@ -193,13 +211,10 @@ pub fn query_packages<'a>(
                 return false;
             }
             if mode == ListMode::Installed {
-                let matches_status = match query.status {
-                    StatusFilter::All => true,
-                    StatusFilter::UpdatesOnly => package.has_actionable_update(&prefs.filters),
-                    StatusFilter::UpToDate => !package.has_actionable_update(&prefs.filters),
-                    StatusFilter::Pinned => package.is_pinned(&prefs.filters),
-                };
-                if !matches_status {
+                if query.status != StatusFilter::All
+                    && query.status
+                        != package.status(&prefs.filters, store_managed.contains(&package.key))
+                {
                     return false;
                 }
                 let effective_scope = package.scope.as_deref().or_else(|| {
@@ -228,8 +243,14 @@ pub fn query_packages<'a>(
     let pin_updates = mode == ListMode::Installed && query.status == StatusFilter::All;
     visible.sort_by(|left, right| {
         if pin_updates {
-            let left_group = u8::from(!left.has_actionable_update(&prefs.filters));
-            let right_group = u8::from(!right.has_actionable_update(&prefs.filters));
+            let left_group = u8::from(
+                left.status(&prefs.filters, store_managed.contains(&left.key))
+                    != StatusFilter::UpdatesOnly,
+            );
+            let right_group = u8::from(
+                right.status(&prefs.filters, store_managed.contains(&right.key))
+                    != StatusFilter::UpdatesOnly,
+            );
             let group_cmp = left_group.cmp(&right_group);
             if group_cmp != std::cmp::Ordering::Equal {
                 return group_cmp;

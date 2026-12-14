@@ -223,7 +223,15 @@ fn catalog_package_summary(
                 "winget".into()
             }
         });
-    let update_available = version.is_some() && package.IsUpdateAvailable().unwrap_or(false);
+    // A failed comparison cannot establish that the installed version is current.
+    let (available_version, update_available) = if version.is_some() {
+        match package.IsUpdateAvailable() {
+            Ok(update) => (available_version, update),
+            Err(_) => (None, false),
+        }
+    } else {
+        (available_version, false)
+    };
 
     let (scope, install_date, updated_at, icon) = match (&installed_info, registry) {
         (Some(info), Some(index)) => {

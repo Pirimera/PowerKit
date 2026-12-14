@@ -1,4 +1,4 @@
-//! PowerStore session: the unified package list, Discover search mode, the
+//! PowerStore session: the Installed list, independent Discover drawer, the
 //! serial operation queue, periodic update checks, side-drawer state, history
 //! and export/import.
 //!
@@ -12,9 +12,9 @@ use powerkit_core::power_store::{
     LIST_WORKER_STOPPED, ListMode, ListViewQuery, ManagerKind, ManagerSettings, OperationKind,
     OperationProgress, OperationQueue, PackageDetails, PackageKey, PackageSummary,
     PowerStorePreferences, QueuedOperation, ScopeFilter, SortKey, StatusFilter, UpdateFilters,
-    available_sources, export_document, filter_updatable, query_packages,
+    available_sources, export_document, filter_updatable, query_packages_with_store,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,11 +26,18 @@ use std::time::{Duration, Instant};
 mod listing;
 mod logo_loader;
 pub mod managers;
+mod operations;
+mod problems;
+mod snapshot;
+mod targets;
 #[cfg(test)]
 mod tests;
 
 use listing::ListOutcome;
 use logo_loader::{IconMessage, carry_icons};
+pub use problems::Problem;
+pub use targets::Confirmation;
+use targets::PendingConfirmation;
 
 /// Why a catalog call did not produce a result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +77,7 @@ pub struct InstalledList {
     pub packages: Vec<PackageSummary>,
     pub managers: Vec<ManagerStatus>,
     pub store_managed: BTreeSet<PackageKey>,
+    pub issues: Vec<String>,
 }
 
 /// What a manager's detail drawer shows about the program behind it.
@@ -105,8 +113,6 @@ pub const MAX_VISIBLE_PACKAGES: usize = 500;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// The first background check waits so it never competes with app startup.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
-/// History rows in the drawer snapshot; logs are shortened for display.
-const VISIBLE_HISTORY_LOG_CHARS: usize = 300;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
@@ -122,12 +128,15 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowOperation {
     Running {
+        id: u64,
         kind: OperationKind,
         progress: Option<OperationProgress>,
         cancelling: bool,
     },
-    /// Waiting at `index` in the queue (0 is next).
-    Pending { kind: OperationKind, index: usize },
+    Pending {
+        kind: OperationKind,
+        id: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +149,8 @@ pub struct PackageRow {
     pub available: String,
     pub actionable_update: bool,
     pub installed: bool,
+    pub installable: bool,
+    pub unchecked: bool,
     pub ignored: bool,
     pub skipped: bool,
     pub selected: bool,
@@ -167,7 +178,9 @@ impl PackageRow {
             .available_version
             .as_deref()
             .is_some_and(|avail| prefs.filters.skipped_version(&package.key) == Some(avail));
-        let actionable_update = package.has_actionable_update(&prefs.filters);
+        let actionable_update = !store_managed
+            && !package.key.is_own_package()
+            && package.has_actionable_update(&prefs.filters);
         // An installed package ahead of the catalog has no newer version to show.
         let available = if installed && !package.update_available {
             String::new()
@@ -192,6 +205,8 @@ impl PackageRow {
             available,
             actionable_update,
             installed,
+            installable: false,
+            unchecked: package.status(&prefs.filters, store_managed) == StatusFilter::Unchecked,
             ignored,
             skipped,
             selected,
@@ -207,13 +222,17 @@ impl PackageRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationLabel {
+    pub id: u64,
+    pub key: PackageKey,
     pub kind: OperationKind,
     pub name: String,
 }
 
-impl From<&QueuedOperation> for OperationLabel {
-    fn from(operation: &QueuedOperation) -> Self {
+impl OperationLabel {
+    fn new(id: u64, operation: &QueuedOperation) -> Self {
         Self {
+            id,
+            key: operation.key.clone(),
             kind: operation.kind,
             name: operation.name.clone(),
         }
@@ -254,6 +273,9 @@ pub struct InspectorView {
     pub available: String,
     pub actionable_update: bool,
     pub installed: bool,
+    pub installable: bool,
+    pub store_managed: bool,
+    pub operation: Option<RowOperation>,
     pub ignored: bool,
     pub skipped_version: Option<String>,
     pub scope: String,
@@ -267,6 +289,8 @@ pub struct InspectorView {
 pub enum DrawerView {
     #[default]
     Hidden,
+    Discover,
+    Queue,
     Inspector(Box<InspectorView>),
     History,
     Settings,
@@ -278,7 +302,13 @@ pub enum DrawerView {
 enum ActiveDrawer {
     #[default]
     Hidden,
-    Inspector(PackageKey, String),
+    Discover,
+    Inspector {
+        key: PackageKey,
+        name: String,
+        from_discover: bool,
+    },
+    Queue,
     History,
     Settings,
     Manager(ManagerKind),
@@ -299,6 +329,7 @@ pub enum Notice {
     ImportFailed(String),
     OptionsSaved(String),
     OptionsRejected,
+    OperationUnavailable,
     Copied(String),
     /// A background refresh failed, so the rows on screen are the previous list.
     RefreshFailed(String),
@@ -314,6 +345,7 @@ pub struct UpdateCheck {
 /// Page requests from the settings shell, applied on the UI thread by the app window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    ResetFilters,
     SetFilterText(String),
     /// Adds (`true`) or removes one source from the multi-select source filter.
     SetSourceChecked(String, bool),
@@ -323,16 +355,22 @@ pub enum Action {
     /// Picks a key or flips its direction when it is already active (column header).
     SetSortKey(SortKey),
     SetSort(SortKey, bool),
+    OpenDiscover,
     StartDiscover {
         query: String,
         source: Option<String>,
     },
     ExitDiscover,
+    SetDiscoverSelected(PackageKey, bool),
+    ClearDiscoverSelection,
     SetSelected(PackageKey, bool),
     SetSelectAllVisible(bool),
     ClearSelection,
     Queue(OperationKind, PackageKey, String),
     QueueSelected(OperationKind),
+    Confirm(u64),
+    CancelConfirmation,
+    Retry(HistoryEntry),
     /// Queues actionable updates that match the current list filters (page "Update all").
     QueueVisibleUpdates,
     /// Opens Microsoft Store's own updates page for Store-delivered packages.
@@ -340,19 +378,29 @@ pub enum Action {
     IgnoreSelected,
     OpenInspector(PackageKey),
     ToggleHistoryDrawer,
+    ShowQueue,
+    ShowHistory,
+    ShowProblem,
+    ShowDiscoverProblem,
+    DismissProblem,
     ToggleSettingsDrawer,
     CloseDrawer,
     SaveOptions(PackageKey, InstallOptions),
+    SaveAndQueue(PackageKey, InstallOptions, OperationKind),
     SkipVersion(PackageKey, String),
     Ignore(PackageKey),
     Unignore(PackageKey),
     Unskip(PackageKey),
     CopyId(String),
+    CopyLog(String),
     DismissNotice,
     /// Next longer (`true`) or shorter check interval.
     StepCheckMinutes(bool),
     SetNotify(bool),
     SetRemoteIcons(bool),
+    SetCompactRows(bool),
+    SetShowIds(bool),
+    SetShowDates(bool),
     SetManagerEnabled(ManagerKind, bool),
     /// Opens one manager's detail drawer from the settings drawer.
     OpenManagerDrawer(ManagerKind),
@@ -374,16 +422,23 @@ pub enum Action {
     InstallImport,
     ClearImport,
     ClearHistory,
-    /// Drop one waiting queue entry by index (not the running operation).
-    RemovePending(usize),
+    RemovePending(u64),
+    CancelRunning(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
-    pub mode: ListMode,
     pub status: Status,
     pub discover_query: String,
     pub discover_source: Option<String>,
+    pub discover_open: bool,
+    pub discover_status: Status,
+    pub discover_packages: Rc<[PackageRow]>,
+    pub discover_count: usize,
+    pub discover_selected_count: usize,
+    pub discover_issues: Vec<String>,
+    pub discover_descriptions: BTreeMap<PackageKey, String>,
+    pub installed_issues: Vec<String>,
     pub query: ListViewQuery,
     pub sources: Vec<String>,
     /// Shared so the page's virtualized table can keep rows without copying them again.
@@ -395,6 +450,9 @@ pub struct Snapshot {
     pub visible_updatable_count: usize,
     pub truncated: bool,
     pub selected_count: usize,
+    pub selected_visible_count: usize,
+    pub selected_hidden_count: usize,
+    pub selected_ignorable_count: usize,
     pub selected_updatable_count: usize,
     pub selected_removable_count: usize,
     pub all_visible_selected: bool,
@@ -406,13 +464,22 @@ pub struct Snapshot {
     pub check: UpdateCheck,
     pub drawer: DrawerView,
     pub history: Vec<HistoryEntry>,
+    pub history_count: usize,
+    pub retry_checking: bool,
     pub import: Vec<ImportRow>,
     pub notice: Option<Notice>,
+    pub confirmation: Option<Confirmation>,
+    pub problem: Option<Problem>,
+    pub focus_problem: Option<Problem>,
+    pub diagnostics: Vec<Problem>,
     pub ignored: Vec<PackageKey>,
     pub skipped: Vec<(PackageKey, String)>,
     pub check_minutes: u32,
     pub notify: bool,
     pub remote_icons: bool,
+    pub compact_rows: bool,
+    pub show_ids: bool,
+    pub show_dates: bool,
     pub managers: Vec<ManagerStatus>,
     /// Saved per-manager settings; managers not listed use the defaults.
     pub manager_settings: BTreeMap<ManagerKind, ManagerSettings>,
@@ -436,10 +503,17 @@ struct ProbeEntry {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
-            mode: ListMode::Installed,
             status: Status::Idle,
             discover_query: String::new(),
             discover_source: None,
+            discover_open: false,
+            discover_status: Status::Idle,
+            discover_packages: Rc::from(Vec::new()),
+            discover_count: 0,
+            discover_selected_count: 0,
+            discover_issues: Vec::new(),
+            discover_descriptions: BTreeMap::new(),
+            installed_issues: Vec::new(),
             query: ListViewQuery::default(),
             sources: vec!["winget".into(), "msstore".into()],
             packages: Rc::from(Vec::new()),
@@ -449,6 +523,9 @@ impl Default for Snapshot {
             visible_updatable_count: 0,
             truncated: false,
             selected_count: 0,
+            selected_visible_count: 0,
+            selected_hidden_count: 0,
+            selected_ignorable_count: 0,
             selected_updatable_count: 0,
             selected_removable_count: 0,
             all_visible_selected: false,
@@ -458,13 +535,22 @@ impl Default for Snapshot {
             check: UpdateCheck::default(),
             drawer: DrawerView::Hidden,
             history: Vec::new(),
+            history_count: 0,
+            retry_checking: false,
             import: Vec::new(),
             notice: None,
+            confirmation: None,
+            problem: None,
+            focus_problem: None,
+            diagnostics: Vec::new(),
             ignored: Vec::new(),
             skipped: Vec::new(),
             check_minutes: powerkit_core::power_store::DEFAULT_CHECK_MINUTES,
             notify: true,
             remote_icons: false,
+            compact_rows: false,
+            show_ids: true,
+            show_dates: true,
             // Located on a worker by `refresh_managers`; the UI thread never probes here.
             managers: Vec::new(),
             manager_settings: BTreeMap::new(),
@@ -490,7 +576,6 @@ enum JobOutcome {
 
 pub struct Session {
     catalog: Arc<dyn PackageCatalog>,
-    mode: ListMode,
     installed_status: Status,
     discover_status: Status,
     discover_query: String,
@@ -500,6 +585,10 @@ pub struct Session {
     /// Installed rows whose MSIX package Microsoft Store delivers (from the last list load).
     store_managed: BTreeSet<PackageKey>,
     discover_packages: Vec<PackageSummary>,
+    discover_selected: BTreeSet<PackageKey>,
+    discover_descriptions: BTreeMap<PackageKey, String>,
+    discover_issues: Vec<String>,
+    installed_issues: Vec<String>,
     selected: BTreeSet<PackageKey>,
     // Each list mode has its own worker channel and generation: a Discover search must
     // not drop or stale-out an Installed load that is still running.
@@ -516,7 +605,9 @@ pub struct Session {
     /// Mirrors preferences; catalog workers read it without touching settings.
     remote_icons: bool,
     queue: OperationQueue,
+    running_id: u64,
     running: Option<QueuedOperation>,
+    refresh_after_batch: bool,
     progress: Option<OperationProgress>,
     cancel: Option<CancelOperation>,
     cancelling: bool,
@@ -534,6 +625,14 @@ pub struct Session {
     details_key: Option<PackageKey>,
     import: Vec<ImportRow>,
     notice: Option<Notice>,
+    copying_log: bool,
+    confirmation: Option<PendingConfirmation>,
+    confirmation_serial: u64,
+    retry_lookup: Option<targets::RetryLookup>,
+    problems: VecDeque<Problem>,
+    diagnostics: VecDeque<Problem>,
+    focus_problem: Option<Problem>,
+    discover_problem: Option<Problem>,
     history: History,
     history_path: Option<PathBuf>,
     managers: Vec<ManagerStatus>,
@@ -548,7 +647,6 @@ impl Session {
     pub fn new(catalog: Arc<dyn PackageCatalog>) -> Self {
         Self {
             catalog,
-            mode: ListMode::Installed,
             installed_status: Status::Idle,
             discover_status: Status::Idle,
             discover_query: String::new(),
@@ -557,6 +655,10 @@ impl Session {
             installed_packages: Vec::new(),
             store_managed: BTreeSet::new(),
             discover_packages: Vec::new(),
+            discover_selected: BTreeSet::new(),
+            discover_descriptions: BTreeMap::new(),
+            discover_issues: Vec::new(),
+            installed_issues: Vec::new(),
             selected: BTreeSet::new(),
             installed_generation: 0,
             installed_receiver: None,
@@ -567,7 +669,9 @@ impl Session {
             from_cache: false,
             remote_icons: false,
             queue: OperationQueue::default(),
+            running_id: 0,
             running: None,
+            refresh_after_batch: false,
             progress: None,
             cancel: None,
             cancelling: false,
@@ -585,6 +689,14 @@ impl Session {
             details_key: None,
             import: Vec::new(),
             notice: None,
+            confirmation: None,
+            confirmation_serial: 0,
+            retry_lookup: None,
+            copying_log: false,
+            problems: VecDeque::new(),
+            diagnostics: VecDeque::new(),
+            focus_problem: None,
+            discover_problem: None,
             history: History::default(),
             history_path: None,
             managers: Vec::new(),
@@ -600,18 +712,18 @@ impl Session {
     fn row_operation(&self, key: &PackageKey) -> Option<RowOperation> {
         if let Some(running) = self.running.as_ref().filter(|running| &running.key == key) {
             return Some(RowOperation::Running {
+                id: self.running_id,
                 kind: running.kind,
                 progress: self.progress,
                 cancelling: self.cancelling,
             });
         }
         self.queue
-            .iter()
-            .enumerate()
+            .with_ids()
             .find(|(_, queued)| &queued.key == key)
-            .map(|(index, queued)| RowOperation::Pending {
+            .map(|(id, queued)| RowOperation::Pending {
                 kind: queued.kind,
-                index,
+                id,
             })
     }
 
@@ -620,233 +732,36 @@ impl Session {
         !key.is_own_package() && !self.store_managed.contains(key)
     }
 
-    fn active_packages(&self) -> &[PackageSummary] {
-        match self.mode {
-            ListMode::Installed => &self.installed_packages,
-            ListMode::Discover => &self.discover_packages,
-        }
-    }
-
-    fn active_status(&self) -> &Status {
-        match self.mode {
-            ListMode::Installed => &self.installed_status,
-            ListMode::Discover => &self.discover_status,
-        }
-    }
-
-    pub fn snapshot(&self, prefs: &PowerStorePreferences) -> Snapshot {
-        let pool = self.active_packages();
-        let filtered = query_packages(pool, self.mode, &self.query, prefs);
-        let visible_count = filtered.len();
-        let visible_updatable_count = filtered
-            .iter()
-            .filter(|package| package.has_actionable_update(&prefs.filters))
-            .count();
-        let packages: Vec<PackageRow> = filtered
-            .into_iter()
-            .take(MAX_VISIBLE_PACKAGES)
-            .map(|package| {
-                let mut row = PackageRow::new(
-                    package,
-                    prefs,
-                    self.selected.contains(&package.key),
-                    self.store_managed.contains(&package.key),
-                    package
-                        .icon
-                        .as_deref()
-                        .and_then(|location| self.catalog.cached_icon(location)),
-                );
-                row.operation = self.row_operation(&package.key);
-                row
-            })
-            .collect();
-
-        let all_visible_selected = !packages.is_empty() && packages.iter().all(|row| row.selected);
-
-        let selected_packages: Vec<&PackageSummary> = pool
-            .iter()
-            .filter(|package| self.selected.contains(&package.key))
-            .collect();
-        let selected_count = selected_packages.len();
-        let selected_updatable_count = selected_packages
-            .iter()
-            .filter(|package| package.has_actionable_update(&prefs.filters))
-            .count();
-        let selected_removable_count = selected_packages
-            .iter()
-            .filter(|package| self.is_removable(&package.key))
-            .count();
-
-        let pinned_count = self
-            .installed_packages
-            .iter()
-            .filter(|package| package.is_pinned(&prefs.filters))
-            .count();
-
-        let drawer = match &self.drawer {
-            ActiveDrawer::Hidden => DrawerView::Hidden,
-            ActiveDrawer::History => DrawerView::History,
-            ActiveDrawer::Settings => DrawerView::Settings,
-            ActiveDrawer::Manager(kind) => DrawerView::Manager(*kind),
-            ActiveDrawer::Inspector(key, fallback_name) => {
-                DrawerView::Inspector(Box::new(self.build_inspector(key, fallback_name, prefs)))
-            }
-        };
-
-        let history = if matches!(self.drawer, ActiveDrawer::History) {
-            self.history
-                .newest_first()
-                .map(|entry| {
-                    let mut entry = entry.clone();
-                    if let Some((index, _)) =
-                        entry.log.char_indices().nth(VISIBLE_HISTORY_LOG_CHARS)
-                    {
-                        entry.log.truncate(index);
-                        entry.log.push('…');
-                    }
-                    entry
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        Snapshot {
-            mode: self.mode,
-            status: self.active_status().clone(),
-            discover_query: self.discover_query.clone(),
-            discover_source: self.discover_source.clone(),
-            query: self.query.clone(),
-            sources: available_sources(pool),
-            packages: packages.into(),
-            total_installed: self.installed_packages.len(),
-            pinned_count,
-            visible_count,
-            visible_updatable_count,
-            truncated: visible_count > MAX_VISIBLE_PACKAGES,
-            selected_count,
-            selected_updatable_count,
-            selected_removable_count,
-            all_visible_selected,
-            refreshing: self.refreshing
-                && self.mode == ListMode::Installed
-                && !matches!(self.installed_status, Status::Loading),
-            from_cache: self.from_cache && self.mode == ListMode::Installed,
-            op: OpStatus {
-                running: self.running.as_ref().map(OperationLabel::from),
-                progress: self.progress,
-                cancelling: self.cancelling,
-                pending: self.queue.len(),
-                pending_items: self.queue.iter().map(OperationLabel::from).collect(),
-                last: self.last.clone(),
-            },
-            check: UpdateCheck {
-                count: self.update_count(&prefs.filters),
-                checking: self.checking,
-                last_checked: self.last_checked.clone(),
-            },
-            drawer,
-            history,
-            import: self.import.clone(),
-            notice: self.notice.clone(),
-            ignored: prefs.filters.ignored().cloned().collect(),
-            skipped: prefs
-                .filters
-                .skipped()
-                .map(|(key, version)| (key.clone(), version.clone()))
-                .collect(),
-            check_minutes: prefs.check_minutes,
-            notify: prefs.notify,
-            remote_icons: prefs.remote_icons,
-            managers: self.managers.clone(),
-            manager_settings: prefs.managers.clone(),
-            manager_probes: self
-                .probes
-                .iter()
-                .map(|(kind, entry)| (*kind, entry.view.clone()))
-                .collect(),
-        }
-    }
-
-    fn build_inspector(
-        &self,
-        key: &PackageKey,
-        fallback_name: &str,
-        prefs: &PowerStorePreferences,
-    ) -> InspectorView {
-        let found = self
-            .installed_packages
-            .iter()
-            .find(|package| &package.key == key)
-            .or_else(|| {
-                self.discover_packages
-                    .iter()
-                    .find(|package| &package.key == key)
-            });
-        let details_name = match &self.details {
-            DetailsView::Ready(details) if details.id == key.id && !details.name.is_empty() => {
-                Some(details.name.as_str())
-            }
-            _ => None,
-        };
-        let name = found
-            .map(|package| package.name.as_str())
-            .or(details_name)
-            .unwrap_or(fallback_name)
-            .to_string();
-        let installed = found.is_some_and(|package| package.version.is_some());
-        let version = found
-            .and_then(|package| package.version.clone())
-            .unwrap_or_default();
-        let available = match found {
-            Some(package) if installed && !package.update_available => String::new(),
-            Some(package) => package.available_version.clone().unwrap_or_default(),
-            None => match &self.details {
-                DetailsView::Ready(details) if details.id == key.id => details.version.clone(),
-                _ => String::new(),
-            },
-        };
-        let actionable_update =
-            found.is_some_and(|package| package.has_actionable_update(&prefs.filters));
-        let scope = found
-            .and_then(|package| package.scope.clone())
-            .or_else(|| {
-                prefs
-                    .options
-                    .get(key)
-                    .and_then(|options| options.scope.clone())
-            })
-            .unwrap_or_default();
-        InspectorView {
-            key: key.clone(),
-            name,
-            version,
-            available,
-            actionable_update,
-            installed,
-            ignored: prefs.filters.is_ignored(key),
-            skipped_version: prefs.filters.skipped_version(key).map(str::to_string),
-            scope,
-            install_date: found
-                .and_then(|package| package.install_date.clone())
-                .unwrap_or_default(),
-            updated_at: found
-                .and_then(|package| package.updated_at.clone())
-                .unwrap_or_default(),
-            options: prefs.options_for(key),
-            details: self.details.clone(),
-        }
-    }
-
     /// Updatable packages after ignore/skip rules; `None` before the first check.
     pub fn update_count(&self, filters: &UpdateFilters) -> Option<usize> {
-        self.updates
-            .as_ref()
-            .map(|updates| filter_updatable(updates, filters).len())
+        self.updates.as_ref().map(|updates| {
+            filter_updatable(updates, filters)
+                .into_iter()
+                .filter(|package| self.is_removable(&package.key))
+                .count()
+        })
     }
 
     pub fn checking(&self) -> bool {
         self.checking
+    }
+
+    pub fn reset_filters(&mut self) {
+        self.query = ListViewQuery {
+            sort_by: self.query.sort_by,
+            sort_ascending: self.query.sort_ascending,
+            ..ListViewQuery::default()
+        };
+    }
+
+    fn filtered(&self, prefs: &PowerStorePreferences) -> Vec<&PackageSummary> {
+        query_packages_with_store(
+            &self.installed_packages,
+            ListMode::Installed,
+            &self.query,
+            prefs,
+            &self.store_managed,
+        )
     }
 
     pub fn set_filter_text(&mut self, text: String) {
@@ -896,37 +811,68 @@ impl Session {
         if trimmed.is_empty() {
             return;
         }
-        self.mode = ListMode::Discover;
+        self.open_discover();
         self.discover_query = trimmed;
         self.discover_source = source.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         self.discover_packages.clear();
-        self.selected.clear();
-        self.query.filter_text.clear();
-        self.refresh_active();
+        self.discover_selected.clear();
+        self.discover_descriptions.clear();
+        self.discover_issues.clear();
+        self.discover_problem = None;
+        self.refresh_discover();
+    }
+
+    fn discover_open(&self) -> bool {
+        matches!(
+            self.drawer,
+            ActiveDrawer::Discover
+                | ActiveDrawer::Inspector {
+                    from_discover: true,
+                    ..
+                }
+        )
+    }
+
+    pub fn open_discover(&mut self) {
+        self.reset_retry();
+        self.drawer = ActiveDrawer::Discover;
     }
 
     pub fn exit_discover(&mut self) {
-        if self.mode == ListMode::Discover {
-            self.mode = ListMode::Installed;
-            self.selected.clear();
-            self.query.filter_text.clear();
-            self.refresh_installed(true);
+        if self.discover_open() {
+            self.close_drawer();
         }
+    }
+
+    pub fn set_discover_selected(&mut self, key: PackageKey, selected: bool) {
+        if selected {
+            if self
+                .discover_packages
+                .iter()
+                .take(MAX_VISIBLE_PACKAGES)
+                .any(|package| package.key == key)
+            {
+                self.discover_selected.insert(key);
+            }
+        } else {
+            self.discover_selected.remove(&key);
+        }
+    }
+
+    pub fn clear_discover_selection(&mut self) {
+        self.discover_selected.clear();
     }
 
     /// Opens the unified Installed view (tray / toast) and refreshes without blanking
     /// a previously loaded list.
     pub fn show_installed(&mut self) {
         self.ensure_managers();
-        self.mode = ListMode::Installed;
+        self.close_drawer();
         self.refresh_installed(true);
     }
 
     /// Loads or silently refreshes when navigating to the Power Store page.
     pub fn ensure_loaded(&mut self) {
-        if self.mode != ListMode::Installed {
-            return;
-        }
         self.ensure_managers();
         match self.installed_status {
             Status::Idle => self.refresh_installed(false),
@@ -938,96 +884,17 @@ impl Session {
     }
 
     pub fn refresh_active(&mut self) {
-        match self.mode {
-            ListMode::Installed => self.refresh_installed(true),
-            ListMode::Discover => self.refresh_discover(),
-        }
+        self.refresh_installed(true);
     }
 
     pub fn set_remote_icons(&mut self, enabled: bool) {
         self.remote_icons = enabled;
     }
 
-    pub fn enqueue(&mut self, operation: QueuedOperation) {
-        self.queue.push(operation);
-        self.kick_queue();
-    }
-
-    /// Queues every actionable update from the latest check or Installed list.
-    /// Used by the tray; ignores page list filters.
-    pub fn enqueue_updates(&mut self, prefs: &PowerStorePreferences) {
-        let source_list = self.updates.as_deref().unwrap_or(&self.installed_packages);
-        let operations: Vec<QueuedOperation> = filter_updatable(source_list, &prefs.filters)
-            .into_iter()
-            .map(|package| operation(OperationKind::Update, package, prefs))
-            .collect();
-        for operation in operations {
-            self.queue.push(operation);
-        }
-        self.kick_queue();
-    }
-
-    /// Queues actionable updates that match the current Installed/Discover filters.
-    pub fn enqueue_visible_updates(&mut self, prefs: &PowerStorePreferences) -> usize {
-        if self.mode != ListMode::Installed {
-            return 0;
-        }
-        let operations: Vec<QueuedOperation> =
-            query_packages(self.active_packages(), self.mode, &self.query, prefs)
-                .into_iter()
-                .filter(|package| package.has_actionable_update(&prefs.filters))
-                .map(|package| operation(OperationKind::Update, package, prefs))
-                .collect();
-        let count = operations.len();
-        for operation in operations {
-            self.queue.push(operation);
-        }
-        self.kick_queue();
-        count
-    }
-
-    /// Queues the selected rows of the current list; returns how many were queued.
-    pub fn enqueue_selected(
-        &mut self,
-        kind: OperationKind,
-        prefs: &PowerStorePreferences,
-    ) -> usize {
-        let operations: Vec<QueuedOperation> = self
-            .active_packages()
-            .iter()
-            .filter(|package| self.selected.contains(&package.key))
-            .filter(|package| match kind {
-                OperationKind::Install => true,
-                OperationKind::Update => package.has_actionable_update(&prefs.filters),
-                OperationKind::Uninstall => self.is_removable(&package.key),
-            })
-            .map(|package| operation(kind, package, prefs))
-            .collect();
-        let count = operations.len();
-        for operation in operations {
-            self.queue.push(operation);
-        }
-        self.selected.clear();
-        self.kick_queue();
-        count
-    }
-
-    /// Selected non-PowerKit keys, clearing selection afterwards.
-    pub fn take_selected_non_own(&mut self) -> Vec<PackageKey> {
-        let keys: Vec<PackageKey> = self
-            .active_packages()
-            .iter()
-            .filter(|package| self.selected.contains(&package.key) && !package.key.is_own_package())
-            .map(|package| package.key.clone())
-            .collect();
-        self.selected.clear();
-        keys
-    }
-
     pub fn set_selected(&mut self, key: PackageKey, selected: bool) {
         if selected {
             if self
-                .active_packages()
+                .installed_packages
                 .iter()
                 .any(|package| package.key == key)
             {
@@ -1039,12 +906,12 @@ impl Session {
     }
 
     pub fn set_select_all_visible(&mut self, select: bool, prefs: &PowerStorePreferences) {
-        let visible_keys: Vec<PackageKey> =
-            query_packages(self.active_packages(), self.mode, &self.query, prefs)
-                .into_iter()
-                .take(MAX_VISIBLE_PACKAGES)
-                .map(|package| package.key.clone())
-                .collect();
+        let visible_keys: Vec<PackageKey> = self
+            .filtered(prefs)
+            .into_iter()
+            .take(MAX_VISIBLE_PACKAGES)
+            .map(|package| package.key.clone())
+            .collect();
         if select {
             self.selected.extend(visible_keys);
         } else {
@@ -1062,8 +929,14 @@ impl Session {
         self.queue.clear();
     }
 
-    pub fn remove_pending(&mut self, index: usize) -> bool {
-        self.queue.remove_at(index).is_some()
+    pub fn remove_pending(&mut self, id: u64) -> bool {
+        self.queue.remove_id(id).is_some()
+    }
+
+    pub fn cancel_running_id(&mut self, id: u64) {
+        if self.running_id == id {
+            self.cancel_running();
+        }
     }
 
     pub fn cancel_running(&mut self) {
@@ -1074,6 +947,7 @@ impl Session {
     }
 
     pub fn open_inspector(&mut self, key: PackageKey) {
+        self.reset_retry();
         let fallback_name = self
             .installed_packages
             .iter()
@@ -1081,7 +955,11 @@ impl Session {
             .find(|package| package.key == key)
             .map(|package| package.name.clone())
             .unwrap_or_else(|| key.id.clone());
-        self.drawer = ActiveDrawer::Inspector(key.clone(), fallback_name);
+        self.drawer = ActiveDrawer::Inspector {
+            key: key.clone(),
+            name: fallback_name,
+            from_discover: self.discover_open(),
+        };
         if self.details_key.as_ref() != Some(&key)
             || matches!(self.details, DetailsView::Hidden | DetailsView::Failed(..))
         {
@@ -1099,7 +977,21 @@ impl Session {
         }
     }
 
+    pub fn show_queue(&mut self) {
+        self.reset_retry();
+        self.focus_problem = None;
+        self.drawer = ActiveDrawer::Queue;
+    }
+
+    pub fn show_history(&mut self) {
+        self.reset_retry();
+        self.focus_problem = None;
+        self.drawer = ActiveDrawer::History;
+    }
+
     pub fn toggle_history_drawer(&mut self) {
+        self.reset_retry();
+        self.focus_problem = None;
         self.drawer = if matches!(self.drawer, ActiveDrawer::History) {
             ActiveDrawer::Hidden
         } else {
@@ -1108,6 +1000,7 @@ impl Session {
     }
 
     pub fn toggle_settings_drawer(&mut self) {
+        self.reset_retry();
         self.drawer = if matches!(self.drawer, ActiveDrawer::Settings) {
             ActiveDrawer::Hidden
         } else {
@@ -1117,6 +1010,7 @@ impl Session {
 
     /// Opens the settings drawer itself (also the way back from a manager's drawer).
     pub fn show_settings_drawer(&mut self) {
+        self.reset_retry();
         self.drawer = ActiveDrawer::Settings;
     }
 
@@ -1143,11 +1037,27 @@ impl Session {
     }
 
     pub fn close_drawer(&mut self) {
+        self.reset_retry();
+        self.focus_problem = None;
         self.drawer = ActiveDrawer::Hidden;
     }
 
     pub fn set_notice(&mut self, notice: Notice) {
         self.notice = Some(notice);
+    }
+
+    pub fn begin_copy(&mut self, log: bool) {
+        self.copying_log = log;
+    }
+
+    pub fn copied(&mut self, text: String) {
+        // The clipboard receives the whole log. Never echo it in the header.
+        let id = if std::mem::take(&mut self.copying_log) {
+            String::new()
+        } else {
+            text
+        };
+        self.notice = Some(Notice::Copied(id));
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -1202,7 +1112,12 @@ impl Session {
     }
 
     pub fn clear_history(&mut self) {
+        self.reset_retry();
         self.history.clear();
+        self.focus_problem = None;
+        self.diagnostics.clear();
+        self.problems.clear();
+        self.discover_problem = None;
         self.save_history();
     }
 
@@ -1320,6 +1235,7 @@ impl Session {
     /// Drops pending work, cancels the running operation and waits at most
     /// `SHUTDOWN_WAIT`; an operation still running after that is detached.
     pub fn shutdown(&mut self) {
+        self.retry_lookup = None;
         self.queue.clear();
         self.cancel_running();
         if let Some(receiver) = self.op_receiver.take() {
@@ -1360,13 +1276,14 @@ impl Session {
 
     /// Applies finished background work. Returns whether the snapshot changed and,
     /// when a check found more updates than last notified, the new count.
-    pub fn poll(&mut self, filters: &UpdateFilters) -> (bool, Option<usize>) {
+    pub fn poll(&mut self, prefs: &PowerStorePreferences) -> (bool, Option<usize>) {
         let list_changed = self.poll_list();
-        let op_changed = self.poll_ops();
-        let (job_changed, notify) = self.poll_jobs(filters);
+        let op_changed = self.poll_ops(prefs);
+        let (job_changed, notify) = self.poll_jobs(&prefs.filters);
+        let retry_changed = self.poll_retry(prefs);
         let icon_changed = self.poll_icons();
         (
-            list_changed || op_changed || job_changed || icon_changed,
+            list_changed || op_changed || job_changed || retry_changed || icon_changed,
             notify,
         )
     }
@@ -1400,15 +1317,26 @@ impl Session {
                     // A failed check keeps the previous result and time instead of
                     // reporting itself as a successful check.
                     if let Ok(list) = result {
+                        self.managers = list.managers;
+                        self.set_issues(ListMode::Installed, list.issues);
                         self.apply_installed(list.packages, list.store_managed);
                         let count = self.update_count(filters).unwrap_or_default();
                         if count > self.notified {
                             notify = Some(count);
                         }
                         self.notified = count;
+                    } else if let Err(error) = result {
+                        self.report_list_problem(ListMode::Installed, error);
                     }
                 }
                 JobOutcome::Details(key, result) => {
+                    if let Ok(details) = &result
+                        && !details.description.trim().is_empty()
+                        && self.discover_packages.iter().any(|row| row.key == key)
+                    {
+                        self.discover_descriptions
+                            .insert(key.clone(), details.description.clone());
+                    }
                     if self.details_key.as_ref() == Some(&key) {
                         self.details = match result {
                             Ok(details) => DetailsView::Ready(*details),
@@ -1453,142 +1381,20 @@ impl Session {
 
     fn prune_selection(&mut self) {
         let keys: BTreeSet<PackageKey> = self
-            .active_packages()
+            .installed_packages
             .iter()
             .map(|package| package.key.clone())
             .collect();
         self.selected.retain(|key| keys.contains(key));
-    }
-
-    fn poll_ops(&mut self) -> bool {
-        let mut changed = false;
-        loop {
-            let Some(receiver) = &self.op_receiver else {
-                return changed;
-            };
-            match receiver.try_recv() {
-                Ok(OpOutcome::Progress(progress)) => {
-                    changed |= self.progress.replace(progress) != Some(progress);
-                }
-                Ok(OpOutcome::Finished(result)) => {
-                    self.finish_operation(result);
-                    return true;
-                }
-                Err(TryRecvError::Empty) => return changed,
-                Err(TryRecvError::Disconnected) => {
-                    self.finish_operation(OpResult::Failed(
-                        "PowerStore operation worker stopped".into(),
-                    ));
-                    return true;
-                }
-            }
-        }
-    }
-
-    fn record(&mut self, result: OpResult) -> bool {
-        let Some(operation) = self.running.take() else {
-            return false;
-        };
-        let (outcome, log) = match &result {
-            OpResult::Succeeded => (HistoryOutcome::Succeeded, String::new()),
-            OpResult::Cancelled => (HistoryOutcome::Cancelled, String::new()),
-            OpResult::Failed(error) => (HistoryOutcome::Failed, error.clone()),
-        };
-        let succeeded = result == OpResult::Succeeded;
-        self.history.push(HistoryEntry {
-            time: self.catalog.now_local_stamp(),
-            kind: operation.kind,
-            key: operation.key.clone(),
-            name: operation.name.clone(),
-            outcome,
-            log,
-        });
-        self.save_history();
-        if succeeded {
-            match operation.kind {
-                OperationKind::Update => {
-                    if let Some(updates) = &mut self.updates {
-                        updates.retain(|package| package.key != operation.key);
-                    }
-                    if let Some(pkg) = self
-                        .installed_packages
-                        .iter_mut()
-                        .find(|pkg| pkg.key == operation.key)
-                    {
-                        pkg.update_available = false;
-                        if let Some(avail) = pkg.available_version.clone() {
-                            pkg.version = Some(avail);
-                        }
-                    }
-                }
-                OperationKind::Uninstall => {
-                    if let Some(updates) = &mut self.updates {
-                        updates.retain(|package| package.key != operation.key);
-                    }
-                    self.installed_packages
-                        .retain(|package| package.key != operation.key);
-                }
-                OperationKind::Install => {
-                    self.discover_packages
-                        .retain(|package| package.key != operation.key);
-                }
-            }
-        }
-        self.last = Some((OperationLabel::from(&operation), result));
-        succeeded
-    }
-
-    fn finish_operation(&mut self, result: OpResult) {
-        self.op_receiver = None;
-        if let Some(handle) = self.op_worker.take() {
-            let _ = handle.join();
-        }
-        let succeeded = self.record(result);
-        self.progress = None;
-        self.cancel = None;
-        self.cancelling = false;
-        self.kick_queue();
-        // Refresh installed packages in the background once a batch completes.
-        if succeeded && self.running.is_none() && self.queue.is_empty() {
-            self.check_now();
-        }
-    }
-
-    fn kick_queue(&mut self) {
-        if self.op_receiver.is_some() || self.running.is_some() {
-            return;
-        }
-        let Some(operation) = self.queue.pop_front() else {
-            return;
-        };
-        self.running = Some(operation.clone());
-        let Prepared { run, cancel } = self.catalog.prepare(operation);
-        self.cancel = Some(cancel);
-        let (sender, receiver) = mpsc::channel();
-        self.op_receiver = Some(receiver);
-        self.op_worker = Some(std::thread::spawn(move || {
-            let progress_sender = sender.clone();
-            let result = run(&mut |progress| {
-                let _ = progress_sender.send(OpOutcome::Progress(progress));
-            });
-            let _ = sender.send(OpOutcome::Finished(match result {
-                Ok(()) => OpResult::Succeeded,
-                Err(CatalogError::Cancelled) => OpResult::Cancelled,
-                Err(error) => OpResult::Failed(error.to_string()),
-            }));
-        }));
-    }
-}
-
-fn operation(
-    kind: OperationKind,
-    package: &PackageSummary,
-    prefs: &PowerStorePreferences,
-) -> QueuedOperation {
-    QueuedOperation {
-        kind,
-        key: package.key.clone(),
-        name: package.name.clone(),
-        options: prefs.operation_options_for(&package.key),
+        self.discover_packages
+            .retain(|package| !keys.contains(&package.key));
+        let available: BTreeSet<_> = self
+            .discover_packages
+            .iter()
+            .map(|package| &package.key)
+            .collect();
+        self.discover_selected.retain(|key| available.contains(key));
+        self.discover_descriptions
+            .retain(|key, _| available.contains(key));
     }
 }

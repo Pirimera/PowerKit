@@ -38,7 +38,7 @@ impl PackageCatalog for Catalog {
         &self,
         query: &str,
         source: Option<&str>,
-    ) -> Result<Vec<PackageSummary>, CatalogError> {
+    ) -> Result<powerkit_app::controller::power_store::managers::SearchList, CatalogError> {
         managers().search(query, source)
     }
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError> {

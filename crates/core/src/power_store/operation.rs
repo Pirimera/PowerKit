@@ -87,7 +87,10 @@ pub struct QueuedOperation {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OperationQueue {
-    items: VecDeque<QueuedOperation>,
+    // Preserve identity across removals, reordering and a subsequent queue clear.
+    // A stale click must never cancel the item that just took the old one's place.
+    serial: u64,
+    items: VecDeque<(u64, QueuedOperation)>,
 }
 
 impl OperationQueue {
@@ -112,11 +115,12 @@ impl OperationQueue {
         if self
             .items
             .iter()
-            .any(|queued| queued.kind == operation.kind && queued.key == operation.key)
+            .any(|(_, queued)| queued.kind == operation.kind && queued.key == operation.key)
         {
             return;
         }
-        self.items.push_back(operation);
+        self.serial += 1;
+        self.items.push_back((self.serial, operation));
     }
 
     pub fn clear(&mut self) {
@@ -124,6 +128,10 @@ impl OperationQueue {
     }
 
     pub fn pop_front(&mut self) -> Option<QueuedOperation> {
+        self.pop_with_id().map(|(_, operation)| operation)
+    }
+
+    pub fn pop_with_id(&mut self) -> Option<(u64, QueuedOperation)> {
         self.items.pop_front()
     }
 
@@ -131,10 +139,21 @@ impl OperationQueue {
         if index >= self.items.len() {
             return None;
         }
-        self.items.remove(index)
+        self.items.remove(index).map(|(_, operation)| operation)
+    }
+
+    pub fn remove_id(&mut self, id: u64) -> Option<QueuedOperation> {
+        let index = self.items.iter().position(|(serial, _)| *serial == id)?;
+        self.remove_at(index)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &QueuedOperation> {
-        self.items.iter()
+        self.items.iter().map(|(_, operation)| operation)
+    }
+
+    pub fn with_ids(&self) -> impl Iterator<Item = (u64, &QueuedOperation)> {
+        self.items
+            .iter()
+            .map(|(serial, operation)| (*serial, operation))
     }
 }

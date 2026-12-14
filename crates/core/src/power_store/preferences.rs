@@ -79,8 +79,11 @@ pub struct PowerStorePreferences {
     pub check_minutes: u32,
     /// Notify-area balloon when the periodic check finds new updates.
     pub notify: bool,
-    /// Fill missing logos from the optional remote icon map (off by default).
+    /// Fill missing logos from the optional remote icon map.
     pub remote_icons: bool,
+    pub compact_rows: bool,
+    pub show_ids: bool,
+    pub show_dates: bool,
     pub filters: UpdateFilters,
     pub options: BTreeMap<PackageKey, InstallOptions>,
     /// Only managers that differ from [`ManagerSettings::default`].
@@ -93,6 +96,9 @@ impl Default for PowerStorePreferences {
             check_minutes: DEFAULT_CHECK_MINUTES,
             notify: true,
             remote_icons: true,
+            compact_rows: false,
+            show_ids: true,
+            show_dates: true,
             filters: UpdateFilters::default(),
             options: BTreeMap::new(),
             managers: BTreeMap::new(),
@@ -159,6 +165,10 @@ impl PowerStorePreferences {
         body.push_str(&format!(
             "power_store_check_minutes={}\npower_store_notify={}\npower_store_remote_icons={}\n",
             self.check_minutes, self.notify, self.remote_icons
+        ));
+        body.push_str(&format!(
+            "power_store_compact_rows={}\npower_store_show_ids={}\npower_store_show_dates={}\n",
+            self.compact_rows, self.show_ids, self.show_dates
         ));
         for (key, options) in &self.options {
             if let Some(line) = encode_options_line(key, options) {

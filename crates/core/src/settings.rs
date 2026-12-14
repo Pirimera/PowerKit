@@ -288,6 +288,9 @@ fn is_known_key(key: &str) -> bool {
         "power_store_skip",
         "power_store_notify",
         "power_store_remote_icons",
+        "power_store_compact_rows",
+        "power_store_show_ids",
+        "power_store_show_dates",
         "power_store_option",
         "power_store_manager",
         "rename_template",
@@ -357,6 +360,9 @@ fn parse(text: &str) -> io::Result<Loaded> {
     let mut resize_sizes = Vec::new();
     let mut power_store_check = None;
     let mut power_store_notify = None;
+    let mut power_store_compact_rows = None;
+    let mut power_store_show_ids = None;
+    let mut power_store_show_dates = None;
     let mut power_store_remote_icons = None;
     let mut power_store = crate::power_store::PowerStorePreferences::default();
     let mut rename_template = None;
@@ -533,6 +539,15 @@ fn parse(text: &str) -> io::Result<Loaded> {
                 }
                 "power_store_remote_icons" if power_store_remote_icons.is_none() => {
                     power_store_remote_icons = Some(parse_flag(value)?);
+                }
+                "power_store_compact_rows" if power_store_compact_rows.is_none() => {
+                    power_store_compact_rows = Some(parse_flag(value)?);
+                }
+                "power_store_show_ids" if power_store_show_ids.is_none() => {
+                    power_store_show_ids = Some(parse_flag(value)?);
+                }
+                "power_store_show_dates" if power_store_show_dates.is_none() => {
+                    power_store_show_dates = Some(parse_flag(value)?);
                 }
                 "power_store_option" => {
                     let (key, options) =
@@ -749,6 +764,9 @@ fn parse(text: &str) -> io::Result<Loaded> {
     if let Some(remote_icons) = power_store_remote_icons {
         power_store.remote_icons = remote_icons;
     }
+    power_store.compact_rows = power_store_compact_rows.unwrap_or(power_store.compact_rows);
+    power_store.show_ids = power_store_show_ids.unwrap_or(power_store.show_ids);
+    power_store.show_dates = power_store_show_dates.unwrap_or(power_store.show_dates);
     prefs.power_store = power_store;
     if let Some(template) = rename_template {
         prefs.rename.set_template(template);
@@ -1196,6 +1214,20 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn package_display_flags_round_trip_and_old_files_keep_the_existing_layout() {
+        let mut prefs = strict("version=1\ndisplay=true\n").unwrap().power_store;
+        assert!(prefs.show_ids && prefs.show_dates && !prefs.compact_rows);
+        prefs.compact_rows = true;
+        prefs.show_dates = false;
+        prefs.show_ids = false;
+        let mut text = "version=1\ndisplay=true\n".to_owned();
+        prefs.append_settings(&mut text);
+        assert_eq!(strict(&text).unwrap().power_store, prefs);
+        text.push_str("power_store_show_dates=true\n");
+        assert!(strict(&text).is_err());
+    }
+
     #[test]
     fn reset_general_restores_only_settings_page_values() {
         let mut prefs = Preferences {

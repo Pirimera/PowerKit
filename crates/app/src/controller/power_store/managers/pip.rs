@@ -19,14 +19,16 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         return Ok(None);
     };
     let listed = pip_output(cx, &program, &prefix, &["list", "--format=json"])?;
-    let outdated = pip_output(
-        cx,
-        &program,
-        &prefix,
-        &["list", "--outdated", "--format=json"],
-    )
-    .unwrap_or_default();
-    let updates = parse_pip_outdated_json(&outdated);
+    let outdated = cx.update_output(
+        ManagerKind::Pip,
+        pip_output(
+            cx,
+            &program,
+            &prefix,
+            &["list", "--outdated", "--format=json"],
+        ),
+    );
+    let updates = parse_pip_outdated_json(outdated.as_deref().unwrap_or_default());
     let mut packages = Vec::new();
     for (id, version) in parse_pip_list_json(&listed) {
         let latest = updates
@@ -36,8 +38,11 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         packages.push(PackageSummary {
             key: PackageKey::new(ManagerKind::Pip, SOURCE, id.clone()),
             name: id,
-            version: Some(version),
-            available_version: latest.clone(),
+            version: Some(version.clone()),
+            // A completed check with no newer release confirms the installed version.
+            available_version: latest
+                .clone()
+                .or_else(|| outdated.as_ref().map(|_| version)),
             update_available: latest.is_some(),
             scope: Some("user".into()),
             install_date: None,

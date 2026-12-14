@@ -51,6 +51,42 @@ pub struct PackageSummary {
 }
 
 impl PackageSummary {
+    pub fn can_check_updates(&self) -> bool {
+        matches!(
+            self.key.manager,
+            ManagerKind::WinGet
+                | ManagerKind::Chocolatey
+                | ManagerKind::Scoop
+                | ManagerKind::Npm
+                | ManagerKind::Pip
+        ) && !self.key.source.eq_ignore_ascii_case("local")
+            && !self.key.is_own_package()
+            && self
+                .version
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    pub fn status(&self, filters: &UpdateFilters, store_managed: bool) -> StatusFilter {
+        if self.is_pinned(filters) {
+            StatusFilter::Pinned
+        } else if store_managed || self.key.is_own_package() {
+            StatusFilter::Unchecked
+        } else if self.has_actionable_update(filters) {
+            StatusFilter::UpdatesOnly
+        } else if self.update_available
+            || !self.can_check_updates()
+            || self
+                .available_version
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            StatusFilter::Unchecked
+        } else {
+            StatusFilter::UpToDate
+        }
+    }
+
     pub fn has_actionable_update(&self, filters: &UpdateFilters) -> bool {
         self.update_available
             && self

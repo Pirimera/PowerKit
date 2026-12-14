@@ -36,13 +36,14 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         &program,
         &["list", "--limit-output", "--no-progress", "--no-color"],
     )?;
-    let outdated = cx
-        .run_output(
+    let outdated = cx.update_output(
+        ManagerKind::Chocolatey,
+        cx.run_output(
             &program,
             &["outdated", "--limit-output", "--no-progress", "--no-color"],
-        )
-        .unwrap_or_default();
-    let updates = parse_choco_outdated_rows(&outdated);
+        ),
+    );
+    let updates = parse_choco_outdated_rows(outdated.as_deref().unwrap_or_default());
     let mut packages = Vec::new();
     for (id, version) in parse_choco_limit_rows(&listed) {
         let update = updates.iter().find(|(update_id, _, _)| update_id == &id);
@@ -53,8 +54,9 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         packages.push(PackageSummary {
             key: PackageKey::new(ManagerKind::Chocolatey, SOURCE, id.clone()),
             name: id,
-            version: Some(version),
-            available_version: available,
+            version: Some(version.clone()),
+            // A completed check with no newer release confirms the installed version.
+            available_version: available.or_else(|| outdated.as_ref().map(|_| version)),
             update_available,
             scope: Some("machine".into()),
             install_date: None,

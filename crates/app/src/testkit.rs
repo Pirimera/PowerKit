@@ -656,6 +656,7 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
         }
         Ok(crate::controller::power_store::InstalledList {
             packages: state.installed.clone(),
+            issues: Vec::new(),
             managers: self.manager_statuses(),
             store_managed: Default::default(),
         })
@@ -665,17 +666,20 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
         query: &str,
         _source: Option<&str>,
     ) -> Result<
-        Vec<powerkit_core::power_store::PackageSummary>,
+        crate::controller::power_store::managers::SearchList,
         crate::controller::power_store::CatalogError,
     > {
         let needle = query.to_lowercase();
-        Ok(self
-            .state()
-            .found
-            .iter()
-            .filter(|package| package.name.to_lowercase().contains(&needle))
-            .cloned()
-            .collect())
+        Ok(crate::controller::power_store::managers::SearchList {
+            issues: Vec::new(),
+            packages: self
+                .state()
+                .found
+                .iter()
+                .filter(|package| package.name.to_lowercase().contains(&needle))
+                .cloned()
+                .collect(),
+        })
     }
     fn details(
         &self,

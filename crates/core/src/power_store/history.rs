@@ -127,9 +127,7 @@ fn truncate_utf8(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
         return;
     }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(max_bytes - '…'.len_utf8());
     text.truncate(end);
+    text.push('…');
 }
