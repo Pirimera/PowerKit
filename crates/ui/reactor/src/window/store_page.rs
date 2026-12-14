@@ -199,6 +199,42 @@ fn adaptive_label(glyph: &str, label: &str, compact: bool) -> View {
     }
 }
 
+/// WinUI can leave a dash in an unchecked box. Cover only the glyph, never
+/// the native input, so keyboard focus, pointer states and UI Automation work.
+/// The Fluent template puts a 20 DIP box and an 8 DIP gap before the content.
+pub(super) fn selection_box(
+    name: &str,
+    checked: bool,
+    enabled: bool,
+    on_change: Callback<bool>,
+    caption: Option<View>,
+) -> View {
+    const BOX: f64 = 20.0;
+    const GAP: f64 = 8.0;
+    const INSET: f64 = 3.0;
+    let interior = Border::new()
+        .width(BOX - 2.0 * INSET)
+        .height(BOX - 2.0 * INSET)
+        .margin(Thickness::new(INSET - BOX - GAP, 0.0, 0.0, 0.0))
+        .corner_radius(CornerRadius::uniform(2.0))
+        .background(ThemeBrush::SolidBackground)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Center)
+        .opacity(if checked { 0.0 } else { 1.0 });
+    CheckBox::new()
+        .min_width(32.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .automation_name(name)
+        .is_checked(checked)
+        .is_enabled(enabled)
+        .on_is_checked_changed(on_change)
+        .content(
+            Grid::new()
+                .min_height(BOX)
+                .children((interior, caption.unwrap_or_else(View::empty))),
+        )
+}
+
 impl Shell {
     // A scrim stops pointer input. Disable covered controls as well so keyboard
     // traversal cannot invoke a hidden action or change the installed filters.
@@ -1024,13 +1060,15 @@ impl Shell {
                             .text(source.as_str())
                             .vertical_alignment(VerticalAlignment::Center),
                     ));
-                CheckBox::new()
-                    .is_enabled(self.installed_interactive())
-                    .is_checked(picked.contains(&source.to_ascii_lowercase()))
-                    .on_is_checked_changed(context.callback(move |checked| {
+                selection_box(
+                    source,
+                    picked.contains(&source.to_ascii_lowercase()),
+                    self.installed_interactive(),
+                    context.callback(move |checked| {
                         Message::PowerStore(Action::SetSourceChecked(value.clone(), checked))
-                    }))
-                    .content(item_content)
+                    }),
+                    Some(item_content),
+                )
             })
             .collect();
         rows.push(
@@ -1120,19 +1158,16 @@ impl Shell {
                                 )
                                 .tooltip(t.power_store_partial)
                         } else {
-                            CheckBox::new()
-                                .grid_column(0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .is_enabled(
-                                    self.installed_interactive() && !store.packages.is_empty(),
-                                )
-                                .automation_name(t.power_store_select_visible)
-                                .is_checked(store.all_visible_selected)
-                                .on_is_checked_changed(context.callback(|checked| {
+                            selection_box(
+                                t.power_store_select_visible,
+                                store.all_visible_selected,
+                                self.installed_interactive() && !store.packages.is_empty(),
+                                context.callback(|checked| {
                                     Message::PowerStore(Action::SetSelectAllVisible(checked))
-                                }))
-                                .content("")
-                                .tooltip(t.power_store_select_visible)
+                                }),
+                                None,
+                            )
+                            .tooltip(t.power_store_select_visible)
                         },
                         Button::new()
                             .is_enabled(self.installed_interactive())
@@ -1696,15 +1731,15 @@ impl Shell {
             .columns(context.layout.columns())
             .column_spacing(12.0)
             .children((
-                CheckBox::new()
-                    .is_enabled(context.interactive)
-                    .grid_column(0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .automation_name(package.name.clone())
-                    .is_checked(package.selected)
-                    .on_is_checked_changed(context.callback(move |selected| {
+                selection_box(
+                    &package.name,
+                    package.selected,
+                    context.interactive,
+                    context.callback(move |selected| {
                         Message::PowerStore(Action::SetSelected(check_key.clone(), selected))
-                    })),
+                    }),
+                    None,
+                ),
                 app_cell,
                 if context.layout.version {
                     version_cell

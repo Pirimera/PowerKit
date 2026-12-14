@@ -5,6 +5,8 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- Empty PowerStore checkboxes no longer show a stray dash in the source
+  filter or package lists. A dash in the header indicates a partial selection.
 - PowerStore opens details from package names and the overflow menu. Operations
   shows active work and pending items above history when needed. Last checked
   shows relative time with an exact timestamp on hover. Turkish, English and

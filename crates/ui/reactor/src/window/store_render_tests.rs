@@ -149,6 +149,7 @@ fn power_store_keeps_installed_controls_during_refresh_and_drawer_navigation() {
             refresh(&mut tree, &snapshot);
             let counts = t.power_store_selection_counts(2, 1, width == 640.);
             assert!(find(&tree, TextBlockText, &counts).is_some());
+            assert!(find(&tree, AutomationName, t.power_store_partial).is_some());
             snapshot.power_store.selected_count = 0;
             snapshot.power_store.selected_hidden_count = 0;
             snapshot.power_store.selected_visible_count = 0;
@@ -156,6 +157,7 @@ fn power_store_keeps_installed_controls_during_refresh_and_drawer_navigation() {
             snapshot.power_store.discover_open = true;
             refresh(&mut tree, &snapshot);
             assert!(find(&tree, TextBoxPlaceholderText, t.power_store_search_hint).is_some());
+            assert!(find(&tree, AutomationName, t.power_store_partial).is_none());
             assert_eq!(find(&tree, TextBlockText, &row.name), Some(app));
             snapshot.power_store.discover_open = false;
             snapshot.power_store.drawer = DrawerView::History;
@@ -215,5 +217,63 @@ fn power_store_keeps_installed_controls_during_refresh_and_drawer_navigation() {
         }
         tree.shutdown();
         BRIDGE.with(|bridge| *bridge.borrow_mut() = Bridge::default());
+    }
+}
+
+#[test]
+fn clearing_and_reusing_a_checkbox_hides_only_the_glyph() {
+    use super::store_page::selection_box;
+    use PropertyId::{
+        AutomationName, CheckBoxIsChecked, CheckBoxIsEnabled, Opacity, TextBlockText,
+    };
+    use windows_reactor::{Callback, TextBlock};
+
+    for with_caption in [false, true] {
+        let render = |name: &str, checked, enabled| {
+            selection_box(
+                name,
+                checked,
+                enabled,
+                Callback::new(|_| {}),
+                with_caption.then(|| TextBlock::new().text(name).into()),
+            )
+        };
+        let mut tree = Tree::new(RecordingRuntime::default());
+        tree.mount_view(render("winget", false, true)).unwrap();
+        let input = find(&tree, AutomationName, "winget").unwrap();
+        for (label, checked, enabled) in [
+            ("winget", false, true),
+            ("winget", true, true),
+            ("winget", false, true),
+            ("winget", true, false),
+            ("scoop", false, false),
+            ("scoop", false, true),
+        ] {
+            tree.update_view(render(label, checked, enabled)).unwrap();
+            assert_eq!(find(&tree, AutomationName, label), Some(input));
+            let control = tree.runtime().node(input).unwrap();
+            assert_eq!(
+                control.property(CheckBoxIsChecked),
+                Some(&PropertyValue::Bool(checked))
+            );
+            assert_eq!(
+                control.property(CheckBoxIsEnabled),
+                Some(&PropertyValue::Bool(enabled))
+            );
+            assert_eq!(
+                control.property(Opacity),
+                None,
+                "keep native keyboard focus visible"
+            );
+            assert_eq!(find(&tree, TextBlockText, label).is_some(), with_caption);
+            let layers: Vec<_> = nodes(&tree)
+                .filter_map(|id| tree.runtime().node(id).unwrap().property(Opacity))
+                .collect();
+            assert_eq!(
+                layers,
+                [&PropertyValue::F64(if checked { 0.0 } else { 1.0 })]
+            );
+        }
+        tree.shutdown();
     }
 }

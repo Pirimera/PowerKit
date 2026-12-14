@@ -1,7 +1,7 @@
 //! The PowerStore catalogue and its inspector share one overlay. The installed
 //! table and the catalogue's results each keep their own mounted scroll viewer.
 use super::super::settings_ui;
-use super::store_page::{list_error_text, package_logo_tile, power_store_row_label};
+use super::store_page::{list_error_text, package_logo_tile, power_store_row_label, selection_box};
 use super::view_helpers::{drawer_frame, drawer_scrim, fill_item_width, icon_label, sized_icon};
 use super::{Message, Page, Shell};
 use powerkit_app::controller::power_store::{
@@ -378,14 +378,15 @@ fn catalogue_card(
         format!("{} · {}", row.key.source, row.available)
     };
     let check_key = row.key.clone();
-    let check = CheckBox::new()
-        .automation_name(format!("{} · {}", row.name, row.key.source))
-        .vertical_alignment(VerticalAlignment::Center)
-        .is_checked(row.selected)
-        .is_enabled(active && row.installable && row.operation.is_none())
-        .on_is_checked_changed(sender.callback(move |value| {
+    let check = selection_box(
+        &format!("{} · {}", row.name, row.key.source),
+        row.selected,
+        active && row.installable && row.operation.is_none(),
+        sender.callback(move |value| {
             Message::PowerStore(Action::SetDiscoverSelected(check_key.clone(), value))
-        }));
+        }),
+        None,
+    );
     let mut details = Button::new()
         .grid_column(1)
         .style(ButtonStyle::Subtle)

@@ -49,9 +49,11 @@ results. If a refresh fails, the previous list stays on screen. Open
 
 ## Select, update or uninstall
 
-Tick rows to select packages. The checkbox in the table header selects
-the rows in the current results. If there are more than 500 matches, the
-table shows the first 500. Narrow the list to reach another package.
+Tick rows to select packages. Unselected rows and sources have empty
+checkboxes. A dash in the table header means some of the displayed
+packages are selected. Click the dash to select all displayed rows.
+If there are more than 500 matches, the table shows the first 500.
+Narrow the list to reach another package.
 
 - Changing a filter keeps your selection. The action bar shows the total
   selection and how many of those packages are hidden. Each command shows how many visible
@@ -179,7 +181,8 @@ can install again. When importing, leave only the packages you want checked.
 - PowerStore cannot check for updates to Cargo, .NET Tool, vcpkg or
   PowerShell packages.
 
-The new panel, filtering, confirmation, retry and display flows have not
-yet been checked by hand across window sizes, themes, languages and text
+Row and source selection were tested in a WinUI window with sample data
+in light and dark themes. The panel, filtering, confirmation, retry and
+display flows still need manual checks across window sizes, languages and text
 scales. Real package changes using these flows, `msstore` installations,
 administrator prompts, Chocolatey and vcpkg also await manual verification.

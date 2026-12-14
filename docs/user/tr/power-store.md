@@ -51,8 +51,10 @@ kalır. Ayrıntılar için hata iletisindeki **Geçmiş** düğmesini seçin.
 
 ## Paket seçme, güncelleme ve kaldırma
 
-Paket seçmek için satırları işaretleyin. Tablo başlığındaki kutu, geçerli
-sonuç listesindeki satırları seçer. 500'den fazla eşleşme varsa tabloda
+Paket seçmek için satırları işaretleyin. Seçmediğiniz paketlerin ve
+kaynakların kutuları boş kalır. Tablo başlığındaki çizgi, listedeki
+paketlerin bir kısmının seçili olduğunu gösterir. Çizgiye tıklayarak
+listedeki tüm paketleri seçebilirsiniz. 500'den fazla eşleşme varsa tabloda
 ilk 500 paket görünür. Diğer paketlere ulaşmak için listeyi filtreleyin.
 
 - Filtreyi değiştirince seçimleriniz korunur. “5 seçili · 2 gizli” ifadesi,
@@ -189,8 +191,9 @@ istediğiniz paketleri işaretli bırakın.
 - PowerStore, Cargo, .NET Tool, vcpkg ve PowerShell paketlerinin
   güncellemelerini denetleyemez.
 
-Yeni panel, filtreler, onaylar, yeniden deneme ve görünüm tercihleri farklı
-pencere boyutlarında, temalarda, dillerde ve metin ölçeklerinde henüz elle
-denenmedi. Bu akışlarla gerçek paket değişiklikleri, `msstore` kaynağından
+Satır ve kaynak seçimi, WinUI penceresinde örnek verilerle açık ve koyu
+temada denendi. Panel, filtreler, onaylar, yeniden deneme ve görünüm
+tercihleri farklı pencere boyutlarında, dillerde ve metin ölçeklerinde
+henüz elle denenmedi. Bu akışlarla gerçek paket değişiklikleri, `msstore` kaynağından
 kurulum, yönetici izni isteyen yükleyiciler, Chocolatey ve vcpkg de henüz
 elle doğrulanmadı.

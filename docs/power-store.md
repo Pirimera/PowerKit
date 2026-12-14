@@ -298,6 +298,10 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   controls steps 3 and the downloads of database icons; turning it off keeps
   local and WinGet manifest logos. Not implemented: Microsoft Store API tile
   icons for `msstore` rows and MSIX `Square44x44Logo` for local MSIX rows.
+- Source, installed, catalogue and import checkboxes are binary. Only the
+  header shows a dash for a partial selection of displayed rows. The WinUI
+  checkbox template can leave a dash after clearing. PowerStore covers the
+  glyph area when unchecked, keeping the native checkbox and focus outline.
 - The header selects or deselects the displayed rows, including those reached
   by scrolling. The 500-row cap applies after filtering and sorting. Selections
   outside that set remain checked and counted separately. Bulk commands and

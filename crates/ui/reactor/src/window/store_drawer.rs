@@ -6,6 +6,7 @@ use super::super::settings_ui;
 use super::manager_icon::manager_icon;
 use super::store_page::{
     package_logo_tile, power_store_notice, power_store_operation_name, power_store_row_label,
+    selection_box,
 };
 use super::view_helpers::{
     DRAWER_ICON_BOX, DrawerChrome, PillTone, accent_bar, compact_empty_row, drawer_icon_badge,
@@ -1583,14 +1584,15 @@ fn import_row(
             .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
             .column_spacing(10.0)
             .children((
-                CheckBox::new()
-                    .grid_column(0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .automation_name(package_label(&key))
-                    .is_checked(row.selected)
-                    .on_is_checked_changed(context.callback(move |selected| {
+                selection_box(
+                    &package_label(&key),
+                    row.selected,
+                    true,
+                    context.callback(move |selected| {
                         Message::PowerStore(Action::SetImport(key.clone(), selected))
-                    })),
+                    }),
+                    None,
+                ),
                 StackPanel::new()
                     .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
