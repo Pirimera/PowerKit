@@ -405,6 +405,7 @@ impl Shell {
             .iter()
             .map(|source| {
                 let value = source.clone();
+                let caption = source_caption(source);
                 let item_content = StackPanel::new()
                     .orientation(Orientation::Horizontal)
                     .spacing(8.0)
@@ -412,11 +413,11 @@ impl Shell {
                     .children((
                         source_badge_icon(source, 16.0),
                         TextBlock::new()
-                            .text(source.as_str())
+                            .text(caption)
                             .vertical_alignment(VerticalAlignment::Center),
                     ));
                 selection_box(
-                    source,
+                    caption,
                     picked.contains(&source.to_ascii_lowercase()),
                     self.installed_interactive(),
                     context.callback(move |checked| {

@@ -10,7 +10,7 @@ impl Session {
         self.open_discover();
         self.discover_query = trimmed;
         self.discover_source = source.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-        self.discover_packages.clear();
+        self.clear_discovery_rows();
         self.discover_selected.clear();
         self.discover_descriptions.clear();
         self.discover_issues.clear();

@@ -4,7 +4,7 @@ use super::{
     AppWindow, BRIDGE, Bridge, DeviceImage, HostHandle, Intent, Message, MouseImageKind, Page,
     Shell, Snapshot,
 };
-use powerkit_app::controller::power_store::{DrawerView, OperationLabel, Status};
+use powerkit_app::controller::power_store::{Action, DrawerView, OperationLabel, Status};
 use powerkit_core::locale::UiLanguage;
 use powerkit_core::power_store::{CheckAge, HistoryEntry, HistoryOutcome, OperationKind};
 use powerkit_core::settings::AppTheme;
@@ -14,9 +14,14 @@ use windows_reactor::test::{
 };
 use windows_reactor::{View, WindowSize};
 
-struct TestHost;
+#[derive(Clone, Default)]
+struct TestHost(std::rc::Rc<std::cell::RefCell<Vec<Action>>>);
 impl powerkit_app::ui::Host for TestHost {
-    fn send(&self, _: Intent) {}
+    fn send(&self, intent: Intent) {
+        if let Intent::PowerStore(action) = intent {
+            self.0.borrow_mut().push(action);
+        }
+    }
     fn start_resize(&self, _: powerkit_app::controller::image_resizer::Job) {
         unreachable!()
     }
@@ -66,6 +71,10 @@ fn refresh(tree: &mut Tree, snapshot: &Snapshot) {
 }
 
 fn mount_store(snapshot: &Snapshot) -> Tree {
+    mount_store_with_host(snapshot, TestHost::default())
+}
+
+fn mount_store_with_host(snapshot: &Snapshot, host: TestHost) -> Tree {
     BRIDGE.with(|b| {
         *b.borrow_mut() = Bridge {
             page: Page::PowerStore,
@@ -74,10 +83,8 @@ fn mount_store(snapshot: &Snapshot) -> Tree {
         }
     });
     let mut tree = Tree::new(RecordingRuntime::default());
-    tree.mount_view(View::component::<Shell>(AppWindow(HostHandle::new(
-        TestHost,
-    ))))
-    .unwrap();
+    tree.mount_view(View::component::<Shell>(AppWindow(HostHandle::new(host))))
+        .unwrap();
     super::show_page(Page::PowerStore);
     tree.dispatch_components(16).unwrap();
     tree
@@ -222,6 +229,252 @@ fn power_store_keeps_installed_controls_during_refresh_and_drawer_navigation() {
                 Some(filter)
             );
         }
+        tree.shutdown();
+        BRIDGE.with(|bridge| *bridge.borrow_mut() = Bridge::default());
+    }
+}
+
+#[test]
+fn manager_setup_names_dependencies_and_keeps_store_handoff_separate() {
+    use PropertyId::{AutomationName, ContentDialogPrimaryButtonText, TextBlockText};
+    use powerkit_app::controller::power_store::{
+        Confirmation, ManagerPresence, ManagerProbe, ManagerSetup, ManagerSetupState,
+        ManagerStatus, ProbeView,
+    };
+    use powerkit_core::power_store::ManagerKind;
+
+    for lang in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+        let labels = lang.store_setup();
+        let mut snapshot = Snapshot {
+            ui_language: lang,
+            ..Default::default()
+        };
+        let npm = ManagerSetup {
+            manager: ManagerKind::Npm,
+            kind: OperationKind::Install,
+        };
+        let winget = ManagerSetup {
+            manager: ManagerKind::WinGet,
+            kind: OperationKind::Update,
+        };
+        let confirm = |id, plan: ManagerSetup| Confirmation {
+            id,
+            targets: vec![plan.operation()],
+            kind: plan.kind,
+            retry: false,
+            setup: Some(plan),
+        };
+        let store = &mut snapshot.power_store;
+        store.status = Status::Ready;
+        store.drawer = DrawerView::Settings;
+        store.managers = vec![
+            ManagerStatus {
+                kind: npm.manager,
+                presence: ManagerPresence::Missing,
+            },
+            ManagerStatus {
+                kind: winget.manager,
+                presence: ManagerPresence::Available,
+            },
+        ];
+        store
+            .manager_setups
+            .insert(npm.manager, ManagerSetupState::Ready(npm));
+        let mut tree = mount_store(&snapshot);
+        set_size(&mut tree, 640., 480.);
+        let install = format!("{} · npm", labels.install);
+        let button = find(&tree, AutomationName, &install).unwrap();
+        assert!(tree.event_revision(button, EventId::ButtonClick).is_some());
+        let toggle = find(&tree, AutomationName, "npm").unwrap();
+        snapshot.power_store.confirmation = Some(confirm(1, npm));
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, ContentDialogPrimaryButtonText, labels.install).is_some());
+        assert!(find(&tree, TextBlockText, "WinGet · OpenJS.NodeJS.LTS").is_some());
+        assert!(find(&tree, TextBlockText, labels.admin).is_some());
+        snapshot.power_store.confirmation = None;
+        snapshot
+            .power_store
+            .manager_setups
+            .insert(npm.manager, ManagerSetupState::Busy);
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, AutomationName, &install).is_none());
+        assert_eq!(find(&tree, AutomationName, "npm"), Some(toggle));
+        snapshot.power_store.drawer = DrawerView::Manager(npm.manager);
+        snapshot
+            .power_store
+            .manager_setups
+            .insert(npm.manager, ManagerSetupState::NeedsWinGet);
+        snapshot
+            .power_store
+            .manager_probes
+            .insert(npm.manager, ProbeView::Done(ManagerProbe::default()));
+        snapshot.power_store.managers[1].presence = ManagerPresence::TooOld;
+        snapshot
+            .power_store
+            .manager_setups
+            .insert(winget.manager, ManagerSetupState::Ready(winget));
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, TextBlockText, labels.needs_winget).is_some());
+        assert!(find(&tree, AutomationName, labels.recheck).is_some());
+        assert!(find(&tree, AutomationName, &install).is_none());
+        snapshot.power_store.drawer = DrawerView::Manager(winget.manager);
+        snapshot.power_store.confirmation = Some(confirm(2, winget));
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, ContentDialogPrimaryButtonText, labels.open_store).is_some());
+        assert!(find(&tree, TextBlockText, labels.admin).is_none());
+        snapshot.power_store.confirmation = None;
+        snapshot
+            .power_store
+            .manager_setups
+            .insert(winget.manager, ManagerSetupState::WaitingForStore);
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, TextBlockText, labels.waiting_for_store).is_some());
+        assert!(
+            find(
+                &tree,
+                AutomationName,
+                &format!("{} · WinGet", labels.recheck)
+            )
+            .is_some()
+        );
+        tree.shutdown();
+        BRIDGE.with(|bridge| *bridge.borrow_mut() = Bridge::default());
+    }
+}
+
+#[test]
+fn shared_catalogue_row_switches_install_target_without_replacing_the_list() {
+    use PropertyId::{
+        AutomationName, ButtonIsEnabled, ComboBoxIsEnabled, ComboBoxItemsSource,
+        ComboBoxSelectedIndex,
+    };
+    use powerkit_app::controller::power_store::RowOperation;
+    use powerkit_core::power_store::{ManagerKind::*, PackageKey};
+    let send = |tree: &mut Tree, node, event, payload| {
+        let revision = tree.event_revision(node, event).unwrap();
+        tree.queue_event(QueuedEvent::new(node, event, revision, payload));
+        tree.dispatch_events().unwrap();
+        tree.dispatch_components(16).unwrap();
+    };
+    for language in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+        let mut snapshot = Snapshot {
+            ui_language: language,
+            ..Default::default()
+        };
+        let t = language.strings();
+        let mut row = super::store_page::tests::row("@tools/cli", false);
+        row.key = PackageKey::new(Npm, "npm", &row.name);
+        row.install_managers = vec![Npm, Pnpm, Bun];
+        row.available = "2.0".into();
+        let store = &mut snapshot.power_store;
+        store.status = Status::Ready;
+        store.discover_open = true;
+        store.drawer = DrawerView::Discover;
+        store.discover_status = Status::Ready;
+        store.discover_count = 1;
+        store.discover_packages = vec![row.clone()].into();
+        let host = TestHost::default();
+        let mut tree = mount_store_with_host(&snapshot, host.clone());
+        set_size(&mut tree, 640.0, 540.0);
+        let list = nodes(&tree)
+            .find(|&node| tree.runtime().source_revision(node).is_some())
+            .unwrap();
+        let revision = tree.runtime().source_revision(list);
+        tree.runtime_mut()
+            .queue_realize(list, RealizedContainer(1), 0);
+        tree.process_realizations().unwrap();
+        let label = format!("{} · {}", language.catalogue().install_manager, row.name);
+        let picker = find(&tree, AutomationName, &label).unwrap();
+        let combo = tree.runtime().node(picker).unwrap();
+        assert_eq!(
+            combo.property(ComboBoxIsEnabled),
+            Some(&PropertyValue::Bool(true))
+        );
+        assert_eq!(
+            combo.property(ComboBoxSelectedIndex),
+            Some(&PropertyValue::SelectionIndex(Some(0)))
+        );
+        assert_eq!(
+            combo.property(ComboBoxItemsSource),
+            Some(&PropertyValue::StrList(std::rc::Rc::new(vec![
+                "npm".into(),
+                "pnpm".into(),
+                "Bun".into()
+            ])))
+        );
+        let installed = find(
+            &tree,
+            AutomationName,
+            &format!("{} · {} · npm", t.power_store_manager_installed, row.name),
+        )
+        .unwrap();
+        assert_eq!(
+            tree.runtime()
+                .node(installed)
+                .unwrap()
+                .property(ButtonIsEnabled),
+            Some(&PropertyValue::Bool(false))
+        );
+
+        send(
+            &mut tree,
+            picker,
+            EventId::ComboBoxSelectionChanged,
+            EventPayload::SelectionIndex(Some(2)),
+        );
+        assert_eq!(
+            host.0.borrow_mut().pop(),
+            Some(Action::SetInstallManager(row.key.clone(), Bun))
+        );
+        row.key = PackageKey::new(Bun, "bun", &row.name);
+        row.installed = false;
+        row.installable = true;
+        snapshot.power_store.discover_packages = vec![row.clone()].into();
+        refresh(&mut tree, &snapshot);
+        assert_eq!(tree.runtime().source_revision(list), revision);
+        assert_eq!(find(&tree, AutomationName, &label), Some(picker));
+        assert_eq!(
+            tree.runtime()
+                .node(picker)
+                .unwrap()
+                .property(ComboBoxSelectedIndex),
+            Some(&PropertyValue::SelectionIndex(Some(2)))
+        );
+        let install = find(
+            &tree,
+            AutomationName,
+            &format!("{} · {} · Bun", t.power_store_install, row.name),
+        )
+        .unwrap();
+        send(&mut tree, install, EventId::ButtonClick, EventPayload::Unit);
+        assert_eq!(
+            host.0.borrow_mut().pop(),
+            Some(Action::Queue(
+                OperationKind::Install,
+                row.key.clone(),
+                row.name.clone()
+            ))
+        );
+
+        row.operation = Some(RowOperation::Pending {
+            id: 73,
+            kind: OperationKind::Install,
+        });
+        snapshot.power_store.discover_packages = vec![row.clone()].into();
+        refresh(&mut tree, &snapshot);
+        assert_eq!(
+            tree.runtime()
+                .node(picker)
+                .unwrap()
+                .property(ComboBoxIsEnabled),
+            Some(&PropertyValue::Bool(false))
+        );
+        row.operation = None;
+        row.install_managers = vec![Bun];
+        snapshot.power_store.discover_packages = vec![row].into();
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, AutomationName, &label).is_none());
+        assert_eq!(tree.runtime().source_revision(list), revision);
         tree.shutdown();
         BRIDGE.with(|bridge| *bridge.borrow_mut() = Bridge::default());
     }

@@ -431,10 +431,14 @@ fn run_step(hwnd: HWND, step: Step) -> io::Result<()> {
         Step::Commit(edit) => apply_edit(hwnd, edit),
         Step::Ask(ask) => answer(hwnd, ask),
         Step::Open(destination) => {
-            open_shell_uri(match destination {
+            let opened = open_shell_uri(match destination {
+                Destination::AppInstaller => "ms-windows-store://pdp/?ProductId=9NBLGGH4NNS1",
                 Destination::StoreUpdates => "ms-windows-store://downloadsandupdates",
                 Destination::SystemColors => "ms-settings:colors",
             });
+            if destination == Destination::AppInstaller && !opened {
+                with_state_mut(|s| s.app.power_store.app_installer_open_failed());
+            }
             Ok(())
         }
         Step::CommitDraft(edit) => {
@@ -706,11 +710,13 @@ fn tray_balloon(hwnd: HWND, title: &str, body: &str, kind: Balloon) {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
-fn open_shell_uri(uri: &str) {
+fn open_shell_uri(uri: &str) -> bool {
     let operation = wide("open");
     let target = wide(uri);
-    // SAFETY: NUL-terminated verb and URI; no window is required for default browser/settings.
-    unsafe {
+    // SAFETY: Called on the shell UI thread. Both NUL-terminated strings live until
+    // ShellExecute returns. No owner window is required. Its result is a status,
+    // never a handle for the caller to close.
+    let result = unsafe {
         ShellExecuteW(
             null_mut(),
             operation.as_ptr(),
@@ -718,8 +724,9 @@ fn open_shell_uri(uri: &str) {
             null(),
             null(),
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    result as isize > 32
 }
 fn apply_tray_preference(hwnd: HWND) -> io::Result<()> {
     let show = with_state(|s| s.app.prefs.show_tray);

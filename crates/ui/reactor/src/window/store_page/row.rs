@@ -207,7 +207,7 @@ impl Shell {
         let source_name = if package.store_managed {
             t.power_store_source_store
         } else {
-            package.key.source.as_str()
+            source_caption(&package.key.source)
         };
         let source_text: View = match scope_caption {
             Some(scope_label) => StackPanel::new()

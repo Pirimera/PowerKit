@@ -492,6 +492,36 @@ impl Shell {
         context: &ViewContext<Self>,
         confirm: &powerkit_app::controller::power_store::Confirmation,
     ) -> View {
+        let (title, primary, lines) = match confirm.setup {
+            Some(setup) => self.manager_setup_review(setup),
+            None => self.package_review(confirm),
+        };
+        let id = confirm.id;
+        ContentDialog::new()
+            .is_open(true)
+            .title(title)
+            .primary_button_text(primary)
+            .close_button_text(self.t().power_store_cancel)
+            .is_primary_button_enabled(confirm.setup.is_some() || !confirm.targets.is_empty())
+            .on_closed(context.callback(move |result| {
+                Message::PowerStore(if result == ContentDialogResult::Primary {
+                    Action::Confirm(id)
+                } else {
+                    Action::CancelConfirmation
+                })
+            }))
+            .content(
+                ScrollViewer::new()
+                    .max_height(230.0)
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .content(settings_ui::stack(lines, 6.0)),
+            )
+    }
+
+    fn package_review(
+        &self,
+        confirm: &powerkit_app::controller::power_store::Confirmation,
+    ) -> (String, &'static str, Vec<View>) {
         let t = self.t();
         let labels = self.snapshot.ui_language.store_drawer();
         let mut lines = Vec::new();
@@ -506,7 +536,7 @@ impl Shell {
             lines.push(settings_ui::caption(&format!(
                 "{} · {} · {}",
                 power_store_operation_name(t, target.kind),
-                target.key.source,
+                source_caption(&target.key.source),
                 target.key.id
             )));
             if let Some(installed) = &target.installed {
@@ -516,6 +546,12 @@ impl Shell {
                     description.push_str(t.power_store_scope_label(scope));
                 }
                 lines.push(settings_ui::caption(&description));
+            }
+            if let Some(program) = &target.program {
+                lines.push(settings_ui::caption(&format!(
+                    "{} · {}",
+                    t.power_store_manager_program, program.executable
+                )));
             }
             if confirm.retry {
                 let opt = &target.options;
@@ -558,7 +594,6 @@ impl Shell {
                 }
             }
         }
-        let id = confirm.id;
         let title = if confirm.retry {
             t.power_store_confirm_retry
         } else if confirm.targets.len() == 1 {
@@ -566,33 +601,17 @@ impl Shell {
         } else {
             t.power_store_confirm_remove
         };
-        ContentDialog::new()
-            .is_open(true)
-            .title(if confirm.targets.len() > 1 {
-                format!("{} ({})", title, confirm.targets.len())
-            } else {
-                title.to_owned()
-            })
-            .primary_button_text(if confirm.kind == OperationKind::Uninstall {
-                t.power_store_uninstall
-            } else {
-                labels.retry
-            })
-            .close_button_text(t.power_store_cancel)
-            .is_primary_button_enabled(!confirm.targets.is_empty())
-            .on_closed(context.callback(move |result| {
-                Message::PowerStore(if result == ContentDialogResult::Primary {
-                    Action::Confirm(id)
-                } else {
-                    Action::CancelConfirmation
-                })
-            }))
-            .content(
-                ScrollViewer::new()
-                    .max_height(230.0)
-                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                    .content(settings_ui::stack(lines, 6.0)),
-            )
+        let title = if confirm.targets.len() > 1 {
+            format!("{} ({})", title, confirm.targets.len())
+        } else {
+            title.to_owned()
+        };
+        let primary = if confirm.kind == OperationKind::Uninstall {
+            t.power_store_uninstall
+        } else {
+            labels.retry
+        };
+        (title, primary, lines)
     }
 
     fn power_store_error_card(&self, context: &ViewContext<Self>) -> Option<View> {
@@ -1070,6 +1089,15 @@ pub(super) fn package_logo_tile(name: &str, icon: Option<&Arc<[u8]>>, tile_size:
     }
 }
 
+/// Preserve the source ID for matching, including when its display name differs.
+pub(super) fn source_caption(source: &str) -> &str {
+    if source.eq_ignore_ascii_case("bun") {
+        "Bun"
+    } else {
+        source
+    }
+}
+
 /// Maps a source filter string to its package manager logo or a Fluent glyph.
 fn source_badge_icon(source: &str, size: f64) -> View {
     match source.to_ascii_lowercase().as_str() {
@@ -1078,6 +1106,8 @@ fn source_badge_icon(source: &str, size: f64) -> View {
         "scoop" => manager_icon(ManagerKind::Scoop, size),
         "chocolatey" => manager_icon(ManagerKind::Chocolatey, size),
         "npm" => manager_icon(ManagerKind::Npm, size),
+        "pnpm" => manager_icon(ManagerKind::Pnpm, size),
+        "bun" => manager_icon(ManagerKind::Bun, size),
         "pip" => manager_icon(ManagerKind::Pip, size),
         "cargo" => manager_icon(ManagerKind::Cargo, size),
         "dotnet" => manager_icon(ManagerKind::DotnetTool, size),
@@ -1195,7 +1225,9 @@ fn error_summary(error: &str) -> String {
 pub(super) fn notice_is_error(notice: &Notice) -> bool {
     matches!(
         notice,
-        Notice::HistoryReadFailed
+        Notice::ManagerNotDetected(_)
+            | Notice::AppInstallerOpenFailed
+            | Notice::HistoryReadFailed
             | Notice::HistoryWriteFailed
             | Notice::CacheWriteFailed
             | Notice::ExportFailed(_)
@@ -1211,6 +1243,14 @@ pub(super) fn notice_is_error(notice: &Notice) -> bool {
 
 pub(super) fn power_store_notice(t: &powerkit_core::locale::Strings, notice: &Notice) -> String {
     match notice {
+        Notice::ManagerNotDetected(kind) => {
+            format!(
+                "{} · {}",
+                super::store_drawer::manager_name(*kind),
+                t.power_store_manager_not_detected
+            )
+        }
+        Notice::AppInstallerOpenFailed => t.power_store_app_installer_open_failed.to_string(),
         Notice::HistoryReadFailed => t.power_store_history_read_failed.to_string(),
         Notice::HistoryWriteFailed => t.power_store_history_write_failed.to_string(),
         Notice::CacheWriteFailed => t.power_store_cache_write_failed.to_string(),
@@ -1315,6 +1355,7 @@ pub(super) mod tests {
     pub(in super::super) fn row(id: &str, update: bool) -> PackageRow {
         PackageRow {
             key: PackageKey::new(ManagerKind::WinGet, "winget", id),
+            install_managers: Vec::new(),
             operation: None,
             name: id.into(),
             version: "1.0".into(),

@@ -23,6 +23,7 @@ pub const WORKER_FLAG: &str = "--power-store-worker";
 pub const WORKER_EXE: &str = "powerkit-winget-worker.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const VERB_READY: &str = "ready";
 const VERB_INSTALLED: &str = "installed";
 const VERB_SEARCH: &str = "search";
 const VERB_DETAILS: &str = "details";
@@ -35,6 +36,11 @@ const LINE_ERROR: &str = "ERR";
 const KIND_UNAVAILABLE: &str = "unavailable";
 const KIND_OPERATION: &str = "operation";
 const KIND_CANCELLED: &str = "cancelled";
+
+/// Checks COM activation in the worker without enumerating any packages.
+pub(super) fn app_installer_ready() -> bool {
+    request(&[VERB_READY], None).is_ok()
+}
 
 pub fn list_installed() -> Result<Vec<PackageSummary>, ManagerError> {
     request(&[VERB_INSTALLED], None).map(|response| response.packages)
@@ -144,6 +150,8 @@ fn operation_from_args(kind: OperationKind, args: &[&str]) -> QueuedOperation {
     let arg = |index: usize| args.get(index).copied().unwrap_or_default();
     let option = |index: usize| Some(arg(index).to_string()).filter(|value| !value.is_empty());
     QueuedOperation {
+        setup: None,
+        program: None,
         kind,
         key: PackageKey::new(ManagerKind::WinGet, arg(1), arg(0)),
         name: arg(0).to_string(),
@@ -278,6 +286,7 @@ fn execute(verb: &str, args: &[&str]) -> Result<Response, ManagerError> {
         })
     };
     match verb {
+        VERB_READY => Ok(Response::default()),
         VERB_INSTALLED => packages(source.list_installed()?),
         VERB_SEARCH => {
             let catalog = Some(arg(1)).filter(|s| !s.is_empty());
@@ -461,6 +470,8 @@ mod tests {
     #[test]
     fn operation_options_survive_the_command_line() {
         let operation = QueuedOperation {
+            setup: None,
+            program: None,
             kind: OperationKind::Update,
             installed: Some(InstalledTarget {
                 version: "1.0".into(),

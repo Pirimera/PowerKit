@@ -15,6 +15,8 @@ Copied unmodified from UniGetUI, <https://github.com/Devolutions/UniGetUI>, comm
 | `scoop.png` | `scoop_color.png` | Scoop |
 | `chocolatey.png` | `choco_color.png` | Chocolatey |
 | `npm.png` | not in UniGetUI; the npm organization avatar, <https://github.com/npm> (`https://avatars.githubusercontent.com/u/6078720`) | npm |
+| `pnpm.png` | [Official pnpm logos](https://pnpm.io/logos), [standard PNG without text](https://pnpm.io/docs-assets/12.x/img/logos/pnpm-standard-no-text.png), unmodified | pnpm |
+| `bun.png` | [Official Bun press kit](https://bun.com/press-kit), `logo@2x.png` from [presskit.zip](https://bun.com/presskit.zip), unmodified | Bun |
 | `pip.png` | `pip_color.png` | pip |
 | `cargo.png` | `cargo_color.png` | Cargo |
 | `dotnet.png` | `dotnet_color.png` | .NET Tool |
@@ -50,6 +52,6 @@ SOFTWARE.
 ```
 
 The MIT License covers UniGetUI's copies only. The logos themselves remain marks of
-their projects (Microsoft, Scoop, Chocolatey Software, npm, the Python Software
+their projects (Microsoft, Scoop, Chocolatey Software, npm, pnpm, Bun, the Python Software
 Foundation, the Rust Foundation, the .NET Foundation and Microsoft vcpkg). PowerKit
 uses them only to identify the matching package manager.

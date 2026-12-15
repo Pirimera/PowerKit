@@ -1,7 +1,10 @@
 //! The PowerStore catalogue and its inspector share one overlay. The installed
 //! table and the catalogue's results each keep their own mounted scroll viewer.
 use super::super::settings_ui;
-use super::store_page::{list_error_text, package_logo_tile, power_store_row_label, selection_box};
+use super::store_drawer::manager_name;
+use super::store_page::{
+    list_error_text, package_logo_tile, power_store_row_label, selection_box, source_caption,
+};
 use super::view_helpers::{drawer_frame, drawer_scrim, fill_item_width, icon_label, sized_icon};
 use super::{Message, Page, Shell};
 use powerkit_app::controller::power_store::{
@@ -100,13 +103,53 @@ fn sources(store: &Snapshot) -> Vec<&'static str> {
     ids
 }
 
+fn searches_public_registry(store: &Snapshot, source: Option<&str>) -> bool {
+    // The user can submit All sources before the initial manager scan finishes.
+    [ManagerKind::Pnpm, ManagerKind::Bun]
+        .into_iter()
+        .any(|kind| {
+            source.is_none_or(|id| id == kind.as_str())
+                && store.manager_settings.get(&kind).is_none_or(|s| s.enabled)
+                && (store.managers.is_empty()
+                    || store.managers.iter().any(|status| {
+                        status.kind == kind && status.presence == ManagerPresence::Available
+                    }))
+        })
+}
+
+/// The privacy note describes the next submission. The result count and query
+/// describe the last one. Keep both in the existing single-line summary.
+fn catalogue_summary_text(
+    store: &Snapshot,
+    draft_source: Option<&str>,
+    language: UiLanguage,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if searches_public_registry(store, draft_source) {
+        parts.push(language.catalogue().public_registry.to_string());
+    }
+    if matches!(store.discover_status, Status::Ready) {
+        parts.push(language.catalogue_count(store.discover_packages.len(), store.discover_count));
+    }
+    if !store.discover_query.is_empty() {
+        let source = store
+            .discover_source
+            .as_deref()
+            .map(source_caption)
+            .unwrap_or(language.strings().power_store_all_sources);
+        parts.push(format!("{source} · “{}”", store.discover_query));
+    }
+    parts.join(" · ")
+}
+
 /// Manager identity comes from the job that failed. Do not interpret
 /// diagnostic text as a source name.
 pub(super) fn issue_sources(managers: impl IntoIterator<Item = ManagerKind>) -> String {
     let mut ids = Vec::new();
     for manager in managers {
-        if !ids.contains(&manager.as_str()) {
-            ids.push(manager.as_str());
+        let caption = source_caption(manager.as_str());
+        if !ids.contains(&caption) {
+            ids.push(caption);
         }
     }
     ids.join(", ")
@@ -376,22 +419,55 @@ fn panel_button(hint: &str) -> Button {
         .automation_name(hint)
 }
 
+/// The selected package key always belongs to the manager displayed in the
+/// picker. Do not derive an action from positions in a later search result.
+fn install_manager_picker(
+    sender: &LocalSender<Message>,
+    row: &PackageRow,
+    label: &'static str,
+    active: bool,
+) -> ComboBox {
+    let choices = row.install_managers.clone();
+    let key = row.key.clone();
+    let enabled = active && row.operation.is_none();
+    let selected = choices.iter().position(|&kind| kind == key.manager);
+    ComboBox::new()
+        .grid_column(1)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Center)
+        .automation_name(format!("{label} · {}", row.name))
+        .is_enabled(enabled)
+        .items_source(choices.iter().copied().map(manager_name))
+        .selected_index(selected)
+        .on_selection_changed(sender.callback(move |index: Option<usize>| {
+            match index.and_then(|i| choices.get(i).copied()) {
+                Some(manager) if enabled && manager != key.manager => {
+                    Message::PowerStore(Action::SetInstallManager(key.clone(), manager))
+                }
+                _ => Message::Noop,
+            }
+        }))
+}
+
 fn catalogue_card(
-    t: &Strings,
+    language: UiLanguage,
     sender: &LocalSender<Message>,
     row: &PackageRow,
     description: &str,
     focus: Option<&ElementRef<Button>>,
     active: bool,
 ) -> View {
+    let t = language.strings();
+    let multiple = row.install_managers.len() > 1;
+    let manager = source_caption(&row.key.source);
     let source = if row.available.is_empty() {
-        row.key.source.clone()
+        manager.to_owned()
     } else {
-        format!("{} · {}", row.key.source, row.available)
+        format!("{manager} · {}", row.available)
     };
     let check_key = row.key.clone();
     let check = selection_box(
-        &format!("{} · {}", row.name, row.key.source),
+        &format!("{} · {manager}", row.name),
         row.selected,
         active && row.installable && row.operation.is_none(),
         sender.callback(move |value| {
@@ -446,17 +522,22 @@ fn catalogue_card(
             "{} · {} · {}",
             t.power_store_details, row.name, row.key.id
         ));
+    let install = if row.installed {
+        t.power_store_manager_installed
+    } else {
+        t.power_store_install
+    };
     let action = match row.operation {
         None => Button::new()
             .min_width(82.0)
-            .automation_name(format!("{} · {}", t.power_store_install, row.name))
-            .is_enabled(active && row.installable)
+            .automation_name(format!("{install} · {} · {manager}", row.name))
+            .is_enabled(active && row.installable && !row.installed)
             .on_click(sender.message(Message::PowerStore(Action::Queue(
                 OperationKind::Install,
                 row.key.clone(),
                 row.name.clone(),
             ))))
-            .content(t.power_store_install),
+            .content(install),
         Some(operation) => {
             let (caption, hint, command, enabled) = match operation {
                 RowOperation::Pending { id, .. } => (
@@ -491,6 +572,41 @@ fn catalogue_card(
             ))
         }
     };
+    // Keep the full package name column on narrow panels. Only a result with
+    // multiple providers needs an extra line for choosing the install target.
+    let action = StackPanel::new()
+        .grid_column(2)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((action,));
+    let card = if multiple {
+        let label = language.catalogue().install_manager;
+        let controls = Grid::new()
+            .grid_row(1)
+            .grid_column(1)
+            .columns([GridLength::STAR, GridLength::Pixel(108.0), GridLength::Auto])
+            .column_spacing(8.0)
+            .children((
+                TextBlock::new()
+                    .margin(Thickness::new(10.0, 0.0, 0.0, 0.0))
+                    .text(label)
+                    .font_size(13.0)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .vertical_alignment(VerticalAlignment::Center),
+                install_manager_picker(sender, row, label, active),
+                action,
+            ));
+        Grid::new()
+            .columns([GridLength::Pixel(32.0), GridLength::STAR])
+            .rows([GridLength::Auto, GridLength::Auto])
+            .column_spacing(4.0)
+            .row_spacing(4.0)
+            .children((check, details, controls))
+    } else {
+        Grid::new()
+            .columns([GridLength::Pixel(32.0), GridLength::STAR, GridLength::Auto])
+            .column_spacing(4.0)
+            .children((check, details, action))
+    };
     fill_item_width(
         Border::new()
             .background(ThemeBrush::CardBackground)
@@ -499,19 +615,7 @@ fn catalogue_card(
             .corner_radius(CornerRadius::uniform(8.0))
             .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
             .padding(Thickness::new(12.0, 6.0, 14.0, 6.0))
-            .content(
-                Grid::new()
-                    .columns([GridLength::Pixel(32.0), GridLength::STAR, GridLength::Auto])
-                    .column_spacing(4.0)
-                    .children((
-                        check,
-                        details,
-                        StackPanel::new()
-                            .grid_column(2)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .children((action,)),
-                    )),
-            ),
+            .content(card),
     )
 }
 
@@ -554,7 +658,7 @@ impl Shell {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .automation_name(t.power_store_source)
                     .is_enabled(active)
-                    .items_source(choices.clone())
+                    .items_source(choices.iter().map(|id| source_caption(id)))
                     .selected_index(selected)
                     .on_selection_changed(context.callback(move |index| match index {
                         Some(0) => Message::Catalogue(CatalogueMessage::Source(None)),
@@ -630,18 +734,7 @@ impl Shell {
             store.discover_status,
             Status::Failed(_) | Status::Unavailable(_)
         );
-        let mut summary = String::new();
-        if matches!(store.discover_status, Status::Ready) {
-            summary = language.catalogue_count(store.discover_packages.len(), store.discover_count);
-            summary.push_str(" · ");
-        }
-        if !store.discover_query.is_empty() {
-            let source = store
-                .discover_source
-                .as_deref()
-                .unwrap_or(t.power_store_all_sources);
-            summary.push_str(&format!("{} · “{}”", source, store.discover_query));
-        }
+        let summary = catalogue_summary_text(store, self.catalogue.source.as_deref(), language);
         let mut labels = vec![KeyedView::new(
             "summary",
             TextBlock::new()
@@ -691,7 +784,8 @@ impl Shell {
     fn catalogue_results(&self, context: &ViewContext<Self>, active: bool) -> View {
         let store = &self.snapshot.power_store;
         let t = self.t();
-        let strings = self.snapshot.ui_language.catalogue();
+        let language = self.snapshot.ui_language;
+        let strings = language.catalogue();
         let message = match &store.discover_status {
             Status::Idle => strings.lead,
             Status::Loading => strings.searching,
@@ -709,6 +803,11 @@ impl Shell {
                     .discover_packages
                     .iter()
                     .map(|row| {
+                        // A change of installer updates this card in place,
+                        // without resetting the entire virtual collection.
+                        if !row.install_managers.is_empty() {
+                            return format!("js|{}", row.key.id);
+                        }
                         format!(
                             "{}|{}|{}",
                             row.key.manager.as_str(),
@@ -719,6 +818,12 @@ impl Shell {
                     .collect();
                 let mut hasher = DefaultHasher::new();
                 keys.hash(&mut hasher);
+                for row in store.discover_packages.iter() {
+                    if !row.install_managers.is_empty() {
+                        row.key.manager.hash(&mut hasher);
+                        row.install_managers.hash(&mut hasher);
+                    }
+                }
                 let rows = Rc::clone(&store.discover_packages);
                 let descriptions = store.discover_descriptions.clone();
                 let last_key = self.catalogue.last_key.clone();
@@ -735,7 +840,7 @@ impl Shell {
                             .map(String::as_str)
                             .unwrap_or(&row.key.id);
                         let focus = (last_key.as_ref() == Some(&row.key)).then_some(&result);
-                        catalogue_card(t, &sender, row, description, focus, active)
+                        catalogue_card(language, &sender, row, description, focus, active)
                     },
                 );
                 return ScrollViewer::new()
@@ -814,6 +919,9 @@ mod tests {
         store.managers = vec![
             available(ManagerKind::WinGet),
             available(ManagerKind::Pip),
+            available(ManagerKind::Npm),
+            available(ManagerKind::Pnpm),
+            available(ManagerKind::Bun),
             ManagerStatus {
                 kind: ManagerKind::Chocolatey,
                 presence: ManagerPresence::TooOld,
@@ -827,9 +935,55 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(sources(&store), ["winget", "msstore", "pip"]);
+        assert_eq!(
+            sources(&store),
+            ["winget", "msstore", "pip", "npm", "pnpm", "bun"]
+        );
+        assert!(searches_public_registry(&store, None));
+        assert!(searches_public_registry(&store, Some("pnpm")));
+        assert!(searches_public_registry(&store, Some("bun")));
+        assert!(!searches_public_registry(&store, Some("npm")));
         store.managers[0].presence = ManagerPresence::Missing;
-        assert_eq!(sources(&store), ["pip"]);
+        store.manager_settings.insert(
+            ManagerKind::Pnpm,
+            ManagerSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sources(&store), ["pip", "npm", "bun"]);
+        assert!(!searches_public_registry(&store, Some("pnpm")));
+        store.managers.retain(|m| m.kind != ManagerKind::Bun);
+        assert!(!searches_public_registry(&store, None));
+    }
+
+    #[test]
+    fn public_registry_note_tracks_the_draft_even_while_previous_results_are_visible() {
+        assert!(searches_public_registry(&Snapshot::default(), None));
+        let store = Snapshot {
+            managers: ManagerKind::JS
+                .into_iter()
+                .map(|kind| ManagerStatus {
+                    kind,
+                    presence: ManagerPresence::Available,
+                })
+                .collect(),
+            discover_source: Some("npm".into()),
+            discover_status: Status::Ready,
+            discover_query: "previous".into(),
+            ..Default::default()
+        };
+        for language in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+            let note = language.catalogue().public_registry;
+            for source in [Some("pnpm"), Some("bun"), None] {
+                let label = catalogue_summary_text(&store, source, language);
+                assert!(label.starts_with(note));
+                assert!(label.contains("npm · “previous”"));
+                assert!(label.contains(&language.catalogue_count(0, 0)));
+                assert!(!label.contains(['\n', '\r']));
+            }
+            assert!(!catalogue_summary_text(&store, Some("npm"), language).contains(note));
+        }
     }
 
     #[test]

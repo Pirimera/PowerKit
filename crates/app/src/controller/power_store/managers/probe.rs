@@ -2,7 +2,9 @@
 //! and, for a manager that is switched on, which version it reports.
 //!
 //! [`probe`] may start the program, so it runs on a worker thread.
-use super::{Cx, cargo_mgr, chocolatey, dotnet_tool, npm, pip, powershell_mgr, scoop, vcpkg};
+use super::{
+    Cx, cargo_mgr, chocolatey, dotnet_tool, global_js, npm, pip, powershell_mgr, scoop, vcpkg,
+};
 use crate::controller::power_store::ManagerProbe;
 use powerkit_core::power_store::ManagerKind;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,12 @@ const MAX_VERSION_CHARS: usize = 48;
 
 /// A switched-off manager is located but never started, like everywhere else in PowerStore.
 pub fn probe(cx: &Cx, kind: ManagerKind) -> ManagerProbe {
-    let Some((program, prefix)) = locate(cx, kind) else {
+    let invocation = if kind == ManagerKind::Pip && cx.is_enabled(kind) {
+        pip::pip_invocation(cx)
+    } else {
+        locate(cx, kind)
+    };
+    let Some((program, prefix)) = invocation else {
         return ManagerProbe::default();
     };
     let version = cx
@@ -27,12 +34,13 @@ pub fn probe(cx: &Cx, kind: ManagerKind) -> ManagerProbe {
 
 /// The program plus the arguments that must precede the version request (pip may run
 /// as `python -m pip`).
-fn locate(cx: &Cx, kind: ManagerKind) -> Option<(PathBuf, Vec<String>)> {
+pub(super) fn locate(cx: &Cx, kind: ManagerKind) -> Option<(PathBuf, Vec<String>)> {
     let program = match kind {
         ManagerKind::WinGet => cx.locate_program(kind, || cx.find("winget")),
         ManagerKind::Scoop => scoop::locate(cx),
         ManagerKind::Chocolatey => chocolatey::locate(cx),
         ManagerKind::Npm => npm::locate(cx),
+        ManagerKind::Pnpm | ManagerKind::Bun => global_js::locate(cx, kind),
         ManagerKind::Pip => return pip::locate_pip(cx),
         ManagerKind::Cargo => cargo_mgr::locate(cx),
         ManagerKind::DotnetTool => dotnet_tool::locate(cx),

@@ -9,6 +9,7 @@ pub struct Confirmation {
     pub kind: OperationKind,
     pub targets: Vec<QueuedOperation>,
     pub retry: bool,
+    pub setup: Option<ManagerSetup>,
 }
 
 pub(super) struct PendingConfirmation {
@@ -20,7 +21,7 @@ pub(super) struct PendingConfirmation {
 }
 
 pub(super) struct RetryLookup {
-    entry: HistoryEntry,
+    pub(super) entry: HistoryEntry,
     receiver: Receiver<Result<Option<PackageSummary>, CatalogError>>,
 }
 
@@ -40,10 +41,12 @@ impl Session {
         key: &PackageKey,
         prefs: &PowerStorePreferences,
     ) -> bool {
-        prefs
-            .managers
-            .get(&key.manager)
-            .is_none_or(|manager| manager.enabled)
+        !self.from_cache
+            && self.program_current(key.manager, prefs)
+            && prefs
+                .managers
+                .get(&key.manager)
+                .is_none_or(|manager| manager.enabled)
             && self
                 .managers
                 .iter()
@@ -166,7 +169,7 @@ impl Session {
         let targets = rows
             .iter()
             .filter(|pkg| self.eligible(OperationKind::Update, pkg, prefs))
-            .map(|pkg| operation(OperationKind::Update, pkg, prefs))
+            .map(|pkg| self.operation(OperationKind::Update, pkg, prefs))
             .collect();
         self.commit_targets(targets, prefs);
     }
@@ -191,7 +194,10 @@ impl Session {
     ) -> usize {
         let rows = self.visible_targets(kind, selected_only, prefs);
         let count = rows.len();
-        let targets = rows.iter().map(|pkg| operation(kind, pkg, prefs)).collect();
+        let targets = rows
+            .iter()
+            .map(|pkg| self.operation(kind, pkg, prefs))
+            .collect();
         if kind == OperationKind::Uninstall {
             self.preview(targets, selected_only, None, None);
         } else {
@@ -210,7 +216,7 @@ impl Session {
             self.notice = Some(Notice::OperationUnavailable);
             return;
         };
-        let target = operation(kind, row, prefs);
+        let target = self.operation(kind, row, prefs);
         if kind == OperationKind::Uninstall {
             self.preview(vec![target], false, None, None);
         } else {
@@ -241,6 +247,9 @@ impl Session {
 
     pub fn retry(&mut self, entry: HistoryEntry, prefs: &PowerStorePreferences) {
         self.reset_retry();
+        if self.retry_setup(&entry, prefs) {
+            return;
+        }
         if !self.retry_allowed(&entry) || !self.manager_available(&entry.key, prefs) {
             self.notice = Some(Notice::OperationUnavailable);
         } else if entry.kind == OperationKind::Install {
@@ -258,7 +267,7 @@ impl Session {
             });
         } else if let Some(row) = self.target(entry.kind, &entry.key, prefs) {
             self.preview(
-                vec![operation(entry.kind, row, prefs)],
+                vec![self.operation(entry.kind, row, prefs)],
                 false,
                 Some(entry),
                 None,
@@ -282,7 +291,7 @@ impl Session {
                     && self.eligible(OperationKind::Install, &row, prefs) =>
             {
                 self.preview(
-                    vec![operation(OperationKind::Install, &row, prefs)],
+                    vec![self.operation(OperationKind::Install, &row, prefs)],
                     false,
                     Some(lookup.entry),
                     Some(row),
@@ -311,7 +320,7 @@ impl Session {
             .collect()
     }
 
-    fn preview(
+    pub(super) fn preview(
         &mut self,
         targets: Vec<QueuedOperation>,
         selected_only: bool,
@@ -329,6 +338,7 @@ impl Session {
             preview: Confirmation {
                 id: self.confirmation_serial,
                 kind: first.kind,
+                setup: first.setup,
                 targets,
                 retry: retry_entry.is_some(),
             },
@@ -342,22 +352,34 @@ impl Session {
         self.confirmation = None;
     }
 
-    pub fn confirm(&mut self, id: u64, prefs: &PowerStorePreferences) {
+    /// Returns true only for a fresh, approved handoff to the Store.
+    pub fn confirm(&mut self, id: u64, prefs: &PowerStorePreferences) -> bool {
         let Some(pending) = self
             .confirmation
             .take_if(|pending| pending.preview.id == id)
         else {
-            return;
+            return false;
         };
+        if let Some(setup) = pending.preview.setup {
+            return self.confirm_manager_setup(setup, prefs);
+        }
         if pending
             .retry_entry
             .as_ref()
             .is_some_and(|entry| !self.retry_allowed(entry))
         {
             self.notice = Some(Notice::OperationUnavailable);
-            return;
+            return false;
         }
         let preview = pending.preview;
+        if preview
+            .targets
+            .iter()
+            .any(|op| op.program != self.program_for(op.key.manager, prefs))
+        {
+            self.notice = Some(Notice::OperationUnavailable);
+            return false;
+        }
         let selected = pending.selected_only.then(|| {
             self.visible_targets(preview.kind, true, prefs)
                 .into_iter()
@@ -382,7 +404,7 @@ impl Session {
                     self.target(preview.kind, &target.key, prefs)
                 }
             })
-            .map(|row| operation(preview.kind, row, prefs))
+            .map(|row| self.operation(preview.kind, row, prefs))
             .collect();
         if current != preview.targets || pending.versions != self.versions_for(&current) {
             self.preview(
@@ -394,6 +416,7 @@ impl Session {
         } else {
             self.commit_targets(current, prefs);
         }
+        false
     }
 
     pub(super) fn commit_targets(
@@ -402,7 +425,10 @@ impl Session {
         prefs: &PowerStorePreferences,
     ) {
         for target in targets {
-            if !self.is_removable(&target.key) || self.row_operation(&target.key).is_some() {
+            if (target.setup.is_none() && self.from_cache)
+                || !self.is_removable(&target.key)
+                || self.row_operation(&target.key).is_some()
+            {
                 continue;
             }
             if target.kind == OperationKind::Install {
@@ -414,39 +440,72 @@ impl Session {
         }
         self.kick_queue(prefs);
     }
-}
+    pub(super) fn program_current(&self, kind: ManagerKind, prefs: &PowerStorePreferences) -> bool {
+        kind == ManagerKind::WinGet
+            || self.programs.as_ref().is_none_or(|programs| {
+                programs.get(&kind).is_some_and(|program| {
+                    program.configured.as_ref()
+                        == prefs
+                            .managers
+                            .get(&kind)
+                            .and_then(|s| s.executable.as_ref())
+                })
+            })
+    }
 
-fn operation(
-    kind: OperationKind,
-    package: &PackageSummary,
-    prefs: &PowerStorePreferences,
-) -> QueuedOperation {
-    // Installer defaults may refer to a different installation, e.g. system
-    // scope while this package belongs to the current user.
-    let options = if kind == OperationKind::Uninstall {
-        InstallOptions {
-            scope: package.scope.clone(),
-            ..Default::default()
+    pub(super) fn program_for(
+        &self,
+        kind: ManagerKind,
+        prefs: &PowerStorePreferences,
+    ) -> Option<Arc<powerkit_core::power_store::ManagerProgram>> {
+        if let Some(programs) = &self.programs {
+            return programs.get(&kind).cloned();
         }
-    } else {
-        let mut options = prefs.operation_options_for(&package.key);
-        if kind == OperationKind::Update
-            && package.key.manager == ManagerKind::WinGet
-            && prefs
-                .options
-                .get(&package.key)
-                .and_then(|entry| entry.scope.as_ref())
-                .is_none()
-        {
-            options.scope = package.scope.clone();
+        // Catalogs that do not supply CLI identities must still invalidate
+        // approvals when a configured executable changes.
+        let path = prefs.managers.get(&kind)?.executable.as_ref()?;
+        Some(Arc::new(powerkit_core::power_store::ManagerProgram {
+            executable: path.clone(),
+            configured: Some(path.clone()),
+            environment: None,
+        }))
+    }
+
+    fn operation(
+        &self,
+        kind: OperationKind,
+        package: &PackageSummary,
+        prefs: &PowerStorePreferences,
+    ) -> QueuedOperation {
+        // Installer defaults may refer to a different installation, e.g. system
+        // scope while this package belongs to the current user.
+        let options = if kind == OperationKind::Uninstall {
+            InstallOptions {
+                scope: package.scope.clone(),
+                ..Default::default()
+            }
+        } else {
+            let mut options = prefs.operation_options_for(&package.key);
+            if kind == OperationKind::Update
+                && package.key.manager == ManagerKind::WinGet
+                && prefs
+                    .options
+                    .get(&package.key)
+                    .and_then(|entry| entry.scope.as_ref())
+                    .is_none()
+            {
+                options.scope = package.scope.clone();
+            }
+            options
+        };
+        QueuedOperation {
+            setup: None,
+            program: self.program_for(package.key.manager, prefs),
+            kind,
+            key: package.key.clone(),
+            name: package.name.clone(),
+            installed: InstalledTarget::from_row(package),
+            options,
         }
-        options
-    };
-    QueuedOperation {
-        kind,
-        key: package.key.clone(),
-        name: package.name.clone(),
-        installed: InstalledTarget::from_row(package),
-        options,
     }
 }

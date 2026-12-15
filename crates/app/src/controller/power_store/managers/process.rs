@@ -56,6 +56,17 @@ impl ProgramOutput {
 
 /// Starting package-manager programs.
 pub trait Programs: Send + Sync {
+    /// A runtime may redirect one launcher to several environments. The
+    /// opaque identity never leaves the session or enters the history.
+    fn environment(
+        &self,
+        _kind: super::ManagerKind,
+        _program: &Path,
+        _prefix: &[String],
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<String>, CatalogError> {
+        Ok(None)
+    }
     /// The first program called `name` on the search path that the platform
     /// can start directly.
     fn find(&self, name: &str) -> Option<PathBuf>;
@@ -63,6 +74,13 @@ pub trait Programs: Send + Sync {
     /// the environment only through this, so a manager's home is found the
     /// same way the manager finds it.
     fn var(&self, name: &str) -> Option<std::ffi::OsString>;
+    /// Fetch one page of public package names, without requiring a Node installation.
+    fn registry_search(
+        &self,
+        query: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<String, CatalogError>;
+
     /// A completed command reports its exit code and both output streams.
     /// Failure to start, a timeout or cancellation returns an error.
     fn run(
@@ -83,6 +101,9 @@ struct CancelState {
     stop: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 impl Cancel {
+    pub(super) fn flag(&self) -> &AtomicBool {
+        &self.0.requested
+    }
     /// Asks the operation to stop. A request made before a program runs is
     /// remembered.
     pub fn cancel(&self) {

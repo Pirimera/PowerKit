@@ -32,6 +32,8 @@ pub struct SearchList {
 mod cargo_mgr;
 mod chocolatey;
 mod dotnet_tool;
+mod global_js;
+mod js_registry;
 mod npm;
 mod pip;
 mod powershell_mgr;
@@ -40,6 +42,7 @@ mod process;
 mod queries;
 mod scoop;
 mod vcpkg;
+mod verification;
 
 pub use process::{Cancel, ProgramOutput, ProgramRun, Programs};
 use queries::{Job, QuerySlots, job};
@@ -74,11 +77,14 @@ pub trait NativePackages: Send + Sync {
 
 /// What an adapter sees while it answers one request: the programs port and
 /// the manager settings as they were when the request started.
+#[derive(Clone)]
 pub(crate) struct Cx<'a> {
+    pinned: Option<verification::Invocation>,
+    verifying: bool,
     programs: &'a dyn Programs,
     search_cancel: Option<&'a AtomicBool>,
     settings: BTreeMap<ManagerKind, ManagerSettings>,
-    update_errors: Mutex<Vec<ManagerIssue>>,
+    update_errors: std::sync::Arc<Mutex<Vec<ManagerIssue>>>,
 }
 impl Cx<'_> {
     /// An outdated query can fail after a successful installed listing.
@@ -157,6 +163,9 @@ impl Cx<'_> {
         kind: ManagerKind,
         discover: impl FnOnce() -> Option<PathBuf>,
     ) -> Option<PathBuf> {
+        if let Some((program, _)) = self.pinned_program(kind) {
+            return Some(program);
+        }
         resolve(&self.settings(kind), discover)
     }
     /// Where the manager's program is, whatever its switch says. Settings
@@ -203,6 +212,8 @@ const CLI_SOURCES: &[&str] = &[
     "chocolatey",
     "scoop",
     "npm",
+    "pnpm",
+    "bun",
     "pip",
     "cargo",
     "dotnet",
@@ -241,7 +252,9 @@ impl Managers {
         Cx {
             programs: &*self.programs,
             search_cancel: None,
-            update_errors: Mutex::default(),
+            pinned: None,
+            verifying: false,
+            update_errors: Default::default(),
             settings: self
                 .settings
                 .read()
@@ -251,6 +264,45 @@ impl Managers {
     }
     pub fn is_enabled(&self, kind: ManagerKind) -> bool {
         self.cx().is_enabled(kind)
+    }
+
+    /// Validate a reviewed, fixed installer again just before dispatch on the worker.
+    /// A changed custom program must never receive a setup request intended for PATH.
+    pub fn validate_setup(&self, operation: &QueuedOperation) -> Result<(), CatalogError> {
+        let invalid = || {
+            CatalogError::Unavailable(
+                "Manager or setup options changed. Check the manager again.".into(),
+            )
+        };
+        let setup = operation.setup.ok_or_else(invalid)?;
+        let kind = setup.manager;
+        let cx = self.cx();
+        if !setup.supported()
+            || kind == ManagerKind::WinGet
+            || &setup.operation() != operation
+            || !cx.is_enabled(kind)
+            || cx.custom_executable(kind).is_some()
+            || (setup.package_id().is_some() && !cx.is_enabled(ManagerKind::WinGet))
+        {
+            return Err(invalid());
+        }
+        let current = probe::locate(&cx, kind);
+        if setup.kind == powerkit_core::power_store::OperationKind::Update {
+            let (program, _) = current.ok_or_else(invalid)?;
+            if kind != ManagerKind::Chocolatey || chocolatey::version_ok(&cx, &program)? {
+                return Err(invalid());
+            }
+        } else if current.is_some() {
+            let missing_component = match kind {
+                ManagerKind::Pip => pip::runtime_only(&cx),
+                ManagerKind::DotnetTool => dotnet_tool::runtime_only(&cx),
+                _ => false,
+            };
+            if !missing_component {
+                return Err(invalid());
+            }
+        }
+        Ok(())
     }
 
     /// Which managers are installed, without starting any of them.
@@ -273,6 +325,14 @@ impl Managers {
             status(ManagerKind::Scoop, scoop::is_available(cx)),
             status(ManagerKind::Chocolatey, chocolatey::is_available(cx)),
             status(ManagerKind::Npm, npm::is_available(cx)),
+            status(
+                ManagerKind::Pnpm,
+                global_js::locate(cx, ManagerKind::Pnpm).is_some(),
+            ),
+            status(
+                ManagerKind::Bun,
+                global_js::locate(cx, ManagerKind::Bun).is_some(),
+            ),
             status(ManagerKind::Pip, pip::is_available(cx)),
             status(ManagerKind::Cargo, cargo_mgr::is_available(cx)),
             status(ManagerKind::DotnetTool, dotnet_tool::is_available(cx)),
@@ -290,6 +350,11 @@ impl Managers {
 
     /// Installed packages of every enabled manager, asked at the same time.
     pub fn list_installed(&self) -> Result<InstalledList, CatalogError> {
+        self.inventory().map_err(|(error, _)| error)
+    }
+
+    /// Preserve refined service statuses even if no manager returned rows.
+    pub fn inventory(&self) -> Result<InstalledList, (CatalogError, Vec<ManagerStatus>)> {
         let cx = &self.cx();
         let native = self.native.kind();
         let mut packages = Vec::new();
@@ -298,36 +363,19 @@ impl Managers {
         let mut issues = Vec::new();
         let mut last_error: Option<CatalogError> = None;
 
+        let programs = &Mutex::default();
         // A switched-off native service is not called at all.
         let mut jobs: Vec<(ManagerKind, Job<'_>)> = Vec::new();
         if cx.is_enabled(native) {
             jobs.push((native, job(|| self.native.list_installed().map(Some))));
         }
-        jobs.extend([
-            (ManagerKind::Scoop, job(|| scoop::list_installed(cx))),
-            (
-                ManagerKind::Chocolatey,
-                job(|| chocolatey::list_installed(cx)),
-            ),
-            (ManagerKind::Npm, job(|| npm::list_installed(cx))),
-            (ManagerKind::Pip, job(|| pip::list_installed(cx))),
-            (ManagerKind::Cargo, job(|| cargo_mgr::list_installed(cx))),
-            (
-                ManagerKind::DotnetTool,
-                job(|| dotnet_tool::list_installed(cx)),
-            ),
-            (
-                ManagerKind::PowerShell,
-                job(|| powershell_mgr::list_installed(cx, ManagerKind::PowerShell)),
-            ),
-            (
-                ManagerKind::PowerShell7,
-                job(|| powershell_mgr::list_installed(cx, ManagerKind::PowerShell7)),
-            ),
-            (ManagerKind::Vcpkg, job(|| vcpkg::list_installed(cx))),
-        ]);
-
-        jobs.retain(|(kind, _)| cx.is_enabled(*kind));
+        for kind in statuses
+            .iter()
+            .map(|s| s.kind)
+            .filter(|&kind| kind != native && cx.is_enabled(kind))
+        {
+            jobs.push((kind, job(move || cx.inventory_rows(kind, programs))));
+        }
         for (kind, answer) in self.queries.gather(jobs, None) {
             match answer {
                 Ok(Some(rows)) => {
@@ -337,6 +385,9 @@ impl Managers {
                 }
                 // A switched-off adapter also answers `None`; keep the
                 // located-program status.
+                Ok(None) if kind == ManagerKind::Chocolatey && chocolatey::is_available(cx) => {
+                    set_presence(&mut statuses, kind, ManagerPresence::TooOld);
+                }
                 Ok(None) if kind != native && cx.is_enabled(kind) => {
                     set_presence(&mut statuses, kind, ManagerPresence::Missing);
                 }
@@ -365,6 +416,9 @@ impl Managers {
             issues.append(&mut cx.update_errors.lock().unwrap_or_else(|e| e.into_inner()));
             let (store_managed, store_unverified) = self.native.after_listing(&packages);
             Ok(InstalledList {
+                programs: Some(std::mem::take(
+                    &mut *programs.lock().unwrap_or_else(|e| e.into_inner()),
+                )),
                 issues,
                 packages,
                 managers: statuses,
@@ -372,8 +426,11 @@ impl Managers {
                 store_unverified,
             })
         } else {
-            Err(last_error
-                .unwrap_or_else(|| CatalogError::Unavailable(NO_MANAGERS_AVAILABLE.into())))
+            Err((
+                last_error
+                    .unwrap_or_else(|| CatalogError::Unavailable(NO_MANAGERS_AVAILABLE.into())),
+                statuses,
+            ))
         }
     }
 
@@ -410,6 +467,7 @@ impl Managers {
                 .any(|name| value.eq_ignore_ascii_case(name))
         };
 
+        let registry = &js_registry::Search::default();
         let mut jobs: Vec<(ManagerKind, Job<'_>)> = Vec::new();
         let native_source = source.filter(|value| is_native_source(value));
         if cx.is_enabled(native) && (all || native_source.is_some()) {
@@ -447,8 +505,10 @@ impl Managers {
                 job(move || chocolatey::search(cx, query)),
             ));
         }
-        if wanted(ManagerKind::Npm) {
-            jobs.push((ManagerKind::Npm, job(move || npm::search(cx, query))));
+        for kind in ManagerKind::JS {
+            if wanted(kind) {
+                jobs.push((kind, job(move || registry.results(cx, kind, query))));
+            }
         }
         if wanted(ManagerKind::Pip) {
             jobs.push((ManagerKind::Pip, job(move || pip::search(cx, query))));
@@ -513,7 +573,9 @@ impl Managers {
         match key.manager {
             ManagerKind::Scoop => scoop::details(cx, key),
             ManagerKind::Chocolatey => chocolatey::details(cx, key),
-            ManagerKind::Npm => npm::details(cx, key),
+            ManagerKind::Npm | ManagerKind::Pnpm | ManagerKind::Bun => {
+                js_registry::details(cx, key)
+            }
             ManagerKind::Pip => pip::details(cx, key),
             ManagerKind::Cargo => cargo_mgr::details(cx, key),
             ManagerKind::DotnetTool => dotnet_tool::details(key),
@@ -537,10 +599,36 @@ impl Managers {
         if cancel.is_cancelled() {
             return Some(Err(CatalogError::Cancelled));
         }
-        let cx = &self.cx();
         let kind = operation.key.manager;
+        let cx = &mut Cx {
+            search_cancel: Some(cancel.flag()),
+            ..self.cx()
+        };
+        if kind.is_js()
+            && (!operation.key.source.eq_ignore_ascii_case(kind.as_str())
+                || !powerkit_core::power_store::valid_js_package_id(&operation.key.id))
+        {
+            return Some(Err(CatalogError::Failed(
+                "Invalid JavaScript registry package identity".into(),
+            )));
+        }
         if kind == self.native.kind() {
             return (!cx.is_enabled(kind)).then(|| Err(native_disabled(kind)));
+        }
+        let _slot = match self.queries.acquire(kind, Some(cancel.flag())) {
+            Ok(slot) => slot,
+            Err(error) => return Some(Err(error)),
+        };
+        if operation.setup.is_none() {
+            if let Err(error) = cx.verify_target(operation) {
+                return Some(Err(error));
+            }
+        } else if kind != ManagerKind::Chocolatey
+            || !operation
+                .setup
+                .is_some_and(|setup| setup.operation() == *operation)
+        {
+            return Some(Err(CatalogError::Failed("Invalid manager setup".into())));
         }
         Some(match kind {
             ManagerKind::Scoop => scoop::run_operation(cx, operation, cancel, on_progress),
@@ -548,6 +636,9 @@ impl Managers {
                 chocolatey::run_operation(cx, operation, cancel, on_progress)
             }
             ManagerKind::Npm => npm::run_operation(cx, operation, cancel, on_progress),
+            ManagerKind::Pnpm | ManagerKind::Bun => {
+                global_js::run_operation(cx, operation, cancel, on_progress)
+            }
             ManagerKind::Pip => pip::run_operation(cx, operation, cancel, on_progress),
             ManagerKind::Cargo => cargo_mgr::run_operation(cx, operation, cancel, on_progress),
             ManagerKind::DotnetTool => {

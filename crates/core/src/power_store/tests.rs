@@ -26,6 +26,8 @@ fn check_interval_steps_stay_in_range() {
 fn own_package_is_blocked_from_update_queue() {
     let mut queue = OperationQueue::default();
     queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Update,
         key: key(OWN_PACKAGE_ID),
@@ -33,6 +35,8 @@ fn own_package_is_blocked_from_update_queue() {
         options: InstallOptions::default(),
     });
     queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Install,
         key: key("Git.Git"),
@@ -68,6 +72,8 @@ fn install_option_fields_follow_what_each_adapter_honors() {
 fn the_same_package_and_kind_is_queued_once() {
     let mut queue = OperationQueue::default();
     let update = |id: &str| QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Update,
         key: key(id),
@@ -77,6 +83,8 @@ fn the_same_package_and_kind_is_queued_once() {
     queue.push(update("Git.Git"));
     queue.push(update("Git.Git"));
     queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Uninstall,
         key: key("Git.Git"),
@@ -99,6 +107,8 @@ fn the_same_package_and_kind_is_queued_once() {
 fn remove_at_drops_a_waiting_queue_item() {
     let mut queue = OperationQueue::default();
     queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Install,
         key: key("A.A"),
@@ -106,6 +116,8 @@ fn remove_at_drops_a_waiting_queue_item() {
         options: InstallOptions::default(),
     });
     queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Update,
         key: key("B.B"),
@@ -113,6 +125,8 @@ fn remove_at_drops_a_waiting_queue_item() {
         options: InstallOptions::default(),
     });
     queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Uninstall,
         key: key("C.C"),
@@ -394,6 +408,35 @@ fn choco_limit_and_outdated_rows_parse() {
 }
 
 #[test]
+fn js_registry_keys_accept_scopes_but_reject_non_registry_targets() {
+    for id in ["typescript", "@scope/cli-tool", "OldPackage.js", "a_b"] {
+        assert!(valid_js_package_id(id), "{id}");
+    }
+    for id in [
+        "",
+        ".",
+        "../folder",
+        "./file.tgz",
+        "file:pkg",
+        "https://host/pkg",
+        "user/repo",
+        "pkg@next",
+        "@scope",
+        "@scope/",
+        "@/name",
+        "@a/b/c",
+        "--all",
+        "-g",
+        "one two",
+        "one&two",
+        "a\\b",
+    ] {
+        assert!(!valid_js_package_id(id), "{id}");
+    }
+    assert!(!valid_js_package_id(&"x".repeat(215)));
+}
+
+#[test]
 fn cli_json_distinguishes_empty_lists_from_partial_or_invalid_output() {
     assert_eq!(parse_npm_list_json("{}"), Some(vec![]));
     assert_eq!(parse_npm_list_json(r#"{"error":{"code":"EACCES"}}"#), None);
@@ -591,6 +634,8 @@ fn manager_install_hints_exist_except_for_builtin_windows_powershell() {
         ManagerKind::Scoop,
         ManagerKind::Chocolatey,
         ManagerKind::Npm,
+        ManagerKind::Pnpm,
+        ManagerKind::Bun,
         ManagerKind::Pip,
         ManagerKind::Cargo,
         ManagerKind::DotnetTool,
@@ -603,6 +648,63 @@ fn manager_install_hints_exist_except_for_builtin_windows_powershell() {
         );
     }
     assert_eq!(ManagerKind::PowerShell.install_hint(), None);
+}
+
+#[test]
+fn standalone_js_manager_setup_uses_the_exact_community_package() {
+    for (manager, id) in [
+        (ManagerKind::Pnpm, "pnpm.pnpm"),
+        (ManagerKind::Bun, "Oven-sh.Bun"),
+    ] {
+        let setup = ManagerSetup {
+            manager,
+            kind: OperationKind::Install,
+        };
+        assert!(setup.supported());
+        assert_eq!(setup.operation().key, key(id));
+        assert!(setup.operation().options.is_empty());
+        assert!(
+            !ManagerSetup {
+                kind: OperationKind::Update,
+                ..setup
+            }
+            .supported()
+        );
+    }
+}
+
+#[test]
+fn shared_registry_keeps_distinct_installations_and_preferences() {
+    let packages = ManagerKind::JS.map(|manager| ExportPackage {
+        key: PackageKey::new(manager, manager.as_str(), "@example/tool"),
+        options: InstallOptions::default(),
+    });
+    let document = export_document(&packages, "2026-12-15T10:00:00.000-00:00");
+    assert_eq!(parse_import(&document), Some(packages.to_vec()));
+
+    let mut rows = packages.map(|package| PackageSummary {
+        key: package.key,
+        name: "@example/tool".into(),
+        version: Some("1.0.0".into()),
+        available_version: Some("2.0.0".into()),
+        update_available: true,
+        scope: Some("user".into()),
+        install_date: None,
+        updated_at: None,
+        icon: None,
+    });
+    assert_eq!(
+        available_sources(&rows),
+        ["winget", "msstore", "npm", "pnpm", "bun"]
+    );
+    assert!(rows.iter().all(PackageSummary::can_check_updates));
+    let mut filters = UpdateFilters::default();
+    assert!(filters.ignore(rows[1].key.clone()));
+    assert_eq!(rows[0].status(&filters, false), StatusFilter::UpdatesOnly);
+    assert_eq!(rows[1].status(&filters, false), StatusFilter::Pinned);
+    rows[2].update_available = false;
+    rows[2].available_version = None;
+    assert_eq!(rows[2].status(&filters, false), StatusFilter::Unchecked);
 }
 
 #[test]

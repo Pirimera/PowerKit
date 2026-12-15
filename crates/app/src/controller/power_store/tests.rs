@@ -1,6 +1,8 @@
 //! Session behaviour: list loading, selection, filters, queue and check scheduling.
 
 use super::*;
+mod approvals;
+mod discovery;
 use crate::testkit::FakeCatalog;
 use powerkit_core::power_store::{ManagerKind, NO_MANAGERS_AVAILABLE};
 
@@ -64,6 +66,7 @@ fn discover_start_keeps_a_running_installed_load() {
 
     sender
         .send(ListOutcome::Done {
+            programs: None,
             mode: ListMode::Installed,
             generation: 1,
             packages: vec![summary("Alpha.App", false)],
@@ -93,6 +96,7 @@ fn answers_from_a_superseded_load_are_ignored() {
     };
     sender
         .send(ListOutcome::Done {
+            programs: None,
             mode: ListMode::Installed,
             generation: 1,
             packages: vec![summary("Old.App", false)],
@@ -174,6 +178,7 @@ fn cached_msix_needs_a_live_signature_before_it_can_be_removed() {
     // The installed list itself is unchanged. Only the signature evidence differs.
     sender
         .send(ListOutcome::Done {
+            programs: None,
             mode: ListMode::Installed,
             generation: 1,
             packages: vec![row.clone()],
@@ -202,11 +207,12 @@ fn a_cold_load_shows_the_saved_list_until_the_managers_answer() {
     assert_eq!(session.check_age, Some(CheckAge::Days(4)));
     assert_eq!(
         session.update_count(&PowerStorePreferences::default()),
-        Some(1)
+        Some(0)
     );
 
     sender
         .send(ListOutcome::Done {
+            programs: None,
             mode: ListMode::Installed,
             generation: 1,
             packages: vec![summary("Fresh.App", false)],
@@ -260,6 +266,7 @@ fn a_saved_list_and_the_final_answer_arriving_together_end_on_the_answer() {
     let (mut session, sender) = cold_load_with_cache(vec![summary("Saved.App", false)]);
     sender
         .send(ListOutcome::Done {
+            programs: None,
             mode: ListMode::Installed,
             generation: 1,
             packages: vec![summary("Fresh.App", false)],
@@ -373,6 +380,8 @@ fn bulk_actions_skip_powerkit_and_non_updatable_rows() {
     }
     let prefs = PowerStorePreferences::default();
     session.running = Some(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Install,
         key: own.key,
@@ -392,6 +401,8 @@ fn rows_report_their_own_running_and_waiting_operation() {
     let idle = summary("Idle.App", true);
     session.installed_packages = vec![running.clone(), waiting.clone(), idle.clone()];
     session.running = Some(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Update,
         key: running.key.clone(),
@@ -403,6 +414,8 @@ fn rows_report_their_own_running_and_waiting_operation() {
         0.45,
     ));
     session.queue.push(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Update,
         key: waiting.key.clone(),
@@ -478,6 +491,8 @@ fn update_all_on_page_respects_list_filters() {
 
     // Keep an in-flight op so kick_queue leaves queued items in place.
     session.running = Some(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         kind: OperationKind::Install,
         key: summary("Busy.App", false).key,
@@ -1016,6 +1031,8 @@ fn page_commands_and_counts_have_the_same_limit_but_the_tray_is_global() {
     );
     // Keep the queue stopped so every pending target can be inspected.
     session.running = Some(QueuedOperation {
+        setup: None,
+        program: None,
         installed: None,
         key: summary("Busy.App", false).key,
         kind: OperationKind::Install,
@@ -1336,6 +1353,7 @@ fn partial_lists_keep_rows_and_route_the_catalogue_link_to_its_own_problem() {
     let mut session = new_session();
     let prefs = PowerStorePreferences::default();
     session.apply_list_outcome(ListOutcome::Done {
+        programs: None,
         mode: ListMode::Installed,
         generation: 0,
         packages: vec![summary("Installed", false)],
@@ -1348,6 +1366,7 @@ fn partial_lists_keep_rows_and_route_the_catalogue_link_to_its_own_problem() {
     let mut found = summary("Found", false);
     found.version = None;
     session.apply_list_outcome(ListOutcome::Done {
+        programs: None,
         mode: ListMode::Discover,
         generation: 2,
         packages: vec![found],
@@ -1458,6 +1477,7 @@ fn delayed_inventory(session: &mut Session) -> mpsc::Sender<ListOutcome> {
 
 fn old_inventory(generation: u64, package: PackageSummary) -> ListOutcome {
     ListOutcome::Done {
+        programs: None,
         mode: ListMode::Installed,
         generation,
         packages: vec![package],
@@ -1511,6 +1531,7 @@ fn unverified_store_rows_are_protected_until_a_fresh_scan() {
     let mut session = new_session();
     let prefs = PowerStorePreferences::default();
     session.apply_list_outcome(ListOutcome::Done {
+        programs: None,
         mode: ListMode::Installed,
         generation: 0,
         packages: vec![pkg.clone()],
@@ -1526,6 +1547,7 @@ fn unverified_store_rows_are_protected_until_a_fresh_scan() {
     assert_eq!(v.visible_updatable_count, 0);
     assert_eq!(v.check.count, Some(0));
     session.apply_list_outcome(ListOutcome::Done {
+        programs: None,
         mode: ListMode::Installed,
         generation: 0,
         packages: vec![pkg.clone()],
@@ -1658,4 +1680,287 @@ fn update_does_not_inherit_an_unrelated_installation_scope() {
         Some("user")
     );
     bench.session.shutdown();
+}
+
+fn setup_bench(manager: ManagerKind, presence: ManagerPresence) -> Bench {
+    let mut b = Bench::new(vec![]);
+    let mut states = vec![ManagerStatus {
+        kind: manager,
+        presence,
+    }];
+    if manager != ManagerKind::WinGet {
+        states.push(ManagerStatus {
+            kind: ManagerKind::WinGet,
+            presence: ManagerPresence::Available,
+        });
+    }
+    b.catalog.set_managers(states);
+    b.session.ensure_loaded();
+    b.until("initial presence", |v| v.status == Status::Ready);
+    b
+}
+
+#[test]
+fn manager_setup_requires_a_current_review_and_checks_the_program_after_install() {
+    let mut b = setup_bench(ManagerKind::Npm, ManagerPresence::Missing);
+    let npm = ManagerKind::Npm;
+    b.session.request_manager_setup(npm, &b.prefs);
+    let review = b.view().confirmation.unwrap();
+    assert_eq!(
+        review.targets[0].key,
+        PackageKey::new(ManagerKind::WinGet, "winget", "OpenJS.NodeJS.LTS")
+    );
+    assert!(review.targets[0].options.is_empty());
+    assert!(b.catalog.ran().is_empty());
+    b.session.cancel_confirmation();
+    assert!(!b.session.confirm(review.id, &b.prefs));
+    assert!(b.session.running.is_none());
+    b.session.request_manager_setup(npm, &b.prefs);
+    let id = b.view().confirmation.unwrap().id;
+    assert!(!b.session.confirm(review.id, &b.prefs));
+    assert_eq!(b.view().confirmation.unwrap().id, id);
+    b.catalog.hold_operations();
+    assert!(!b.session.confirm(id, &b.prefs));
+    assert_eq!(b.view().manager_setups[&npm], ManagerSetupState::Busy);
+    b.session.request_manager_setup(npm, &b.prefs);
+    assert!(b.view().confirmation.is_none());
+    b.catalog.release_operations();
+    b.session.show_history();
+    let done = b.until("manager detection", |v| {
+        Bench::idle(v) && matches!(v.manager_probes.get(&npm), Some(ProbeView::Done(_)))
+    });
+    assert_eq!(done.managers[0].presence, ManagerPresence::Available);
+    assert!(!done.manager_setups.contains_key(&npm));
+    assert_eq!(done.history[0].outcome, HistoryOutcome::Succeeded);
+    assert_eq!(
+        b.catalog.ran(),
+        vec![(OperationKind::Install, "OpenJS.NodeJS.LTS".into())]
+    );
+    assert_eq!(b.catalog.list_calls(), 2);
+}
+
+#[test]
+fn manager_setup_respects_provider_custom_path_and_disabled_or_stale_targets() {
+    let pip = ManagerKind::Pip;
+    let mut b = setup_bench(pip, ManagerPresence::Missing);
+    b.session.request_manager_setup(pip, &b.prefs);
+    let id = b.view().confirmation.unwrap().id;
+    b.prefs.set_manager(
+        ManagerKind::WinGet,
+        ManagerSettings {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        b.view().manager_setups[&pip],
+        ManagerSetupState::NeedsWinGet
+    );
+    assert!(!b.session.confirm(id, &b.prefs));
+    assert!(b.session.running.is_none());
+    b.prefs.set_manager(
+        pip,
+        ManagerSettings {
+            executable: Some(r"C:\tools\broken.exe".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(b.view().manager_setups[&pip], ManagerSetupState::CustomPath);
+    b.prefs.set_manager(
+        pip,
+        ManagerSettings {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    assert!(!b.view().manager_setups.contains_key(&pip));
+    b.prefs = Default::default();
+    b.session.request_manager_setup(pip, &b.prefs);
+    let id = b.view().confirmation.unwrap().id;
+    b.session.managers[0].presence = ManagerPresence::Available;
+    assert!(!b.session.confirm(id, &b.prefs));
+    assert!(b.session.running.is_none());
+    assert!(b.catalog.ran().is_empty());
+}
+
+#[test]
+fn manager_setup_skips_a_pending_install_if_it_was_installed_elsewhere() {
+    let mut b = setup_bench(ManagerKind::Scoop, ManagerPresence::Missing);
+    b.session.managers.push(ManagerStatus {
+        kind: ManagerKind::Cargo,
+        presence: ManagerPresence::Missing,
+    });
+    b.catalog.hold_operations();
+    for kind in [ManagerKind::Scoop, ManagerKind::Cargo] {
+        b.session.request_manager_setup(kind, &b.prefs);
+        let id = b.view().confirmation.unwrap().id;
+        b.session.confirm(id, &b.prefs);
+    }
+    assert_eq!(b.view().op.pending, 1);
+    b.session.managers.last_mut().unwrap().presence = ManagerPresence::Available;
+    b.catalog.release_operations();
+    b.until("batch", Bench::idle);
+    assert_eq!(
+        b.catalog.ran(),
+        vec![(OperationKind::Install, "scoop".into())]
+    );
+}
+
+#[test]
+fn manager_setup_failure_retries_require_a_fresh_review() {
+    let mut b = setup_bench(ManagerKind::Chocolatey, ManagerPresence::TooOld);
+    b.catalog.fail_operations_on("chocolatey");
+    b.session
+        .request_manager_setup(ManagerKind::Chocolatey, &b.prefs);
+    let review = b.view().confirmation.unwrap();
+    assert_eq!(review.kind, OperationKind::Update);
+    b.session.confirm(review.id, &b.prefs);
+    b.session.show_history();
+    let done = b.until("failure", Bench::idle);
+    assert_eq!(done.history[0].outcome, HistoryOutcome::Failed);
+    b.session.retry(done.history[0].clone(), &b.prefs);
+    let retry = b.view().confirmation.unwrap();
+    assert_ne!(review.id, retry.id);
+    assert_eq!(review.setup, retry.setup);
+    assert_eq!(review.targets, retry.targets);
+    assert!(b.session.running.is_none());
+}
+
+#[test]
+fn manager_setup_store_handoff_rechecks_and_never_claims_an_installation() {
+    for presence in [ManagerPresence::Missing, ManagerPresence::TooOld] {
+        let winget = ManagerKind::WinGet;
+        let mut b = setup_bench(winget, presence);
+        b.session.request_manager_setup(winget, &b.prefs);
+        let review = b.view().confirmation.unwrap();
+        assert_eq!(
+            review.kind == OperationKind::Update,
+            presence == ManagerPresence::TooOld
+        );
+        assert!(b.session.confirm(review.id, &b.prefs));
+        assert_eq!(
+            b.view().manager_setups[&winget],
+            ManagerSetupState::WaitingForStore
+        );
+        assert!(!b.session.confirm(review.id, &b.prefs));
+        b.catalog.set_managers(vec![ManagerStatus {
+            kind: winget,
+            presence: ManagerPresence::Available,
+        }]);
+        b.session.recheck_manager(winget);
+        b.session.show_history();
+        let done = b.until("Store detection", |v| {
+            v.managers[0].presence == ManagerPresence::Available
+        });
+        assert!(done.history.is_empty() && b.catalog.ran().is_empty());
+        assert!(!done.manager_setups.contains_key(&winget));
+    }
+}
+
+#[test]
+fn cancelled_manager_setup_is_recorded_and_can_be_requested_again() {
+    let manager = ManagerKind::Vcpkg;
+    let mut b = setup_bench(manager, ManagerPresence::Missing);
+    b.catalog.hold_operations();
+    b.session.request_manager_setup(manager, &b.prefs);
+    let id = b.view().confirmation.unwrap().id;
+    b.session.confirm(id, &b.prefs);
+    b.session.cancel_running();
+    b.session.show_history();
+    let done = b.until("cancelled setup", Bench::idle);
+    assert_eq!(done.history[0].outcome, HistoryOutcome::Cancelled);
+    assert!(b.catalog.ran().is_empty());
+    assert!(matches!(
+        done.manager_setups.get(&manager),
+        Some(ManagerSetupState::Ready(_))
+    ));
+    assert!(done.notice.is_none());
+}
+
+#[test]
+fn store_launch_failure_and_timeout_allow_another_attempt() {
+    let manager = ManagerKind::WinGet;
+    let mut b = setup_bench(manager, ManagerPresence::Missing);
+    for launch_fails in [true, false] {
+        b.session.request_manager_setup(manager, &b.prefs);
+        let id = b.view().confirmation.unwrap().id;
+        assert!(b.session.confirm(id, &b.prefs));
+        if launch_fails {
+            b.session.app_installer_open_failed();
+            assert_eq!(b.view().notice, Some(Notice::AppInstallerOpenFailed));
+        } else {
+            assert!(
+                b.session
+                    .poll_store_watch(&b.prefs, Instant::now() + Duration::from_secs(181))
+            );
+            assert!(b.view().notice.is_none());
+        }
+        assert!(matches!(
+            b.view().manager_setups.get(&manager),
+            Some(ManagerSetupState::Ready(_))
+        ));
+    }
+    assert!(b.catalog.ran().is_empty());
+}
+
+#[test]
+fn setup_warnings_survive_copying_multiple_missing_managers_and_dismissal() {
+    let mut b = setup_bench(ManagerKind::Pnpm, ManagerPresence::Missing);
+    b.session.managers.push(ManagerStatus {
+        kind: ManagerKind::Bun,
+        presence: ManagerPresence::Missing,
+    });
+    b.session.copied("setup link".into());
+    b.session.setup_checks.insert(ManagerKind::Pnpm, true);
+    b.session.setup_checks.insert(ManagerKind::Bun, true);
+    b.session.setup_checks.insert(ManagerKind::Cargo, false);
+    b.session.finish_setup_checks();
+    let warnings = b.view().undetected_setups;
+    assert_eq!(
+        warnings,
+        BTreeSet::from([ManagerKind::Pnpm, ManagerKind::Bun])
+    );
+    let Some(Notice::ManagerNotDetected(first)) = b.view().notice else {
+        panic!("the copy confirmation hid the detection warning");
+    };
+    b.session.dismiss_notice();
+    b.session.copied("another link".into());
+    let Some(Notice::ManagerNotDetected(second)) = b.view().notice else {
+        panic!("dismissing one warning hid both");
+    };
+    assert_ne!(first, second);
+    assert_eq!(b.view().undetected_setups, BTreeSet::from([second]));
+    b.session.dismiss_notice();
+    b.session.finish_setup_checks();
+    assert!(b.view().undetected_setups.is_empty());
+    assert_eq!(b.view().notice, Some(Notice::Copied("another link".into())));
+}
+
+#[test]
+fn detection_warning_waits_for_other_errors_then_clears_on_redetection() {
+    let manager = ManagerKind::Bun;
+    let mut b = setup_bench(manager, ManagerPresence::Missing);
+    b.session.notice = Some(Notice::HistoryWriteFailed);
+    b.session.setup_checks.insert(manager, true);
+    b.session.finish_setup_checks();
+    assert_eq!(b.view().notice, Some(Notice::HistoryWriteFailed));
+    assert!(b.view().undetected_setups.contains(&manager));
+    b.session.dismiss_notice();
+    assert_eq!(b.view().notice, Some(Notice::ManagerNotDetected(manager)));
+    b.session.managers[0].presence = ManagerPresence::Available;
+    b.session.finish_setup_checks();
+    assert!(b.view().undetected_setups.is_empty());
+    assert!(b.view().notice.is_none());
+}
+
+#[test]
+fn successful_setup_and_missing_program_have_separate_feedback() {
+    let manager = ManagerKind::Npm;
+    let mut b = setup_bench(manager, ManagerPresence::Missing);
+    b.session.setup_checks.insert(manager, true);
+    b.session.finish_setup_checks();
+    assert_eq!(b.view().notice, Some(Notice::ManagerNotDetected(manager)));
+    b.session.managers[0].presence = ManagerPresence::Available;
+    b.session.finish_setup_checks();
+    assert!(b.view().notice.is_none());
 }

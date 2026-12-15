@@ -1,6 +1,10 @@
 //! The fan-out and the adapters over a fake programs port: no program is
 //! started, so these run the same on every platform.
 use super::*;
+mod global_js;
+mod js_registry;
+mod runtime_only;
+mod verification;
 use std::sync::{Arc, Mutex};
 
 /// Programs that exist only as names, with canned output per first argument.
@@ -24,6 +28,15 @@ impl Programs for Arc<FakePrograms> {
     /// No manager has a home here: nothing on this machine is consulted.
     fn var(&self, _: &str) -> Option<std::ffi::OsString> {
         None
+    }
+    fn registry_search(
+        &self,
+        query: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<String, CatalogError> {
+        let path = Path::new("registry.npmjs.org");
+        self.run(path, &["search", query], ProgramRun::Query(cancelled))?
+            .into_stdout(path)
     }
     fn run(
         &self,
@@ -456,7 +469,13 @@ fn a_search_asks_only_the_managers_the_source_names() {
 #[test]
 fn an_operation_runs_cancellably_and_the_native_service_keeps_its_own() {
     let (managers, programs, _) = managers(npm(), FakeNative::default());
-    let operation = |manager, source: &str, id: &str| QueuedOperation {
+    let operation = |manager: ManagerKind, source: &str, id: &str| QueuedOperation {
+        program: Some(Arc::new(powerkit_core::power_store::ManagerProgram {
+            executable: manager.as_str().to_owned(),
+            configured: None,
+            environment: None,
+        })),
+        setup: None,
         installed: None,
         kind: powerkit_core::power_store::OperationKind::Install,
         key: PackageKey::new(manager, source, id),
@@ -618,5 +637,86 @@ fn pip_outdated_distinguishes_a_valid_empty_result_from_broken_output() {
         let list = catalog.list_installed().unwrap();
         assert_eq!(list.issues.is_empty(), expected.is_some(), "{text}");
         assert_eq!(list.packages[0].available_version.as_deref(), expected);
+    }
+}
+
+#[test]
+fn manager_setup_rejects_changed_payloads_and_installed_or_builtin_programs() {
+    use powerkit_core::power_store::{ManagerSetup, OperationKind};
+    let (catalog, programs, _) = managers(
+        FakePrograms {
+            installed: vec!["npm"],
+            ..Default::default()
+        },
+        FakeNative::default(),
+    );
+    let plan = |manager| {
+        ManagerSetup {
+            manager,
+            kind: OperationKind::Install,
+        }
+        .operation()
+    };
+    for kind in [
+        ManagerKind::Npm,
+        ManagerKind::WinGet,
+        ManagerKind::PowerShell,
+    ] {
+        assert!(catalog.validate_setup(&plan(kind)).is_err());
+    }
+    let mut operation = plan(ManagerKind::Cargo);
+    assert!(catalog.validate_setup(&operation).is_ok());
+    operation.options.extra_args = Some("--other".into());
+    assert!(catalog.validate_setup(&operation).is_err());
+    operation.options = Default::default();
+    operation.key.id = "Unreviewed.App".into();
+    assert!(catalog.validate_setup(&operation).is_err());
+    let mut prefs = PowerStorePreferences::default();
+    prefs.set_manager(
+        ManagerKind::WinGet,
+        ManagerSettings {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    catalog.configure(&prefs);
+    assert!(catalog.validate_setup(&plan(ManagerKind::Cargo)).is_err());
+    assert!(catalog.validate_setup(&plan(ManagerKind::Vcpkg)).is_ok());
+    assert!(programs.ran().is_empty());
+}
+
+#[test]
+fn manager_setup_chocolatey_upgrade_is_only_for_a_confirmed_old_version() {
+    use powerkit_core::power_store::{ManagerSetup, OperationKind};
+    for (version, old) in [("1.4.0", true), ("2.3.0", false), ("unknown", false)] {
+        let (catalog, _, _) = managers(
+            FakePrograms {
+                installed: vec!["choco"],
+                output: vec![(("choco", "--version"), version)],
+                ..Default::default()
+            },
+            FakeNative::default(),
+        );
+        let setup = ManagerSetup {
+            manager: ManagerKind::Chocolatey,
+            kind: OperationKind::Update,
+        };
+        assert_eq!(catalog.validate_setup(&setup.operation()).is_ok(), old);
+        assert!(
+            catalog
+                .validate_setup(
+                    &ManagerSetup {
+                        kind: OperationKind::Install,
+                        ..setup
+                    }
+                    .operation()
+                )
+                .is_err()
+        );
+        let statuses = catalog.inventory().unwrap().managers;
+        assert_eq!(
+            presence(&statuses, ManagerKind::Chocolatey) == ManagerPresence::TooOld,
+            old
+        );
     }
 }

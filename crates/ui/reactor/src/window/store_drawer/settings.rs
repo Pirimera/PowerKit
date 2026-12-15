@@ -1,12 +1,108 @@
 //! PowerStore settings and per-manager configuration.
 use super::*;
+use powerkit_app::controller::power_store::{ManagerSetup, ManagerSetupState};
 
 impl Shell {
     fn manager_switch(&self, context: &ViewContext<Self>, kind: ManagerKind, on: bool) -> View {
         // No minimum width: the stock 154 px leaves a gap before the `>` button.
-        settings_ui::toggle_switch(ToggleSwitch::new().is_on(on).min_width(0.0).on_toggled(
-            context.callback(move |on| Message::PowerStore(Action::SetManagerEnabled(kind, on))),
-        ))
+        settings_ui::toggle_switch(
+            ToggleSwitch::new()
+                .automation_name(manager_name(kind))
+                .is_on(on)
+                .min_width(0.0)
+                .on_toggled(
+                    context.callback(move |on| {
+                        Message::PowerStore(Action::SetManagerEnabled(kind, on))
+                    }),
+                ),
+        )
+    }
+
+    fn setup_label(&self, setup: ManagerSetup) -> &'static str {
+        if setup.kind == OperationKind::Update {
+            self.t().power_store_update
+        } else {
+            self.snapshot.ui_language.store_setup().install
+        }
+    }
+
+    /// A manager setup may install an entire toolchain. Name it explicitly before
+    /// confirmation, even on retry, instead of displaying generic package options.
+    pub(in crate::window) fn manager_setup_review(
+        &self,
+        setup: ManagerSetup,
+    ) -> (String, &'static str, Vec<View>) {
+        let labels = self.snapshot.ui_language.store_setup();
+        let verb = self.setup_label(setup);
+        let mut lines = vec![settings_ui::caption(
+            labels.description(setup.manager, setup.kind),
+        )];
+        if let Some(id) = setup.package_id() {
+            lines.push(settings_ui::caption(&format!("WinGet · {id}")));
+        }
+        if setup.manager == ManagerKind::Vcpkg {
+            lines.push(settings_ui::caption(r"%LOCALAPPDATA%\PowerKit\Tools\vcpkg"));
+        }
+        if setup.package_id().is_some() || setup.manager == ManagerKind::Chocolatey {
+            lines.push(inset_notice(GLYPH_INFO, labels.admin));
+        }
+        let primary = if setup.manager == ManagerKind::WinGet {
+            labels.open_store
+        } else {
+            verb
+        };
+        (
+            format!("{verb} · {}", manager_name(setup.manager)),
+            primary,
+            lines,
+        )
+    }
+
+    fn manager_setup_button(
+        &self,
+        context: &ViewContext<Self>,
+        kind: ManagerKind,
+        state: ManagerSetupState,
+        compact: bool,
+    ) -> Option<View> {
+        let labels = self.snapshot.ui_language.store_setup();
+        let (label, action) = match state {
+            ManagerSetupState::Ready(setup) => {
+                (self.setup_label(setup), Action::RequestManagerSetup(kind))
+            }
+            ManagerSetupState::Busy => (
+                self.snapshot.ui_language.store_drawer().activity,
+                Action::ShowHistory,
+            ),
+            ManagerSetupState::WaitingForStore => (labels.recheck, Action::RecheckManager(kind)),
+            ManagerSetupState::NeedsWinGet if !compact => {
+                ("WinGet", Action::OpenManagerDrawer(ManagerKind::WinGet))
+            }
+            ManagerSetupState::NeedsWinGet | ManagerSetupState::CustomPath => return None,
+        };
+        let click = context.message(Message::PowerStore(action));
+        let name = format!("{label} · {}", manager_name(kind));
+        if compact
+            && matches!(
+                state,
+                ManagerSetupState::Busy | ManagerSetupState::WaitingForStore
+            )
+        {
+            let glyph = if matches!(state, ManagerSetupState::Busy) {
+                GLYPH_HISTORY
+            } else {
+                GLYPH_SYNC
+            };
+            return Some(icon_button(glyph, 13.0, 32.0, click, &name));
+        }
+        let mut button = Button::new().automation_name(name).on_click(click);
+        if !compact {
+            button = button.horizontal_alignment(HorizontalAlignment::Stretch);
+            if matches!(state, ManagerSetupState::Ready(_)) {
+                button = button.style(ButtonStyle::Accent);
+            }
+        }
+        Some(button.content(label))
     }
 
     /// One manager's detail drawer: identity hero card with switch and detected binary,
@@ -31,6 +127,8 @@ impl Shell {
             .find(|manager| manager.kind == kind)
             .map_or(ManagerPresence::Missing, |manager| manager.presence);
         let available = presence == ManagerPresence::Available;
+        let setup = store.manager_setups.get(&kind).copied();
+        let labels = self.snapshot.ui_language.store_setup();
 
         let (found, version, checking) = match store.manager_probes.get(&kind) {
             None | Some(ProbeView::Checking) => {
@@ -99,6 +197,21 @@ impl Shell {
             StackPanel::new().into()
         };
 
+        let mut detected_controls = vec![detected_status];
+        if !checking
+            && !matches!(
+                setup,
+                Some(ManagerSetupState::Busy | ManagerSetupState::WaitingForStore)
+            )
+        {
+            detected_controls.push(icon_button(
+                GLYPH_SYNC,
+                13.0,
+                32.0,
+                message(Action::RecheckManager(kind)),
+                labels.recheck,
+            ));
+        }
         let detected_header = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .column_spacing(8.0)
@@ -106,6 +219,7 @@ impl Shell {
                 TextBlock::new()
                     .grid_column(0)
                     .text(t.power_store_manager_detected)
+                    .text_wrapping(TextWrapping::Wrap)
                     .font_size(12.0)
                     .font_weight(FontWeight::SEMI_BOLD)
                     .opacity(0.72)
@@ -113,7 +227,14 @@ impl Shell {
                 StackPanel::new()
                     .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .children((detected_status,)),
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .keyed_children(
+                        detected_controls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, view)| KeyedView::new(i, view)),
+                    ),
             ));
 
         let detected_path = inset_box(
@@ -135,7 +256,36 @@ impl Shell {
             12.0,
         ))];
 
-        if !available && let Some(hint) = kind.install_hint() {
+        if store.undetected_setups.contains(&kind) {
+            rows.push(inset_notice(
+                GLYPH_ERROR,
+                t.power_store_manager_not_detected,
+            ));
+        }
+        if let Some(state) = setup {
+            let text = match state {
+                ManagerSetupState::Ready(plan) => labels.description(plan.manager, plan.kind),
+                ManagerSetupState::Busy => labels.busy,
+                ManagerSetupState::WaitingForStore => labels.waiting_for_store,
+                ManagerSetupState::NeedsWinGet => labels.needs_winget,
+                ManagerSetupState::CustomPath => labels.custom_path,
+            };
+            let mut content = vec![settings_ui::caption(text)];
+            content.extend(self.manager_setup_button(context, kind, state, false));
+            rows.push(settings_ui::surface(settings_ui::stack(content, 10.0)));
+        }
+
+        if !available
+            && !matches!(
+                setup,
+                Some(
+                    ManagerSetupState::Busy
+                        | ManagerSetupState::WaitingForStore
+                        | ManagerSetupState::CustomPath
+                )
+            )
+            && let Some(hint) = kind.install_hint()
+        {
             let hint_header = Grid::new()
                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                 .column_spacing(8.0)
@@ -354,14 +504,22 @@ impl Shell {
                     message(Action::OpenManagerDrawer(kind)),
                     t.power_store_manager_details,
                 );
+                let mut actions = Vec::new();
+                if let Some(state) = store.manager_setups.get(&kind).copied()
+                    && let Some(button) = self.manager_setup_button(context, kind, state, true)
+                {
+                    actions.push(KeyedView::new("setup", button));
+                }
+                actions.push(KeyedView::new(
+                    "enabled",
+                    self.manager_switch(context, kind, settings.enabled),
+                ));
+                actions.push(KeyedView::new("details", details));
                 let controls = StackPanel::new()
                     .orientation(Orientation::Horizontal)
                     .spacing(6.0)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        self.manager_switch(context, kind, settings.enabled),
-                        details,
-                    ));
+                    .keyed_children(actions);
                 Border::new().padding(Thickness::xy(14.0, 10.0)).content(
                     Grid::new()
                         .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -380,6 +538,7 @@ impl Shell {
                                 .children((
                                     TextBlock::new()
                                         .text(manager_name(kind))
+                                        .text_wrapping(TextWrapping::Wrap)
                                         .font_size(13.5)
                                         .font_weight(FontWeight::SEMI_BOLD)
                                         .opacity(if available { 1.0 } else { 0.72 }),

@@ -14,17 +14,48 @@ online catalogs.
 | WinGet | Included with App Installer on Windows. Supports the `winget` and `msstore` sources |
 | Scoop | Uses the buckets available to Scoop |
 | Chocolatey | Requires version 2.0 or later |
-| npm, pip, Cargo, .NET Tool | Lists globally installed tools only |
+| npm, pnpm, Bun, pip, Cargo, .NET Tool | Lists globally installed tools only |
 | Windows PowerShell, PowerShell 7 | Lists installed modules |
 | vcpkg | Uses the configured triplet for installations |
 
-Missing managers do not appear in the table. PowerStore settings show the
-command or link you can use to install a manager yourself.
+### Install a missing manager
+
+Open **PowerStore → Settings → Package managers**, turn on the manager
+you want and choose **Install**. Review the additional software and
+permissions before confirming. Windows may prompt for administrator approval.
+
+- For a missing or outdated WinGet, choose **Open Store** and complete the
+  App Installer installation or update in Microsoft Store. PowerStore checks
+  for WinGet for three minutes. Use **Check again** in the manager details
+  if you finish later.
+- WinGet installs Node.js LTS for npm, Python 3.13 for pip, Rustup and Rust
+  for Cargo, and .NET SDK 10 for .NET tools. It also installs PowerShell 7
+  and Chocolatey. Windows PowerShell ships with Windows. For Chocolatey below
+  2.0, **Update** runs Chocolatey's own upgrade command.
+- WinGet installs standalone pnpm or the Bun runtime and package manager.
+  Neither option requires installing Node.js separately.
+- Scoop uses its official installer for your account. Run PowerKit without
+  elevation. vcpkg requires Git and installs under
+  `%LOCALAPPDATA%\PowerKit\Tools\vcpkg`. Both installations require permission
+  to run PowerShell scripts. PowerStore leaves your execution policy unchanged.
+
+Track or cancel installations outside Microsoft Store in **Operations**.
+PowerStore checks the manager and refreshes the list afterwards. If a
+custom program path is missing, correct it or restore automatic detection.
+The details also offer manual setup information. If an interrupted Scoop
+installation leaves a directory behind, review it before trying again.
+PowerStore preserves existing installation directories.
+
+PowerStore keeps a warning for each manager it cannot detect after setup.
+Dismiss the warning or check again. Detection clears the warning. If the
+first Python lacks pip, PowerStore tries `py` and then standalone `pip`.
+A custom path always takes precedence.
 
 ## The package table
 
 PowerStore shows the last saved list while it checks the managers in the
-background. **Updates available** comes first, followed by **Installed
+background. You can browse and filter the saved list. Package actions become
+available when the live list arrives. **Updates available** comes first, followed by **Installed
 applications**. A thin progress bar and a brief message below the title
 show the refresh status. The filters stay in place as the list changes.
 **Last checked** shows how long ago the last successful check ran. Hover
@@ -52,7 +83,7 @@ spelling.
 verify. If only some managers respond, you can still use the available
 results. If a refresh fails, the previous list stays on screen. Open
 **History** from the error message for details.
-If npm or pip returns an unreadable update list, those packages stay
+If npm, pnpm, Bun or pip returns an unreadable update list, those packages stay
 under **Not checked** until a comparison succeeds.
 
 ## Select, update or uninstall
@@ -85,6 +116,12 @@ again if prompted. A default install scope never determines which installation
 to remove. If PowerStore cannot identify a unique installation, refresh the
 list before trying again.
 
+The removal dialog shows the program path for command-line managers.
+Changing the path or disabling the manager cancels its pending operations.
+Select them again from the refreshed list. A changed program or Python
+environment invalidates earlier approvals. PowerShell removes only the
+reviewed module version.
+
 An **Unverified** label means PowerStore could not tell whether Microsoft Store
 manages the package. Choose **Refresh** to check again. Update and uninstall
 are unavailable for that package until PowerStore can verify its status.
@@ -109,6 +146,24 @@ A search may return results from only some sources. Use **History** on
 the error message to see which requests failed. If there are no matching
 uninstalled packages, try another name or source.
 
+### Choose between npm, pnpm and Bun
+
+If several managers find the same JavaScript package, the results show it
+once. Use **Install with** on that row to choose the manager for a single or
+batch installation. If a copy is already installed, its manager is shown
+first. Disabling the chosen manager clears the check mark for that package.
+
+Searches that include pnpm or Bun send the search text to the public npm
+registry. The notice under the search field follows your current source.
+To search only the registry configured for npm, choose **npm** as
+the source. Details and installations use the selected manager's own settings.
+
+PowerStore manages global tools only. Each installed copy has its own row
+and keeps its manager during updates, removal, export and import. Project
+dependencies stay untouched. PowerStore adds pnpm's global command directory
+to the pnpm process's search path only. You may need to add that directory
+to your terminal's PATH to run the tools there.
+
 ## Package details and install options
 
 Choose a package name to see its source, versions and, when available,
@@ -127,6 +182,10 @@ apply them now. If a value is invalid, your edits stay in the panel for
 correction and the operation does not start.
 
 ## Updates
+
+For npm, pnpm and Bun, a stable release ranks above the corresponding
+prerelease. For example, `1.0.0` is an update to `1.0.0-rc.1`. Versions
+that cannot be compared stay under **Not checked**.
 
 PowerStore checks for updates one minute after PowerKit starts and then at
 the interval you set. The tray menu shows the count. You can choose to get
@@ -233,3 +292,13 @@ administrator prompts, Chocolatey and vcpkg also await manual verification.
 The latest checks for changed installations, file errors, import limits
 and logo preferences used sample data. They have not been tried by hand
 with live managers or downloads.
+
+Manager setup views and queue behavior were exercised with synthetic data.
+Real manager installations, elevation prompts and the Store handoff have not been tried by hand.
+
+Global tool commands were tested with pnpm and Bun in isolated directories
+using sample packages. Both managers rejected an outdated removal approval
+after an update. Removal with a fresh approval succeeded. Python environment
+changes and PowerShell version selection used sample data. No real PowerShell
+module was removed. The manager picker and batch targets were tested
+with sample data. The full installation flow in WinUI still needs a manual check.

@@ -4,6 +4,7 @@ mod media_renamer;
 mod power_mouse;
 pub mod store_catalogue;
 pub mod store_drawer;
+pub mod store_setup;
 
 use crate::settings::AppLanguage;
 pub use faults::FaultStrings;
@@ -309,6 +310,8 @@ pub struct Strings {
     pub power_store_confirm_remove_one: &'static str,
     pub power_store_confirm_remove: &'static str,
     pub power_store_confirm_retry: &'static str,
+    pub power_store_manager_not_detected: &'static str,
+    pub power_store_app_installer_open_failed: &'static str,
     pub power_store_operation_unavailable: &'static str,
     pub power_store_more_actions: &'static str,
     pub power_store_clear_filter: &'static str,
@@ -855,6 +858,8 @@ const TR: Strings = Strings {
     power_store_confirm_remove_one: "Bu paket kaldırılsın mı?",
     power_store_confirm_remove: "Bu paketler kaldırılsın mı?",
     power_store_confirm_retry: "Mevcut seçeneklerle yeniden denensin mi?",
+    power_store_manager_not_detected: "Kurulum tamamlandı ancak paket yöneticisi algılanamadı. Ayarlarda program yolunu kontrol edip yeniden denetleyin.",
+    power_store_app_installer_open_failed: "Microsoft Store açılamadı. WinGet ayrıntılarındaki elle kurulum bağlantısını kullanın.",
     power_store_operation_unavailable: "Bu işlem artık kullanılamıyor. Listeyi yenileyin.",
     power_store_more_actions: "Diğer işlemler",
     power_store_clear_filter: "Aramayı temizle",
@@ -909,7 +914,7 @@ const TR: Strings = Strings {
     power_store_manager_checking: "Denetleniyor…",
     power_store_manager_not_found: "Bulunamadı",
     power_store_manager_version: "Sürüm",
-    power_store_manager_install_hint: "Kurulum bilgisi",
+    power_store_manager_install_hint: "Elle kurulum",
     power_store_manager_copy_hint: "Kopyala",
     power_store_manager_architecture: "WinGet için varsayılan mimari",
     power_store_manager_architecture_note: "Paket için bir mimari seçmediğinizde bu ayar kullanılır. Seçtiğiniz mimariye uygun bir yükleyici yoksa paket kurulamaz.",
@@ -1294,6 +1299,8 @@ const EN: Strings = Strings {
     power_store_confirm_remove_one: "Uninstall this package?",
     power_store_confirm_remove: "Uninstall the listed packages?",
     power_store_confirm_retry: "Retry with the current options?",
+    power_store_manager_not_detected: "Setup finished, but the manager was not detected. Check the program path in Settings and try detecting it again.",
+    power_store_app_installer_open_failed: "Could not open Microsoft Store. Use the manual installation link in WinGet details.",
     power_store_operation_unavailable: "This action is no longer available. Refresh the list.",
     power_store_more_actions: "More actions",
     power_store_clear_filter: "Clear search",
@@ -1348,7 +1355,7 @@ const EN: Strings = Strings {
     power_store_manager_checking: "Checking…",
     power_store_manager_not_found: "Not found",
     power_store_manager_version: "Version",
-    power_store_manager_install_hint: "How to install",
+    power_store_manager_install_hint: "Manual installation",
     power_store_manager_copy_hint: "Copy",
     power_store_manager_architecture: "Default architecture for WinGet",
     power_store_manager_architecture_note: "Used when no architecture is set for a package. You can install only packages that have a matching installer.",
@@ -1733,6 +1740,8 @@ const AR: Strings = Strings {
     power_store_confirm_remove_one: "هل تريد إزالة هذه الحزمة؟",
     power_store_confirm_remove: "هل تريد إزالة الحزم المدرجة؟",
     power_store_confirm_retry: "هل تريد إعادة المحاولة بالخيارات الحالية؟",
+    power_store_manager_not_detected: "اكتمل التثبيت، لكن لم يتم اكتشاف مدير الحزم. تحقق من مسار البرنامج في الإعدادات ثم أعد الفحص.",
+    power_store_app_installer_open_failed: "تعذر فتح Microsoft Store. استخدم رابط التثبيت اليدوي في تفاصيل WinGet.",
     power_store_operation_unavailable: "لم يعد هذا الإجراء متاحًا. حدّث القائمة.",
     power_store_more_actions: "إجراءات أخرى",
     power_store_clear_filter: "مسح البحث",
@@ -1787,7 +1796,7 @@ const AR: Strings = Strings {
     power_store_manager_checking: "جارٍ الفحص…",
     power_store_manager_not_found: "غير موجود",
     power_store_manager_version: "الإصدار",
-    power_store_manager_install_hint: "طريقة التثبيت",
+    power_store_manager_install_hint: "التثبيت اليدوي",
     power_store_manager_copy_hint: "نسخ",
     power_store_manager_architecture: "البنية الافتراضية لـ WinGet",
     power_store_manager_architecture_note: "يسري هذا الإعداد عند عدم اختيار بنية للحزمة. يتطلّب التثبيت ملف تثبيت متوافقًا مع البنية المختارة.",

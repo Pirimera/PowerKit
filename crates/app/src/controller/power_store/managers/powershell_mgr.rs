@@ -40,7 +40,7 @@ pub fn list_installed(
         &[
             "-NoProfile",
             "-Command",
-            "Get-InstalledModule | Select-Object Name,Version | ConvertTo-Json -Compress",
+            "Get-InstalledModule -ErrorAction Stop | Select-Object Name,@{Name='Version';Expression={[string]$_.Version}} | ConvertTo-Json -Compress",
         ],
     )?;
     // Outdated detection would need one gallery query per module; keep list local-only
@@ -157,7 +157,22 @@ pub fn run_operation(
             format!("Install-Module -Name '{id}' -Force -Scope CurrentUser -AllowClobber")
         }
         OperationKind::Update => format!("Update-Module -Name '{id}' -Force"),
-        OperationKind::Uninstall => format!("Uninstall-Module -Name '{id}' -Force -AllVersions"),
+        OperationKind::Uninstall => {
+            // Other installed versions were never part of the user's review.
+            let version = operation
+                .installed
+                .as_ref()
+                .map(|target| target.version.as_str())
+                .filter(|v| {
+                    !v.is_empty()
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+                })
+                .ok_or_else(|| CatalogError::Failed("Invalid installed module version".into()))?;
+            format!(
+                "Uninstall-Module -Name '{id}' -RequiredVersion '{version}' -Force -ErrorAction Stop"
+            )
+        }
     };
     on_progress(OperationProgress {
         stage: ProgressStage::Queued,

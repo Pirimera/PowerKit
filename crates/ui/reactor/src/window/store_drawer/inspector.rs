@@ -99,7 +99,7 @@ impl Shell {
         let source = if inspector.store_managed {
             t.power_store_source_store
         } else {
-            &inspector.key.source
+            source_caption(&inspector.key.source)
         };
         facts.push(fact_row(
             t.power_store_source,

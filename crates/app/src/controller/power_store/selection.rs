@@ -141,14 +141,21 @@ impl Session {
         let keys = &mut self.installed_index;
         keys.rebuild(&self.installed_packages);
         self.selected.retain(|key| keys.get(key).is_some());
-        self.discover_packages
-            .retain(|package| !keys.contains_key(&package.key));
+        self.discover_packages.retain(|package| {
+            !keys.contains_key(&package.key)
+                || (package.key.manager.is_js()
+                    && self
+                        .js_variants
+                        .get(&package.key.id)
+                        .is_some_and(|rows| rows.len() > 1))
+        });
         let available: BTreeSet<_> = self
             .discover_packages
             .iter()
             .map(|package| &package.key)
             .collect();
-        self.discover_selected.retain(|key| available.contains(key));
+        self.discover_selected
+            .retain(|key| available.contains(key) && !keys.contains_key(key));
         self.discover_descriptions
             .retain(|key, _| available.contains(key));
     }

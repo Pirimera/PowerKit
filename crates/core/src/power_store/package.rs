@@ -52,14 +52,15 @@ pub struct PackageSummary {
 
 impl PackageSummary {
     pub fn can_check_updates(&self) -> bool {
-        matches!(
-            self.key.manager,
-            ManagerKind::WinGet
-                | ManagerKind::Chocolatey
-                | ManagerKind::Scoop
-                | ManagerKind::Npm
-                | ManagerKind::Pip
-        ) && !self.key.source.eq_ignore_ascii_case("local")
+        (self.key.manager.is_js()
+            || matches!(
+                self.key.manager,
+                ManagerKind::WinGet
+                    | ManagerKind::Chocolatey
+                    | ManagerKind::Scoop
+                    | ManagerKind::Pip
+            ))
+            && !self.key.source.eq_ignore_ascii_case("local")
             && !self.key.is_own_package()
             && self
                 .version

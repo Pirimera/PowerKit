@@ -1,7 +1,7 @@
 # PowerStore design
 
 PowerStore supports WinGet, Scoop, Chocolatey and the developer CLIs (npm,
-pip, Cargo, .NET Tool, Windows PowerShell, PowerShell 7, vcpkg). The
+pnpm, Bun, pip, Cargo, .NET Tool, Windows PowerShell, PowerShell 7, vcpkg). The
 Power Store workspace (installed table, expandable catalogue and activity,
 settings and details drawers) loads package lists on a worker thread
 and runs a serial install / upgrade / uninstall queue. WinGet uses the
@@ -71,7 +71,7 @@ methods on `ManagerKind` in `crates/core/src/power_store/manager.rs`.
 | --- | --- |
 | WinGet (`winget` and `msstore` sources) | WinGet COM/WinRT API |
 | Scoop, Chocolatey | CLI with structured output where available |
-| npm, pip, Cargo, .NET Tool, Windows PowerShell, PowerShell 7, vcpkg | CLI |
+| npm, pnpm, Bun, pip, Cargo, .NET Tool, Windows PowerShell, PowerShell 7, vcpkg | CLI |
 
 The WinGet API (`Microsoft.Management.Deployment`) avoids parsing localized
 console output and reports typed progress. Other managers have no comparable
@@ -79,30 +79,54 @@ API; their adapters must pin the command shapes they rely on, prefer JSON
 output, and treat unparseable output as an operation error rather than guessing.
 
 A manager that is not installed is hidden from the pages and shown as "not
-installed" in PowerStore settings. PowerStore does not install managers itself.
+installed" in PowerStore settings. An enabled manager with automatic detection
+can offer a reviewed setup. The settings list and details share the same plan.
+A disabled manager or a missing custom path never silently changes to a new
+installation. Windows PowerShell is built in.
+
+Manager setup uses typed, fixed targets. The controller revalidates the review
+and the pending operation, and the Windows worker checks the program again
+before dispatch. History retries rebuild the plan and request approval again.
+Queue, progress, cancellation and the post-batch inventory check are shared
+with normal operations. Each successful or interrupted setup also triggers a
+program probe. Child processes see newly added machine and user PATH entries
+without changing the PowerKit process environment. Registry strings end at
+the first NUL. The session tracks each undetected manager separately.
+
+- The [App Installer](https://apps.microsoft.com/detail/9nblggh4nns1) handoff
+  opens the Store. The WinUI-free worker checks COM activation for up to three
+  minutes. Opening the Store never counts as a successful installation.
+- The WinGet worker uses the exact IDs in `ManagerSetup::package_id` for npm,
+  standalone pnpm (`pnpm.pnpm`), Bun (`Oven-sh.Bun`), pip, Cargo, .NET tools,
+  PowerShell 7 and [Chocolatey](https://docs.chocolatey.org/en-us/choco/setup/).
+  Chocolatey below 2.0 uses its own upgrade command.
+- [Scoop](https://github.com/ScoopInstaller/Install) verifies the installer
+  against a pinned SHA-256 before invoking Windows PowerShell. Update the
+  commit and digest together. [vcpkg](https://learn.microsoft.com/vcpkg/get_started/get-started)
+  checks the cloned tag against a pinned commit before bootstrapping. A
+  completed installation moves to the user's PowerKit Tools directory only
+  if the destination is free. Both flows retain the system script policy.
 
 Managers are identified by their icon in the settings drawers and the Source
 column. The icons are in `brand/package-managers/`, embedded by
 `window/manager_icon.rs`; most are unmodified copies of UniGetUI's (MIT) PNGs, and
 npm uses the npm organization avatar because UniGetUI's npm icon is the Node.js
-logo. The [asset notes](../brand/package-managers/README.md) record the
+logo. pnpm and Bun use their official artwork.
+The [asset notes](../brand/package-managers/README.md) record the
 upstream commit, license notice and trademark information. Windows PowerShell
 and PowerShell 7 share one icon. These embedded manager logos remain visible
 when the user disables the optional icon database. Replace or add icons only
 with assets whose license has been checked.
 
-Each manager has a switch in the settings drawer and a `>` button beside it that
-opens that manager's own drawer (with a back button to the settings drawer). The
-drawer shows the detected program (path, and the version the program reports while
-the manager is on; looked up off the UI thread each time the drawer opens or the
-switch or program changes, and never started for a switched-off manager), the
-install command or link to copy when the manager is missing (PowerStore never
-installs a manager itself), and a few deliberately small per-manager settings: a
-program path for CLI managers (overrides PATH discovery;
-a missing file is reported as "not installed", never replaced by another install;
-for pip it is `pip` itself or the Python that runs `-m pip`), a default install
-scope and a default installer architecture for WinGet, and a default triplet for
-vcpkg. Defaults apply only when a package has no value of its own, so the
+Each manager has a switch and a details button in the settings drawer.
+The detail view shows the program path, version and a manual installation
+link or command when available. A background probe runs when the drawer
+opens or the program or switch changes. Disabled managers are located
+without running them. A custom executable replaces PATH discovery. For pip,
+choose either pip or an interpreter that runs `-m pip`. PowerStore reports
+a missing custom file and offers to restore automatic detection.
+WinGet has default scope and architecture settings. vcpkg has a default
+triplet. Defaults apply only when a package has no value of its own, so the
 options editor never freezes a manager default into a package. The WinGet
 architecture restricts the installer choice (WinGet already prefers the native
 architecture), so a package without a matching installer fails to install; the
@@ -121,8 +145,8 @@ per-package; per-source toggles (for example `msstore`) and per-manager argument
 overrides are not offered.
 If App Installer / WinGet is missing or too old for the linked winmd, treat
 WinGet as unavailable the same way (no crash, no silent CLI fallback). Chocolatey
-below 2.0 is treated as missing (the `list`/`outdated` shapes used here require
-2.x).
+below 2.0 is marked as too old and offers an update. The `list` and
+`outdated` formats used here require Chocolatey 2.0 or later.
 
 ## Scoop and Chocolatey CLI
 
@@ -167,22 +191,42 @@ Results merge in a fixed order. Starting another search cancels superseded
 catalogue work without cancelling installations. Chocolatey checks its version
 inside its listing job, once per list.
 
-The process port exposes exit code, stdout and stderr separately. Only
-`npm outdated` accepts exit code 1 when the output contains valid, nonempty
-update data. An empty successful comparison and invalid JSON have different
-outcomes. A failed npm or pip comparison keeps installed rows unchecked.
+The process port exposes exit code, stdout and stderr separately.
+`npm outdated` and `pnpm outdated` accept exit code 1 only with valid, nonempty
+update data. A failed npm, pnpm, Bun or pip comparison keeps installed rows
+unchecked. Bun's global list and update table are parsed separately. Empty
+global installations skip the outdated command.
 
 | Manager | List | Updates | Discover | Ops |
 | --- | --- | --- | --- | --- |
 | npm | `npm list -g --depth=0 --json` | `npm outdated -g --json` | `npm search --json` | `npm i\|update\|un -g` |
+| pnpm | `pnpm list -g --depth=0 --json` | `pnpm outdated -g --json` | public npm registry | `pnpm add -g` / `update -g --latest` / `remove -g` |
+| Bun | `bun pm ls -g` | `bun outdated -g` | public npm registry | `bun add -g` / `update -g --latest` / `remove -g` |
 | pip | `python\|py -m pip list --format=json` | `list --outdated --format=json` | exact `pip index versions <id>` | `install` / `install -U` / `uninstall -y` |
 | Cargo | `cargo install --list` | no auto-outdated; Update = `--force` | `cargo search` | `install` / `install --force` / `uninstall` |
 | .NET Tool | `dotnet tool list -g` | Update = `dotnet tool update -g` | `dotnet tool search` | `tool install\|update\|uninstall -g` |
 | Windows PS / PS 7 | `Get-InstalledModule \| ConvertTo-Json` | no gallery poll on list | `Find-Module` JSON | `Install\|Update\|Uninstall-Module` |
 | vcpkg | `vcpkg list` | Update = reinstall | `vcpkg search` | `install` / `remove` |
 
-Parser fixtures for these shapes live beside the Scoop/Chocolatey unit tests in
-`crates/core/src/power_store/tests.rs`. The hand-run probe
+Each discovery request owns a `managers/js_registry.rs` search. Enabled,
+available pnpm and Bun share one cancellable public npm registry query
+for the search text. npm uses its configured CLI registry. Details use
+`npm view`, `pnpm view` or `bun info` with the selected program. The optional
+`live_registry_search_returns_typescript` test exercises the public endpoint.
+pnpm child processes receive a PATH that includes their global command
+directory, without editing the user's environment. The public registry
+notice follows the current draft source. JavaScript version comparisons
+use SemVer precedence. Invalid values leave update status unchecked.
+
+Only discovery groups JavaScript rows by exact registry name, including
+the scope. Each option keeps the source's own version and package key.
+An installed option takes precedence. An explicit change transfers a check
+mark only to an eligible target. A manager becoming unavailable clears that
+selection. Installed packages, jobs, history and transfers keep separate
+manager keys. Package operations reject paths, flags and version selectors.
+
+Parser fixtures live in `crates/core/src/power_store/tests.rs` and
+`crates/core/src/power_store/global_js.rs`. The hand-run probe
 `probe_lists_packages_from_the_installed_managers` lists packages and versions
 from the managers installed on the machine; vcpkg and Chocolatey have not been
 exercised that way.
@@ -301,7 +345,7 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   Status separates actionable, current, ignored or skipped, and unchecked
   packages. A comparison without a result cannot mark a package current.
   Partial manager failures keep the successful rows and report the failed
-  sources. A failed npm, pip or Chocolatey outdated query also preserves that
+  sources. A failed npm, pnpm, Bun, pip or Chocolatey comparison also preserves that
   manager's installed packages. The session carries each manager identity
   separately from its diagnostic text. Shortening a long message for history
   preserves the source list and the distinction between a partial and total
@@ -318,7 +362,7 @@ virtualized (`ItemsRepeater` with a lazy source), so only the rows on screen are
   `CatalogPackageMetadata.Icons`; (3) otherwise UniGetUI's public icon database
   (`screenshot-database-v2.json` from the MIT-licensed UniGetUI repository,
   cached daily as `%LOCALAPPDATA%\PowerKit\icon-database.json`), which carries
-  logos for Scoop, Chocolatey, npm, pip, Cargo and WinGet packages. Database keys
+  logos for Scoop, Chocolatey, npm, pnpm, Bun, pip, Cargo and WinGet packages. Database keys
   follow UniGetUI's `GenerateIconId` and lookup order (`icon_db.rs`):
   `{Manager}.{id}`, the raw WinGet id, then the manager-specific id (WinGet drops
   the publisher or the `MSIX\`/`ARP\` prefix, Scoop drops the bucket and `.app`,
@@ -395,6 +439,16 @@ automatically.
   package that moved into the same position. Clear pending leaves the running
   item alone. WinGet cancellation may wait for an external installer to finish
   a stage. Shutdown requests cancellation, waits up to two seconds and detaches.
+- Cached rows are read-only until a live inventory arrives. Each CLI listing
+  captures a session-only program identity. The active Python environment
+  is checked even when the launcher path stays the same. An interpreter
+  without pip gives way to the next candidate only on confirmed absence.
+  Program edits revoke pending work for the affected manager.
+- CLI updates and removals re-read the manager's local list on the worker.
+  The same executable handles verification and dispatch. A missing, changed
+  or ambiguous target stops the operation. PowerShell uses `-RequiredVersion`.
+  On ARM64, pnpm and Bun updated a test tool against a loopback registry,
+  rejected a stale removal approval and removed the reviewed current version.
 - Each queued update or removal carries the installed version and scope along
   with the manager, source and package ID. The session rechecks eligibility
   and identity before starting it. A changed installation invalidates the

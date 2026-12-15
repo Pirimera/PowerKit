@@ -95,6 +95,27 @@ fn required_text(value: &json::Value, key: &str) -> Option<String> {
     value.str_field(key).filter(|text| !text.trim().is_empty())
 }
 
+/// A registry package name, never a URL, local path, command flag, version
+/// specifier or git shorthand. Older published names may use ASCII capitals.
+pub fn valid_js_package_id(id: &str) -> bool {
+    let part = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with(['.', '-'])
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~'))
+    };
+    if id.len() > 214 {
+        return false;
+    }
+    match id.strip_prefix('@') {
+        Some(pair) => pair
+            .split_once('/')
+            .is_some_and(|(scope, name)| part(scope) && part(name)),
+        None => part(id),
+    }
+}
+
 /// `npm list -g --depth=0 --json` may omit dependencies for an empty tree.
 pub fn parse_npm_list_json(text: &str) -> Option<Vec<(String, String)>> {
     let root = json::parse(text)?;
@@ -139,11 +160,18 @@ pub fn parse_npm_outdated_json(text: &str) -> Option<Vec<(String, String)>> {
     Some(packages)
 }
 
-/// `npm search --json` array of `{name, version, description}`.
+/// npm CLI arrays and the public registry's objects[].package envelope.
 pub fn parse_npm_search_json(text: &str) -> Option<Vec<(String, String, String)>> {
     let root = json::parse(text)?;
     let mut packages = Vec::new();
-    for object in root.as_array()? {
+    let registry = root.get("objects");
+    let rows = registry.unwrap_or(&root).as_array()?;
+    for item in rows {
+        let object = if registry.is_some() {
+            item.get("package")?
+        } else {
+            item
+        };
         let name = required_text(object, "name")?;
         let version = object.str_field("version").unwrap_or_default();
         let description = object.str_field("description").unwrap_or_default();

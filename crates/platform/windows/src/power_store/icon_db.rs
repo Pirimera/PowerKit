@@ -71,7 +71,8 @@ fn manager_label(manager: ManagerKind) -> &'static str {
         ManagerKind::WinGet => "Winget",
         ManagerKind::Scoop => "Scoop",
         ManagerKind::Chocolatey => "Chocolatey",
-        ManagerKind::Npm => "Npm",
+        // Registry packages share artwork regardless of the global installer.
+        ManagerKind::Npm | ManagerKind::Pnpm | ManagerKind::Bun => "Npm",
         ManagerKind::Pip => "Pip",
         ManagerKind::Cargo => "Cargo",
         ManagerKind::DotnetTool => ".NET Tool",
@@ -294,6 +295,14 @@ mod tests {
         assert_eq!(ids, ["winget.git.git", "git.git", "git"]);
         let ids = lookup_ids(&key(ManagerKind::Scoop, "scoop", "extras/ripgrep"));
         assert_eq!(ids, ["scoop.ripgrep", "ripgrep"]);
+    }
+
+    #[test]
+    fn js_managers_share_package_artwork_without_losing_scope() {
+        for manager in ManagerKind::JS {
+            let ids = lookup_ids(&key(manager, manager.as_str(), "@types/node"));
+            assert_eq!(ids, ["npm.@types/node", "@types-node"]);
+        }
     }
 
     #[test]

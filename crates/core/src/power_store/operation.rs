@@ -98,8 +98,20 @@ impl InstalledTarget {
     }
 }
 
+/// The CLI and environment that supplied an inventory. Session only. Never
+/// deserialize a program from a package document, history record or cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagerProgram {
+    pub executable: String,
+    pub configured: Option<String>,
+    pub environment: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedOperation {
+    pub program: Option<std::sync::Arc<ManagerProgram>>,
+    /// Set only for a reviewed manager setup, never for a package import or CLI request.
+    pub setup: Option<ManagerSetup>,
     pub kind: OperationKind,
     pub key: PackageKey,
     pub name: String,

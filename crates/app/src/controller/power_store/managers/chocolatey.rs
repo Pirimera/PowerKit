@@ -32,13 +32,17 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
         &program,
         &["list", "--limit-output", "--no-progress", "--no-color"],
     )?;
-    let outdated = cx.update_output(
-        ManagerKind::Chocolatey,
-        cx.run_output(
-            &program,
-            &["outdated", "--limit-output", "--no-progress", "--no-color"],
-        ),
-    );
+    let outdated = if cx.checking_target() {
+        None
+    } else {
+        cx.update_output(
+            ManagerKind::Chocolatey,
+            cx.run_output(
+                &program,
+                &["outdated", "--limit-output", "--no-progress", "--no-color"],
+            ),
+        )
+    };
     let updates = parse_choco_outdated_rows(outdated.as_deref().unwrap_or_default());
     let mut packages = Vec::new();
     for (id, version) in parse_choco_limit_rows(&listed) {
@@ -197,11 +201,13 @@ fn choco_program(cx: &Cx) -> Option<PathBuf> {
     cx.resolve_program(ManagerKind::Chocolatey, || cx.find("choco"))
 }
 
-fn version_ok(cx: &Cx, program: &Path) -> Result<bool, CatalogError> {
+pub(super) fn version_ok(cx: &Cx, program: &Path) -> Result<bool, CatalogError> {
     let text = cx
         .run_output(program, &["--version"])
         .or_else(|_| cx.run_output(program, &["-v"]))?;
-    Ok(parse_choco_major(&text).is_some_and(|major| major >= MIN_MAJOR))
+    parse_choco_major(&text)
+        .map(|major| major >= MIN_MAJOR)
+        .ok_or_else(|| CatalogError::Failed("Cannot verify the Chocolatey CLI version".into()))
 }
 
 fn parse_choco_major(text: &str) -> Option<u64> {

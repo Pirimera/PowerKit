@@ -829,6 +829,8 @@ mod tests {
             updated_at: None,
         };
         let mut op = QueuedOperation {
+            setup: None,
+            program: None,
             kind: OperationKind::Uninstall,
             name: row.name.clone(),
             key: row.key.clone(),

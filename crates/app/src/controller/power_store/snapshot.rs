@@ -28,6 +28,9 @@ impl Session {
         row.removable = caps.remove;
         row.unchecked |= !caps.managed;
         row.installable = discover && caps.install;
+        if discover && package.key.manager.is_js() {
+            self.populate_installer(&mut row, prefs);
+        }
         row
     }
 
@@ -157,7 +160,10 @@ impl Session {
             history_head: self.history_head,
             retry_checking: self.retry_lookup.is_some(),
             import: self.import_preview(prefs),
-            notice: self.notice.clone(),
+            notice: self
+                .visible_setup_warning()
+                .map(Notice::ManagerNotDetected)
+                .or_else(|| self.notice.clone()),
             problem: self.problems.front().cloned(),
             focus_problem: self.focus_problem.clone(),
             diagnostics: self.diagnostics.iter().cloned().collect(),
@@ -178,6 +184,8 @@ impl Session {
             show_ids: prefs.show_ids,
             show_dates: prefs.show_dates,
             managers: self.managers.clone(),
+            manager_setups: self.manager_setup_states(prefs),
+            undetected_setups: self.undetected_setups.clone(),
             manager_settings: prefs.managers.clone(),
             manager_probes: self
                 .probes

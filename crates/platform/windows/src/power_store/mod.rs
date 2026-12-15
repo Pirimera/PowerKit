@@ -2,11 +2,13 @@
 //! its catalog: WinGet Packaged COM through a worker child, the CLI managers, logos
 //! and file dialogs.
 pub mod arp;
+mod bootstrap;
 pub mod broker;
 pub mod catalog;
 pub mod cli_process;
 pub mod file_dialog;
 pub mod file_write;
+mod http;
 pub mod icon_db;
 pub mod icons;
 mod port;

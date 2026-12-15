@@ -5,6 +5,22 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- PowerStore keeps cached packages read-only and verifies the program and
+  installed copy again before an update or removal. PowerShell removes only
+  the reviewed module version.
+- PowerStore now detects alternative pip installations, retains warnings for
+  each missing manager and handles padded Windows PATH values. JavaScript
+  updates use SemVer. The public registry notice follows the search source.
+
+- PowerStore now manages global pnpm and Bun tools. Search results for the
+  same JavaScript package share a manager picker. Installed copies keep
+  separate updates, removals and export entries for npm, pnpm and Bun.
+
+- PowerStore settings can install missing package managers and update
+  unsupported WinGet and Chocolatey versions. Review the additional software
+  before confirming. WinGet setup opens App Installer in Microsoft Store.
+  Other installations use the Operations queue and refresh the package list.
+
 - PowerStore rechecks the installed version and scope before removal. If a
   queued package changes, its old approval expires. Ambiguous WinGet matches
   and MSIX packages whose Store ownership is unknown are blocked.

@@ -11,25 +11,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::{
-    Foundation::Uri,
-    Web::Http::HttpClient,
-    Win32::{
-        Foundation::HGLOBAL,
-        Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-            GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-            WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICConvertBitmapSource,
-            WICDecodeMetadataCacheOnDemand,
-        },
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize, STREAM_SEEK_CUR, STREAM_SEEK_SET,
-            StructuredStorage::CreateStreamOnHGlobal,
-        },
-        UI::WindowsAndMessaging::HICON,
+use windows::Win32::{
+    Foundation::HGLOBAL,
+    Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+        GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+        WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICConvertBitmapSource,
+        WICDecodeMetadataCacheOnDemand,
     },
-    core::{HSTRING, Interface},
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, STREAM_SEEK_CUR, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
+    },
+    UI::WindowsAndMessaging::HICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW};
 
@@ -46,7 +40,6 @@ const BULK_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// A failed lookup is not repeated for this long (UniGetUI retries on a similar interval).
 const FAILED_RETRY: Duration = Duration::from_secs(10 * 60);
 const DOWNLOAD_WORKERS: usize = 6;
-const USER_AGENT: &str = "PowerKit";
 
 enum Entry {
     Ready(Arc<[u8]>),
@@ -159,7 +152,7 @@ pub fn prefetch_remote(locations: &[String], cancelled: &AtomicBool, on_ready: &
 
 /// Downloads an HTTPS body for the icon database refresh. Worker thread only.
 pub fn download_url(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
-    download_http(url, max_bytes, BULK_DOWNLOAD_TIMEOUT)
+    super::http::download(url, max_bytes, BULK_DOWNLOAD_TIMEOUT, None)
 }
 
 fn resolve_local(encoder: &PngEncoder, location: &str) -> Option<Vec<u8>> {
@@ -174,7 +167,7 @@ fn resolve_remote(encoder: &PngEncoder, url: &str) -> Option<Vec<u8>> {
     if let Some(png) = path.as_ref().and_then(|path| read_disk_icon(path)) {
         return Some(png);
     }
-    let bytes = download_http(url, MAX_ICON_DOWNLOAD_BYTES, ICON_DOWNLOAD_TIMEOUT)?;
+    let bytes = super::http::download(url, MAX_ICON_DOWNLOAD_BYTES, ICON_DOWNLOAD_TIMEOUT, None)?;
     let png = encoder.encode_image_bytes(&bytes)?;
     if let Some(path) = path {
         write_disk_icon(&path, &png);
@@ -222,45 +215,6 @@ fn write_disk_icon(path: &Path, png: &[u8]) {
     }
 }
 
-fn download_http(url: &str, max_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
-    if !is_http_url(url) {
-        return None;
-    }
-    // WinRT HttpClient on a worker thread; poll instead of blocking the apartment.
-    let client = HttpClient::new().ok()?;
-    // Some image hosts reject requests without a product token.
-    if let Ok(headers) = client.DefaultRequestHeaders()
-        && let Ok(agents) = headers.UserAgent()
-    {
-        let _ = agents.TryParseAdd(&HSTRING::from(USER_AGENT));
-    }
-    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
-    let op = client.GetBufferAsync(&uri).ok()?;
-    let started = Instant::now();
-    let buffer = loop {
-        match op.Status() {
-            Ok(windows_future::AsyncStatus::Started) => {
-                if started.elapsed() > timeout {
-                    if let Ok(info) = op.cast::<windows_future::IAsyncInfo>() {
-                        let _ = info.Cancel();
-                    }
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Ok(windows_future::AsyncStatus::Completed) => break op.GetResults().ok()?,
-            _ => return None,
-        }
-    };
-    let length = buffer.Length().ok()? as usize;
-    if length == 0 || length > max_bytes {
-        return None;
-    }
-    let reader = windows::Storage::Streams::DataReader::FromBuffer(&buffer).ok()?;
-    let mut bytes = vec![0u8; length];
-    reader.ReadBytes(&mut bytes).ok()?;
-    Some(bytes)
-}
 /// Splits a `DisplayIcon` value into an existing file path and icon index.
 fn parse_location(raw: &str) -> Option<(String, i32)> {
     let trimmed = raw.trim().trim_matches('"').trim();

@@ -26,9 +26,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod discovery;
 mod listing;
 mod logo_loader;
+mod manager_setup;
 pub mod managers;
+pub use manager_setup::ManagerSetupState;
+pub use powerkit_core::power_store::ManagerSetup;
 mod navigation;
 mod operations;
 mod persistence;
@@ -78,9 +82,13 @@ pub struct ManagerStatus {
     pub presence: ManagerPresence,
 }
 
-/// Installed rows plus manager presence; `store_managed` keys are rows the
-/// platform's own store delivers and PowerStore must not update or remove.
+/// Commands that supplied the accepted inventory. Never persisted.
+pub type ProgramMap = BTreeMap<ManagerKind, Arc<powerkit_core::power_store::ManagerProgram>>;
+
+/// Installed rows plus manager presence and Store ownership.
 pub struct InstalledList {
+    /// A catalog without CLI providers can omit the map.
+    pub programs: Option<ProgramMap>,
     pub packages: Vec<PackageSummary>,
     pub managers: Vec<ManagerStatus>,
     pub store_managed: BTreeSet<PackageKey>,
@@ -151,6 +159,8 @@ pub enum RowOperation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageRow {
     pub key: PackageKey,
+    /// Choices in a single Discover result. Installed rows keep their own manager.
+    pub install_managers: Vec<ManagerKind>,
     /// Queued or running operation for this package; shown on its own row.
     pub operation: Option<RowOperation>,
     pub name: String,
@@ -208,6 +218,7 @@ impl PackageRow {
             .unwrap_or_default();
         Self {
             key: package.key.clone(),
+            install_managers: Vec::new(),
             operation: None,
             name: package.name.clone(),
             version: package.version.clone().unwrap_or_default(),
@@ -329,6 +340,8 @@ enum ActiveDrawer {
 /// One-shot feedback banner shown on the Power Store page or drawer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
+    AppInstallerOpenFailed,
+    ManagerNotDetected(ManagerKind),
     HistoryReadFailed,
     HistoryWriteFailed,
     CacheWriteFailed,
@@ -383,6 +396,7 @@ pub enum Action {
     },
     ExitDiscover,
     SetDiscoverSelected(PackageKey, bool),
+    SetInstallManager(PackageKey, ManagerKind),
     ClearDiscoverSelection,
     SetSelected(PackageKey, bool),
     SetSelectAllVisible(bool),
@@ -424,6 +438,8 @@ pub enum Action {
     SetManagerEnabled(ManagerKind, bool),
     /// Opens one manager's detail drawer from the settings drawer.
     OpenManagerDrawer(ManagerKind),
+    RequestManagerSetup(ManagerKind),
+    RecheckManager(ManagerKind),
     /// Goes back from a manager's detail drawer to the settings drawer.
     ShowSettingsDrawer,
     /// Opens a file dialog to choose the program a CLI manager runs.
@@ -502,6 +518,8 @@ pub struct Snapshot {
     pub show_ids: bool,
     pub show_dates: bool,
     pub managers: Vec<ManagerStatus>,
+    pub manager_setups: BTreeMap<ManagerKind, ManagerSetupState>,
+    pub undetected_setups: BTreeSet<ManagerKind>,
     /// Saved per-manager settings; managers not listed use the defaults.
     pub manager_settings: BTreeMap<ManagerKind, ManagerSettings>,
     /// Program path and version looked up when a manager's drawer was opened or edited.
@@ -574,6 +592,8 @@ impl Default for Snapshot {
             show_dates: true,
             // Located on a worker by `refresh_managers`; the UI thread never probes here.
             managers: Vec::new(),
+            manager_setups: BTreeMap::new(),
+            undetected_setups: BTreeSet::new(),
             manager_settings: BTreeMap::new(),
             manager_probes: BTreeMap::new(),
         }
@@ -602,11 +622,13 @@ pub struct Session {
     discover_source: Option<String>,
     query: ListViewQuery,
     installed_packages: Vec<PackageSummary>,
+    programs: Option<ProgramMap>,
     installed_index: selection::InstalledIndex,
     /// Installed rows whose MSIX package Microsoft Store delivers (from the last list load).
     store_managed: BTreeSet<PackageKey>,
     store_unverified: BTreeSet<PackageKey>,
     discover_packages: Vec<PackageSummary>,
+    js_variants: BTreeMap<String, Vec<PackageSummary>>,
     discover_selected: BTreeSet<PackageKey>,
     discover_descriptions: BTreeMap<PackageKey, String>,
     discover_issues: Vec<ManagerIssue>,
@@ -658,6 +680,11 @@ pub struct Session {
     history: History,
     history_head: i64,
     managers: Vec<ManagerStatus>,
+    store_watch: Option<manager_setup::StoreWatch>,
+    // Whether the installer reported success, pending a fresh inventory.
+    setup_checks: BTreeMap<ManagerKind, bool>,
+    // A batch can leave more than one manager missing after a successful exit.
+    undetected_setups: BTreeSet<ManagerKind>,
     probes: BTreeMap<ManagerKind, ProbeEntry>,
     probe_serial: u64,
     logos: logo_loader::Logos,
@@ -674,10 +701,12 @@ impl Session {
             discover_source: None,
             query: ListViewQuery::default(),
             installed_packages: Vec::new(),
+            programs: None,
             installed_index: Default::default(),
             store_managed: BTreeSet::new(),
             store_unverified: BTreeSet::new(),
             discover_packages: Vec::new(),
+            js_variants: BTreeMap::new(),
             discover_selected: BTreeSet::new(),
             discover_descriptions: BTreeMap::new(),
             discover_issues: Vec::new(),
@@ -725,6 +754,9 @@ impl Session {
             history: History::default(),
             history_head: 0,
             managers: Vec::new(),
+            store_watch: None,
+            setup_checks: BTreeMap::new(),
+            undetected_setups: BTreeSet::new(),
             probes: BTreeMap::new(),
             probe_serial: 0,
             logos: Default::default(),
@@ -836,6 +868,10 @@ impl Session {
     }
 
     pub fn dismiss_notice(&mut self) {
+        if let Some(manager) = self.visible_setup_warning() {
+            self.undetected_setups.remove(&manager);
+            return;
+        }
         self.notice = None;
         self.last = None;
     }
@@ -952,6 +988,9 @@ impl Session {
         self.progress = None;
         self.cancel = None;
         self.cancelling = false;
+        self.store_watch = None;
+        self.setup_checks.clear();
+        self.undetected_setups.clear();
         self.jobs.clear();
         self.discover_cancel
             .store(true, std::sync::atomic::Ordering::Release);
@@ -986,12 +1025,17 @@ impl Session {
         let list_changed = self.poll_list();
         let notify = self.take_check_notification(prefs);
         let job_changed = self.poll_jobs();
+        if list_changed || job_changed {
+            self.reconcile_install_managers(prefs);
+        }
+        let store_changed = self.poll_store_watch(prefs, Instant::now());
         let retry_changed = self.poll_retry(prefs);
         let icon_changed = self.poll_icons();
         let files_changed = self.poll_files();
         (
             list_changed
                 || op_changed
+                || store_changed
                 || job_changed
                 || retry_changed
                 || icon_changed

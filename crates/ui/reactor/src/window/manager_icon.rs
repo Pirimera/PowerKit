@@ -1,7 +1,6 @@
 //! Package manager icons, embedded from `brand/package-managers`.
 //!
-//! The PNGs come from UniGetUI (MIT); see the README beside them for provenance and
-//! the logos' own trademark ownership.
+//! The README beside the PNGs records the upstream projects, license and trademarks.
 use powerkit_core::power_store::ManagerKind;
 use windows_reactor::*;
 
@@ -9,6 +8,8 @@ const WINGET: &[u8] = include_bytes!("../../../../../brand/package-managers/wing
 const SCOOP: &[u8] = include_bytes!("../../../../../brand/package-managers/scoop.png");
 const CHOCOLATEY: &[u8] = include_bytes!("../../../../../brand/package-managers/chocolatey.png");
 const NPM: &[u8] = include_bytes!("../../../../../brand/package-managers/npm.png");
+const PNPM: &[u8] = include_bytes!("../../../../../brand/package-managers/pnpm.png");
+const BUN: &[u8] = include_bytes!("../../../../../brand/package-managers/bun.png");
 const PIP: &[u8] = include_bytes!("../../../../../brand/package-managers/pip.png");
 const CARGO: &[u8] = include_bytes!("../../../../../brand/package-managers/cargo.png");
 const DOTNET: &[u8] = include_bytes!("../../../../../brand/package-managers/dotnet.png");
@@ -22,6 +23,8 @@ fn png(kind: ManagerKind) -> &'static [u8] {
         ManagerKind::Scoop => SCOOP,
         ManagerKind::Chocolatey => CHOCOLATEY,
         ManagerKind::Npm => NPM,
+        ManagerKind::Pnpm => PNPM,
+        ManagerKind::Bun => BUN,
         ManagerKind::Pip => PIP,
         ManagerKind::Cargo => CARGO,
         ManagerKind::DotnetTool => DOTNET,

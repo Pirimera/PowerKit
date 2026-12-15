@@ -35,6 +35,9 @@ impl PackageCatalog for Catalog {
     fn list_installed(&self) -> Result<InstalledList, CatalogError> {
         managers().list_installed()
     }
+    fn inventory(&self) -> Result<InstalledList, (CatalogError, Vec<ManagerStatus>)> {
+        managers().inventory()
+    }
     fn search(
         &self,
         query: &str,
@@ -56,6 +59,9 @@ impl PackageCatalog for Catalog {
     fn probe_manager(&self, kind: ManagerKind) -> ManagerProbe {
         managers().probe(kind)
     }
+    fn app_installer_ready(&self) -> bool {
+        managers().is_enabled(ManagerKind::WinGet) && broker::app_installer_ready()
+    }
     fn prepare(&self, operation: QueuedOperation) -> Prepared {
         // One handle reaches the WinGet child's stdin, the other a CLI
         // program's process, once the operation has started one; cancelling
@@ -69,6 +75,15 @@ impl PackageCatalog for Catalog {
                 cli_hook.cancel();
             }),
             run: Box::new(move |progress| {
+                if let Some(setup) = operation.setup {
+                    if cli.is_cancelled() {
+                        return Err(CatalogError::Cancelled);
+                    }
+                    managers().validate_setup(&operation)?;
+                    if matches!(setup.manager, ManagerKind::Scoop | ManagerKind::Vcpkg) {
+                        return super::bootstrap::install(setup.manager, &cli, progress);
+                    }
+                }
                 match managers().run_operation(&operation, &cli, &mut *progress) {
                     Some(result) => result,
                     // WinGet runs its own operations.

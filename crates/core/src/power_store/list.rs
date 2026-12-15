@@ -148,6 +148,8 @@ pub fn available_sources(packages: &[PackageSummary]) -> Vec<String> {
         "chocolatey",
         "scoop",
         "npm",
+        "pnpm",
+        "bun",
         "pip",
         "cargo",
         "dotnet",

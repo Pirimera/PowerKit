@@ -87,6 +87,7 @@ pub enum Step {
 pub enum Destination {
     /// Where the system store lists pending updates.
     StoreUpdates,
+    AppInstaller,
     /// The system's color settings.
     SystemColors,
 }
@@ -319,6 +320,9 @@ impl App {
                     .request_operation(kind, &key, &self.prefs.power_store)
             }
             Then::RelistManager(kind) => {
+                self.power_store.manager_changed(kind);
+                self.power_store
+                    .reconcile_install_managers(&self.prefs.power_store);
                 self.power_store.refresh_installed(true);
                 // The drawer shows the program and version, which the edit may have changed.
                 self.power_store.probe_manager(kind);
@@ -699,13 +703,24 @@ impl App {
             StoreAction::SetDiscoverSelected(key, selected) => {
                 store.set_discover_selected(key, selected)
             }
+            StoreAction::SetInstallManager(key, manager) => {
+                store.set_install_manager(&key, manager, &self.prefs.power_store)
+            }
             StoreAction::ClearDiscoverSelection => store.clear_discover_selection(),
             StoreAction::StartDiscover { query, source } => store.start_discover(query, source),
             StoreAction::ExitDiscover => store.exit_discover(),
             StoreAction::Queue(kind, key, _) => {
                 store.request_operation(kind, &key, &self.prefs.power_store)
             }
-            StoreAction::Confirm(id) => store.confirm(id, &self.prefs.power_store),
+            StoreAction::Confirm(id) => {
+                if store.confirm(id, &self.prefs.power_store) {
+                    return Step::Open(Destination::AppInstaller);
+                }
+            }
+            StoreAction::RequestManagerSetup(kind) => {
+                store.request_manager_setup(kind, &self.prefs.power_store)
+            }
+            StoreAction::RecheckManager(kind) => store.recheck_manager(kind),
             StoreAction::CancelConfirmation => store.cancel_confirmation(),
             StoreAction::Retry(entry) => store.retry(entry, &self.prefs.power_store),
             StoreAction::QueueSelected(kind) => {

@@ -25,7 +25,9 @@ pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogErr
     let text = cx.run_output(&program, &["export"])?;
     let mut packages = parse_scoop_export(&text)
         .ok_or_else(|| CatalogError::Failed("Scoop export JSON could not be parsed".into()))?;
-    apply_bucket_updates(cx, &mut packages);
+    if !cx.checking_target() {
+        apply_bucket_updates(cx, &mut packages);
+    }
     Ok(Some(packages))
 }
 

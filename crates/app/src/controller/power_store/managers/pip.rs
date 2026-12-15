@@ -15,26 +15,45 @@ pub fn is_available(cx: &Cx) -> bool {
     locate_pip(cx).is_some()
 }
 
+/// Only offer Python setup when all detected interpreters explicitly lack
+/// pip and there is no standalone command. Never override a selected path.
+pub(super) fn runtime_only(cx: &Cx) -> bool {
+    cx.is_enabled(ManagerKind::Pip)
+        && cx.custom_executable(ManagerKind::Pip).is_none()
+        && locate_pip(cx).is_some()
+        && pip_invocation(cx).is_none()
+}
+
 pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogError> {
     let Some((program, prefix)) = pip_invocation(cx) else {
         return Ok(None);
     };
-    let listed = pip_output(cx, &program, &prefix, &["list", "--format=json"])?;
+    let listed = match pip_output(cx, &program, &prefix, &["list", "--format=json"]) {
+        Err(CatalogError::Failed(_)) if !cx.checking_target() && runtime_only(cx) => {
+            return Ok(None);
+        }
+        other => other?,
+    };
     let installed = parse_pip_list_json(&listed)
         .ok_or_else(|| CatalogError::Failed("invalid JSON from pip list".into()))?;
-    let updates = cx.update_output(
-        ManagerKind::Pip,
-        pip_output(
-            cx,
-            &program,
-            &prefix,
-            &["list", "--outdated", "--format=json"],
+    let updates = if cx.checking_target() {
+        None
+    } else {
+        cx.update_output(
+            ManagerKind::Pip,
+            pip_output(
+                cx,
+                &program,
+                &prefix,
+                &["list", "--outdated", "--format=json"],
+            )
+            .and_then(|text| {
+                parse_pip_outdated_json(&text).ok_or_else(|| {
+                    CatalogError::Failed("invalid JSON from pip list --outdated".into())
+                })
+            }),
         )
-        .and_then(|text| {
-            parse_pip_outdated_json(&text)
-                .ok_or_else(|| CatalogError::Failed("invalid JSON from pip list --outdated".into()))
-        }),
-    );
+    };
     let updates = updates.map(|rows| {
         rows.into_iter()
             .map(|(name, _, latest)| (name.to_ascii_lowercase(), latest))
@@ -176,11 +195,20 @@ pub fn run_operation(
     Ok(())
 }
 
-fn pip_invocation(cx: &Cx) -> Option<(PathBuf, Vec<String>)> {
+/// Worker-only resolution shared by inventory, probes, discovery and operations.
+/// An inconclusive probe keeps the first interpreter so that a transient
+/// failure cannot silently redirect a package operation to another environment.
+pub(super) fn pip_invocation(cx: &Cx) -> Option<(PathBuf, Vec<String>)> {
     if !cx.is_enabled(ManagerKind::Pip) {
         return None;
     }
-    locate_pip(cx)
+    if let Some(pinned) = cx.pinned_program(ManagerKind::Pip) {
+        return Some(pinned);
+    }
+    if cx.custom_executable(ManagerKind::Pip).is_some() {
+        return locate_pip(cx);
+    }
+    path_invocation(cx, true)
 }
 
 /// Program plus leading arguments, whatever the on/off switch says. A custom program is
@@ -201,11 +229,25 @@ pub(super) fn locate_pip(cx: &Cx) -> Option<(PathBuf, Vec<String>)> {
             (custom, prefix)
         });
     }
-    if let Some(python) = cx.find("python") {
-        return Some((python, vec!["-m".into(), "pip".into()]));
-    }
-    if let Some(py) = cx.find("py") {
-        return Some((py, vec!["-m".into(), "pip".into()]));
+    path_invocation(cx, false)
+}
+
+fn path_invocation(cx: &Cx, check_module: bool) -> Option<(PathBuf, Vec<String>)> {
+    const CHECK: &str = "import importlib.util; print(importlib.util.find_spec('pip') is None)";
+    for name in ["python", "py"] {
+        let Some(program) = cx.find(name) else {
+            continue;
+        };
+        if check_module
+            && cx.query(&program, &["-c", CHECK]).is_ok_and(|output| {
+                output.code == Some(0)
+                    && output.stdout.trim() == "True"
+                    && output.stderr.trim().is_empty()
+            })
+        {
+            continue;
+        }
+        return Some((program, vec!["-m".into(), "pip".into()]));
     }
     cx.find("pip").map(|pip| (pip, Vec::new()))
 }

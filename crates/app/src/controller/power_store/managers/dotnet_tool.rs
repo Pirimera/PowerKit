@@ -19,11 +19,28 @@ pub fn locate(cx: &Cx) -> Option<PathBuf> {
     cx.locate_program(ManagerKind::DotnetTool, || cx.find("dotnet"))
 }
 
+/// The runtime also ships dotnet.exe. A failed tool command alone cannot
+/// distinguish a missing SDK from a broken project or configuration.
+pub(super) fn runtime_only(cx: &Cx) -> bool {
+    if cx.custom_executable(ManagerKind::DotnetTool).is_some() {
+        return false;
+    }
+    let Some(program) = dotnet_program(cx) else {
+        return false;
+    };
+    cx.query(&program, &["--list-sdks"]).is_ok_and(|output| {
+        output.code == Some(0) && output.stdout.trim().is_empty() && output.stderr.trim().is_empty()
+    })
+}
+
 pub fn list_installed(cx: &Cx) -> Result<Option<Vec<PackageSummary>>, CatalogError> {
     let Some(program) = dotnet_program(cx) else {
         return Ok(None);
     };
-    let text = cx.run_output(&program, &["tool", "list", "-g"])?;
+    let text = match cx.run_output(&program, &["tool", "list", "-g"]) {
+        Err(CatalogError::Failed(_)) if runtime_only(cx) => return Ok(None),
+        other => other?,
+    };
     let packages = parse_dotnet_tool_list(&text)
         .into_iter()
         .map(|(id, version)| PackageSummary {

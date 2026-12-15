@@ -22,6 +22,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
 };
+mod search_path;
+pub(super) use search_path::with_current_path;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Upper bound for list, search, details and probe commands. Installs, updates and
 /// uninstalls have no limit; the user cancels them.
@@ -34,10 +36,21 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 const MAX_QUERY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOG_BYTES: usize = 256 * 1024;
 
-/// Resolve `name` on PATH, returning the first existing file path.
+/// Use PATH as refreshed by installers without mutating the host's environment.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    find_in_dirs(std::env::split_paths(&path), name)
+    let dirs = search_path::current();
+    find_in_dirs(dirs, name).or_else(|| {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        local_vcpkg(name, &local)
+    })
+}
+
+fn local_vcpkg(name: &str, local: &Path) -> Option<PathBuf> {
+    if name != "vcpkg" || !local.is_absolute() {
+        return None;
+    }
+    let executable = local.join(r"PowerKit\Tools\vcpkg\vcpkg.exe");
+    executable.is_file().then_some(executable)
 }
 
 /// Only programs Windows can start directly are accepted: `.ps1` scripts and extensionless
@@ -46,6 +59,12 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 fn find_in_dirs(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
     const EXTENSIONS: [&str; 3] = [".exe", ".cmd", ".bat"];
     for dir in dirs {
+        // Windows exposes a Python placeholder that launches the Store. A real
+        // interpreter installed later on PATH must remain discoverable. Python
+        // Store packages expose pip or py aliases separately.
+        if name == "python" && dir.ends_with(r"Microsoft\WindowsApps") {
+            continue;
+        }
         for extension in EXTENSIONS {
             let candidate = dir.join(format!("{name}{extension}"));
             if candidate.is_file() {
@@ -56,16 +75,87 @@ fn find_in_dirs(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<P
     None
 }
 
+/// The origin, path and page size are fixed. Only the UTF-8 query is encoded.
+fn registry_url(query: &str) -> String {
+    use std::fmt::Write;
+    let mut url = String::from("https://registry.npmjs.org/-/v1/search?size=50&text=");
+    for byte in query.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
+#[test]
+fn registry_search_encodes_scope_separators_and_unicode_as_data() {
+    assert_eq!(
+        registry_url("@a/z &ü#"),
+        "https://registry.npmjs.org/-/v1/search?size=50&text=%40a%2Fz%20%26%C3%BC%23"
+    );
+}
+
 /// Package-manager programs on Windows: looked up on PATH and run in a Job
 /// Object. An operation (with a cancel handle) has no time limit; a query is
 /// bounded by [`QUERY_TIMEOUT`].
 pub struct Runner;
 impl Programs for Runner {
+    fn environment(
+        &self,
+        kind: powerkit_core::power_store::ManagerKind,
+        program: &Path,
+        prefix: &[String],
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<String>, CatalogError> {
+        // A shim's target can change while the PATH entry stays the same.
+        let resolved = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+        let mut identity = resolved
+            .to_str()
+            .ok_or_else(|| CatalogError::Failed("Invalid manager path".into()))?
+            .to_owned();
+        if kind == powerkit_core::power_store::ManagerKind::Pip {
+            // py.exe may switch Python versions or virtual environments.
+            let args: &[&str] = if prefix.is_empty() {
+                &["--version"]
+            } else {
+                &[
+                    "-c",
+                    "import sys; print(ascii((sys.executable, sys.prefix)))",
+                ]
+            };
+            let output = self.run(program, args, ProgramRun::Query(cancelled))?;
+            if output.code != Some(0) || output.stdout.trim().is_empty() {
+                return Err(CatalogError::Failed(
+                    "Could not identify the Python environment".into(),
+                ));
+            }
+            identity.push('\n');
+            identity.push_str(output.stdout.trim());
+        }
+        Ok(Some(identity))
+    }
     fn find(&self, name: &str) -> Option<PathBuf> {
         find_on_path(name)
     }
     fn var(&self, name: &str) -> Option<std::ffi::OsString> {
         std::env::var_os(name)
+    }
+    fn registry_search(
+        &self,
+        query: &str,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, CatalogError> {
+        let url = registry_url(query);
+        let body = super::http::download(&url, 2 * 1024 * 1024, Duration::from_secs(20), cancelled);
+        if ProgramRun::Query(cancelled).is_cancelled() {
+            return Err(CatalogError::Cancelled);
+        }
+        body.and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| {
+                CatalogError::Failed("Could not read the npm registry search response".into())
+            })
     }
     fn run(
         &self,
@@ -75,6 +165,7 @@ impl Programs for Runner {
     ) -> Result<ProgramOutput, CatalogError> {
         let mut command = Command::new(program);
         command.args(args);
+        with_current_path(&mut command);
         let label = program_label(program);
         let timeout = matches!(mode, ProgramRun::Query(_)).then_some(QUERY_TIMEOUT);
         Ok(run(&label, command, mode, timeout)?)
@@ -100,7 +191,7 @@ fn program_label(program: &Path) -> String {
         .to_string()
 }
 
-fn run(
+pub(super) fn run(
     label: &str,
     mut command: Command,
     mode: ProgramRun<'_>,
@@ -295,6 +386,17 @@ fn spawn_reader(mut pipe: impl Read + Send + 'static, limit: usize) -> Receiver<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "queries the public npm registry"]
+    fn live_registry_search_returns_typescript() {
+        let body = Runner.registry_search("typescript", None).unwrap();
+        let rows = powerkit_core::power_store::parse_npm_search_json(&body).unwrap();
+        assert!(
+            rows.iter()
+                .any(|(name, version, _)| name == "typescript" && !version.is_empty())
+        );
+    }
     use powerkit_app::controller::power_store::managers::Cancel;
 
     fn cmd(script: &str) -> Command {
@@ -319,6 +421,29 @@ mod tests {
         assert_eq!(found, Some(tools.join("scoop.cmd")));
         assert_eq!(find_in_dirs([shims.clone(), tools.clone()], "npm"), None);
         assert_eq!(find_in_dirs([shims.clone()], "scoop"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_interpreter_beats_a_placeholder_and_local_fallback_is_vcpkg_only() {
+        let root = std::env::temp_dir().join(format!("powerkit-setup-{}", std::process::id()));
+        let aliases = root.join(r"Microsoft\WindowsApps");
+        let python = root.join("Python");
+        let tools = root.join(r"PowerKit\Tools\vcpkg");
+        for dir in [&aliases, &python, &tools] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(aliases.join("python.exe"), []).unwrap();
+        std::fs::write(python.join("python.exe"), []).unwrap();
+        std::fs::write(tools.join("vcpkg.exe"), []).unwrap();
+        std::fs::write(tools.join("npm.cmd"), []).unwrap();
+        assert_eq!(find_in_dirs([aliases.clone()], "python"), None);
+        assert_eq!(
+            find_in_dirs([aliases, python.clone()], "python"),
+            Some(python.join("python.exe"))
+        );
+        assert_eq!(local_vcpkg("vcpkg", &root), Some(tools.join("vcpkg.exe")));
+        assert_eq!(local_vcpkg("npm", &root), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

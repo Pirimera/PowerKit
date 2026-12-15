@@ -9,7 +9,7 @@ use super::super::settings_ui;
 use super::manager_icon::manager_icon;
 use super::store_page::{
     package_logo_tile, power_store_notice, power_store_operation_name, power_store_row_label,
-    selection_box,
+    selection_box, source_caption,
 };
 use super::view_helpers::{
     DRAWER_ICON_BOX, DrawerChrome, PillTone, accent_bar, compact_empty_row, drawer_icon_badge,
@@ -265,12 +265,14 @@ fn segmented_picker(
         )
 }
 
-fn manager_name(kind: ManagerKind) -> &'static str {
+pub(super) fn manager_name(kind: ManagerKind) -> &'static str {
     match kind {
         ManagerKind::WinGet => "WinGet",
         ManagerKind::Scoop => "Scoop",
         ManagerKind::Chocolatey => "Chocolatey",
         ManagerKind::Npm => "npm",
+        ManagerKind::Pnpm => "pnpm",
+        ManagerKind::Bun => "Bun",
         ManagerKind::Pip => "pip",
         ManagerKind::Cargo => "Cargo",
         ManagerKind::DotnetTool => ".NET Tool",
@@ -299,7 +301,7 @@ fn install_badge(t: &powerkit_core::locale::Strings, presence: ManagerPresence) 
 }
 
 fn package_label(key: &PackageKey) -> String {
-    format!("{} ({})", key.id, key.source)
+    format!("{} ({})", key.id, source_caption(&key.source))
 }
 
 /// Label above a full-width drop-down whose first entry is "automatic" (no stored value)
@@ -353,7 +355,7 @@ fn pinned_package_row(
 ) -> View {
     let mut sub_parts: Vec<View> = vec![
         TextBlock::new()
-            .text(key.source.as_str())
+            .text(source_caption(&key.source))
             .font_size(11.5)
             .opacity(0.65)
             .vertical_alignment(VerticalAlignment::Center)
@@ -420,10 +422,11 @@ fn import_row(
             .max_lines(1)
             .into(),
     ];
+    let source = source_caption(&key.source);
     let sub = if opts.is_empty() {
-        key.source.clone()
+        source.to_owned()
     } else {
-        format!("{} · {opts}", key.source)
+        format!("{source} · {opts}")
     };
     label_lines.push(
         TextBlock::new()

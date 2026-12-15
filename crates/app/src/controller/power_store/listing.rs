@@ -25,6 +25,7 @@ pub(super) enum ListOutcome {
         packages: Vec<PackageSummary>,
         issues: Vec<ManagerIssue>,
         managers: Option<Vec<ManagerStatus>>,
+        programs: Option<ProgramMap>,
         store_managed: BTreeSet<PackageKey>,
         store_unverified: BTreeSet<PackageKey>,
     },
@@ -111,22 +112,23 @@ impl Session {
             {
                 let _ = sender.send(ListOutcome::Cached { generation, cache });
             }
-            let outcome = match catalog.list_installed() {
+            let outcome = match catalog.inventory() {
                 Ok(list) => ListOutcome::Done {
                     mode: ListMode::Installed,
                     generation,
                     packages: list.packages,
                     issues: list.issues,
                     managers: Some(list.managers),
+                    programs: list.programs,
                     store_managed: list.store_managed,
                     store_unverified: list.store_unverified,
                 },
-                Err(error) => ListOutcome::Failed {
+                Err((error, managers)) => ListOutcome::Failed {
                     mode: ListMode::Installed,
                     generation,
                     unavailable: matches!(error, CatalogError::Unavailable(_)),
                     error: error.to_string(),
-                    managers: Some(catalog.manager_statuses()),
+                    managers: Some(managers),
                 },
             };
             let _ = sender.send(outcome);
@@ -136,7 +138,7 @@ impl Session {
     pub(super) fn refresh_discover(&mut self) {
         let trimmed = self.discover_query.trim().to_string();
         if trimmed.is_empty() {
-            self.discover_packages.clear();
+            self.clear_discovery_rows();
             self.discover_status = Status::Ready;
             return;
         }
@@ -167,6 +169,7 @@ impl Session {
                     packages: list.packages,
                     issues: list.issues,
                     managers: None,
+                    programs: None,
                     store_managed: BTreeSet::new(),
                     store_unverified: BTreeSet::new(),
                 },
@@ -188,6 +191,9 @@ impl Session {
         let installed = self.poll_list_worker(ListMode::Installed);
         if self.installed_receiver.is_none() && std::mem::take(&mut self.inventory.repeat) {
             self.start_inventory(true);
+        }
+        if installed && self.installed_receiver.is_none() {
+            self.finish_setup_checks();
         }
         let discover = self.poll_list_worker(ListMode::Discover);
         if self.discover_receiver.is_none() && self.discover_cancel.load(Ordering::Acquire) {
@@ -260,6 +266,7 @@ impl Session {
                 packages,
                 issues,
                 managers,
+                programs,
                 store_managed,
                 store_unverified,
             } => {
@@ -276,11 +283,12 @@ impl Session {
                         self.inventory.checking = false;
                         self.inventory.background = false;
                         self.store_unverified = store_unverified;
+                        self.programs = programs;
                         self.apply_installed(packages, store_managed);
                         self.refreshing = false;
                     }
                     ListMode::Discover => {
-                        self.discover_packages = packages;
+                        self.publish_discovery(packages);
                         self.discover_status = Status::Ready;
                         self.prune_selection();
                         self.start_icon_load();
@@ -328,7 +336,7 @@ impl Session {
                         }
                     }
                     ListMode::Discover => {
-                        self.discover_packages.clear();
+                        self.clear_discovery_rows();
                         self.discover_status = status;
                         self.discover_selected.clear();
                     }
@@ -414,6 +422,7 @@ impl Session {
         self.advance_check_clock(self.catalog.now_local_stamp().0);
         self.refreshing = true;
         self.from_cache = true;
+        self.programs = None;
         self.prune_selection();
         self.start_icon_load();
     }

@@ -197,6 +197,11 @@ pub trait PackageCatalog: Send + Sync {
     fn manager_statuses(&self) -> Vec<ManagerStatus>;
     /// Installed packages of every enabled manager, with available updates.
     fn list_installed(&self) -> Result<InstalledList, CatalogError>;
+    /// A failed list can still distinguish an old manager from a missing one.
+    fn inventory(&self) -> Result<InstalledList, (CatalogError, Vec<ManagerStatus>)> {
+        self.list_installed()
+            .map_err(|error| (error, self.manager_statuses()))
+    }
     /// Packages matching `query`; `source` narrows the search to one source.
     fn search(
         &self,
@@ -218,6 +223,10 @@ pub trait PackageCatalog: Send + Sync {
     fn details(&self, key: &PackageKey) -> Result<PackageDetails, CatalogError>;
     /// Where a manager's program is and which version it reports.
     fn probe_manager(&self, kind: ManagerKind) -> ManagerProbe;
+    /// Off-thread handshake with the native package service after a Store handoff.
+    fn app_installer_ready(&self) -> bool {
+        false
+    }
     /// Prepares one install, update or uninstall. Nothing starts until the
     /// returned `run` is called on a worker thread.
     fn prepare(&self, operation: QueuedOperation) -> Prepared;

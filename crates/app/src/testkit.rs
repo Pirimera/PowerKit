@@ -586,6 +586,7 @@ pub struct FakeCatalog {
 }
 #[derive(Default)]
 struct FakeCatalogState {
+    managers: Option<Vec<crate::controller::power_store::ManagerStatus>>,
     database_url: Option<String>,
     icon_requests: Vec<String>,
     installed: Vec<powerkit_core::power_store::PackageSummary>,
@@ -605,6 +606,9 @@ impl FakeCatalog {
     }
     pub fn set_installed(&self, packages: Vec<powerkit_core::power_store::PackageSummary>) {
         self.state().installed = packages;
+    }
+    pub fn set_managers(&self, managers: Vec<crate::controller::power_store::ManagerStatus>) {
+        self.state().managers = Some(managers);
     }
     pub fn set_database_icon(&self, location: &str) {
         self.state().database_url = Some(location.into());
@@ -653,10 +657,18 @@ impl FakeCatalog {
 }
 impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
     fn manager_statuses(&self) -> Vec<crate::controller::power_store::ManagerStatus> {
-        vec![crate::controller::power_store::ManagerStatus {
-            kind: powerkit_core::power_store::ManagerKind::WinGet,
-            presence: crate::controller::power_store::ManagerPresence::Available,
-        }]
+        self.state().managers.clone().unwrap_or_else(|| {
+            vec![crate::controller::power_store::ManagerStatus {
+                kind: powerkit_core::power_store::ManagerKind::WinGet,
+                presence: crate::controller::power_store::ManagerPresence::Available,
+            }]
+        })
+    }
+    fn app_installer_ready(&self) -> bool {
+        self.manager_statuses().iter().any(|status| {
+            status.kind == powerkit_core::power_store::ManagerKind::WinGet
+                && status.presence == crate::controller::power_store::ManagerPresence::Available
+        })
     }
     fn list_installed(
         &self,
@@ -664,15 +676,17 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
         crate::controller::power_store::InstalledList,
         crate::controller::power_store::CatalogError,
     > {
+        let managers = self.manager_statuses();
         let mut state = self.state();
         state.lists += 1;
         if let Some(error) = &state.list_error {
             return Err(error.clone());
         }
         Ok(crate::controller::power_store::InstalledList {
+            programs: None,
             packages: state.installed.clone(),
             issues: Vec::new(),
-            managers: self.manager_statuses(),
+            managers,
             store_managed: Default::default(),
             store_unverified: Default::default(),
         })
@@ -752,6 +766,15 @@ impl crate::ports::PackageCatalog for Arc<FakeCatalog> {
                         "{} could not be changed",
                         operation.key.id
                     )));
+                }
+                if let Some(setup) = operation.setup
+                    && let Some(status) = state
+                        .managers
+                        .iter_mut()
+                        .flatten()
+                        .find(|status| status.kind == setup.manager)
+                {
+                    status.presence = crate::controller::power_store::ManagerPresence::Available;
                 }
                 // The fake machine changes like a real one would.
                 match operation.kind {

@@ -171,6 +171,8 @@ impl Session {
                     && prefs.operation_options_for(&p.key) == p.options
             })
             .map(|package| QueuedOperation {
+                setup: None,
+                program: self.program_for(package.key.manager, prefs),
                 kind: OperationKind::Install,
                 name: package.key.id.clone(),
                 options: package.options,
@@ -244,6 +246,7 @@ fn apply_options(
         key.source.eq_ignore_ascii_case(manager.as_str())
     };
     if !valid_source
+        || (manager.is_js() && !powerkit_core::power_store::valid_js_package_id(&key.id))
         || encode_package_key(key).is_none()
         || key.id.trim().is_empty()
         || key.id.contains(['\r', '\0'])
@@ -322,6 +325,35 @@ mod tests {
         assert_eq!(rows[0].package, extra);
         assert_eq!(rows[0].blocked, Some(ImportBlock::OptionsFull));
         assert!(session.plan_import(&mut prefs).is_empty());
+    }
+
+    #[test]
+    fn js_import_keeps_each_manager_and_blocks_non_registry_targets() {
+        let mut session = session();
+        let mut prefs = PowerStorePreferences::default();
+        let valid = ManagerKind::JS.map(|manager| ExportPackage {
+            key: PackageKey::new(manager, manager.as_str(), "@demo/cli"),
+            options: InstallOptions::default(),
+        });
+        let mut packages = valid.to_vec();
+        for (manager, source, id) in [
+            (ManagerKind::Pnpm, "bun", "cli"),
+            (ManagerKind::Bun, "bun", "--all"),
+            (ManagerKind::Npm, "npm", "../tool"),
+            (ManagerKind::Pnpm, "pnpm", "https://example.invalid/cli"),
+        ] {
+            packages.push(ExportPackage {
+                key: PackageKey::new(manager, source, id),
+                options: InstallOptions::default(),
+            });
+        }
+        session.load_import(packages);
+        assert!(
+            session.import_preview(&prefs)[valid.len()..]
+                .iter()
+                .all(|row| row.blocked == Some(ImportBlock::Invalid))
+        );
+        assert_eq!(session.plan_import(&mut prefs), valid);
     }
 
     #[test]

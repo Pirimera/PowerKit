@@ -14,17 +14,48 @@ uygulamayı bulmak için tablonun üzerindeki filtre kutusunu kullanın.
 | WinGet | Windows'ta App Installer ile gelir. `winget` ve `msstore` kaynaklarını destekler |
 | Scoop | Scoop'ta kullanılabilen depoları kullanır |
 | Chocolatey | Sürüm 2.0 veya üstü gerekir |
-| npm, pip, Cargo, .NET Tool | Yalnızca genel olarak kurulan araçları listeler |
+| npm, pnpm, Bun, pip, Cargo, .NET Tool | Yalnızca genel olarak kurulan araçları listeler |
 | Windows PowerShell, PowerShell 7 | Kurulu modülleri listeler |
 | vcpkg | Kurulumlarda ayarladığınız hedef üçlüsünü (triplet) kullanır |
 
-Kurulu olmayan yöneticiler tabloda görünmez. Bir yöneticiyi kendiniz kurmak
-isterseniz PowerStore ayarlarında ilgili komutu veya bağlantıyı bulabilirsiniz.
+### Eksik paket yöneticisini yükleme
+
+**PowerStore → Ayarlar → Paket yöneticileri** bölümünde kullanmak
+istediğiniz yöneticiyi etkinleştirin ve **Yükle**’yi seçin. Açılan pencerede
+ek yazılımları ve izinleri gözden geçirin. Yükleyici yönetici izni isteyebilir.
+
+- WinGet eksikse veya eskiyse **Store’u aç**’ı seçip Microsoft Store’da
+  App Installer kurulumunu veya güncellemesini tamamlayın. PowerStore
+  üç dakika boyunca WinGet’i denetler. Daha sonra yönetici ayrıntılarında
+  **Yeniden denetle**’yi kullanabilirsiniz.
+- WinGet üzerinden npm ile Node.js LTS, pip ile Python 3.13, Cargo ile
+  Rustup ve Rust, .NET araçları için .NET SDK 10 kurulur. PowerShell 7 ve
+  Chocolatey de WinGet üzerinden yüklenir. Windows PowerShell, Windows’un
+  parçasıdır. Chocolatey 2’den eskiyse **Güncelle** kendi güncelleme komutunu çalıştırır.
+- WinGet, pnpm’in bağımsız sürümünü veya Bun çalışma ortamı ile paket
+  yöneticisini yükler. İkisi için de ayrıca Node.js kurmanız gerekmez.
+- Scoop, hesabınıza resmî betikle kurulur. PowerKit’i yönetici olarak
+  çalıştırmayın. vcpkg, Git kullanılarak `%LOCALAPPDATA%\PowerKit\Tools\vcpkg`
+  klasörüne kurulur. Bu iki kurulum için PowerShell betiklerine izin verilmiş
+  olmalıdır. PowerStore betik çalıştırma ilkenizi değiştirmez.
+
+Microsoft Store dışındaki kurulumları **İşlemler** panelinden takip edebilir
+ve iptal edebilirsiniz. PowerStore işlemden sonra algılamayı ve paket
+listesini yeniler. Özel program yolu bulunamadığında yolu düzeltin veya
+otomatik algılamaya dönün. Elle kurulum bilgileri yönetici ayrıntılarında
+yer alır. Yarım kalan bir Scoop kurulumu klasör bırakırsa tekrar denemeden
+önce içeriğini inceleyin. PowerStore mevcut kurulum klasörünü silmez.
+
+Kurulumdan sonra bulunamayan her yönetici için ayrı uyarı görünür. Uyarıyı
+kapatabilir veya yöneticiyi yeniden denetleyebilirsiniz. Yönetici algılanınca
+uyarı silinir. İlk Python yorumlayıcısında pip yoksa PowerStore sırasıyla
+`py` ve bağımsız `pip` komutunu dener. Özel yol seçtiyseniz yalnızca onu kullanır.
 
 ## Paket tablosu
 
 PowerStore, paket yöneticilerini arka planda denetlerken son kaydedilen
-listeyi gösterir. En üstte **Güncellemesi olanlar**, ardından **Yüklü
+listeyi gösterir. Kayıtlı listeyi inceleyebilir ve filtreleyebilirsiniz.
+Paket işlemleri güncel liste gelince açılır. En üstte **Güncellemesi olanlar**, ardından **Yüklü
 uygulamalar** yer alır. Başlığın altındaki ince ilerleme çizgisi ve kısa
 ileti yenileme durumunu gösterir. Liste değişirken filtreler aynı yerde kalır.
 **Son denetim**, son başarılı denetimden beri geçen süreyi gösterir.
@@ -55,8 +86,8 @@ değişmez.
 paketleri gösterir. Bazı yöneticiler yanıt vermezse diğerlerinden gelen
 sonuçları kullanabilirsiniz. Yenileme başarısız olursa önceki liste ekranda
 kalır. Ayrıntılar için hata iletisindeki **Geçmiş** düğmesini seçin.
-PowerStore, npm veya pip'ten gelen güncelleme listesini okuyamazsa ilgili
-paketleri **Denetlenemedi** altında gösterir.
+PowerStore, npm, pnpm, Bun veya pip’in güncelleme listesini okuyamazsa
+ilgili paketleri **Denetlenemedi** altında gösterir.
 
 ## Paket seçme, güncelleme ve kaldırma
 
@@ -91,6 +122,12 @@ Yeniden onay istenirse değişikliği inceleyin. Varsayılan kurulum kapsamı,
 hangi kopyanın kaldırılacağını belirlemez. PowerStore hangi kopya üzerinde
 işlem yapacağını belirleyemezse listeyi yenileyip tekrar deneyin.
 
+Kaldırma onayında komut satırıyla çalışan yöneticinin program yolu da
+görünür. Yolu değiştirir veya yöneticiyi devre dışı bırakırsanız o
+yöneticinin bekleyen işlemleri iptal edilir. İşlemleri güncel listeden
+yeniden seçin. Programın veya Python ortamının değiştiği algılanırsa eski
+onayla işlem yapılmaz. PowerShell yalnızca onayladığınız sürümü kaldırır.
+
 **Doğrulanmadı** etiketi, paketi Microsoft Store'un yönetip yönetmediğinin
 belirlenemediğini gösterir. Tekrar denetlemek için **Yenile** düğmesini
 seçin. Bu durum açıklığa kavuşana kadar paketi PowerStore üzerinden
@@ -117,6 +154,28 @@ Bazı kaynaklar yanıt vermese de diğerlerinin sonuçlarını görebilirsiniz.
 Başarısız istekleri incelemek için hata iletisindeki **Geçmiş** düğmesini
 seçin. Yüklü olmayan bir paket bulunamazsa başka bir ad veya kaynak deneyin.
 
+### npm, pnpm ve Bun arasında seçim yapma
+
+Birden fazla yönetici aynı JavaScript paketini bulursa paket tek satırda
+görünür. Tekli veya toplu kurulumda kullanılacak yöneticiyi o satırdaki
+**Kurulum yöneticisi** listesinden seçin. Paket zaten yüklüyse ilk olarak
+onu yükleyen yönetici seçili gelir. Seçtiğiniz yöneticiyi devre dışı
+bırakırsanız ilgili paketin işareti kaldırılır.
+
+Aramaya pnpm veya Bun dâhilse arama metni herkese açık npm kataloğuna
+gönderilir. Kaynağı değiştirdiğinizde arama alanının altındaki bilgi de
+güncellenir. Yalnızca npm için yapılandırdığınız katalogda arama yapmak
+istiyorsanız kaynak olarak **npm**’i seçin. Paket ayrıntıları ve kurulum
+için seçtiğiniz yöneticinin kendi ayarları kullanılır.
+
+PowerStore yalnızca genel olarak kurulan araçları yönetir. Proje
+bağımlılıklarını değiştirmez. Farklı yöneticilerle kurulan kopyalar ayrı
+satırlarda görünür. Güncelleme, kaldırma, dışa ve içe aktarma işlemlerinde
+her kopyanın yöneticisi korunur. PowerStore, pnpm’in genel komut klasörünü
+yalnızca başlattığı pnpm işleminin PATH değişkenine ekler. Araçları
+terminalde çalıştırmak için bu klasörü terminalin PATH değişkenine eklemeniz
+gerekebilir.
+
 ## Paket ayrıntıları ve kurulum seçenekleri
 
 Kaynak, sürümler ve varsa yayımcı, açıklama, lisans ve ana sayfa bilgilerini
@@ -137,6 +196,10 @@ Geçersiz değer girerseniz düzenlemeleriniz panelde kalır ve siz değeri
 düzeltene kadar işlem başlamaz.
 
 ## Güncellemeler
+
+npm, pnpm ve Bun paketlerinde aynı sürümün kararlı yayını ön sürümden
+yenidir. Örneğin `1.0.0-rc.1` yüklüyken `1.0.0` güncelleme olarak görünür.
+Karşılaştırılamayan sürümler **Denetlenemedi** altında kalır.
 
 PowerStore ilk denetimi PowerKit başladıktan bir dakika sonra yapar.
 Sonraki denetimler belirlediğiniz aralıkla yapılır. Tepsi menüsünde
@@ -246,3 +309,13 @@ elle doğrulanmadı.
 Kuyrukta beklerken değişen kurulumlar, dosya hataları, içe aktarma sınırı
 ve logo tercihleri örnek verilerle sınandı. Bu değişiklikler gerçek paket
 yöneticileri ve indirmelerle henüz elle denenmedi.
+
+Paket yöneticisi kurulum ekranları ve işlem sırası örnek verilerle sınandı.
+Gerçek yönetici kurulumu, yönetici izni ve Microsoft Store’a geçiş elle denenmedi.
+
+pnpm ve Bun ile ayrı test klasörlerinde örnek paketler güncellendi.
+Eski sürüm için verilen kaldırma onayı reddedildi. Güncel sürüm onayıyla
+kaldırma tamamlandı. Python ortamı değişikliği ve PowerShell sürüm seçimi
+örnek verilerle sınandı. Gerçek PowerShell modülü kaldırılmadı.
+Yönetici seçimi ve toplu kurulumun hedefleri örnek verilerle sınandı.
+WinUI üzerinden kurulumun tüm adımları henüz elle denenmedi.
