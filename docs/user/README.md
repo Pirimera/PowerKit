@@ -115,6 +115,9 @@ running copy carries out the request.
 | `--always-on 90` | Keep awake for 90 minutes |
 | `--always-on off` | Turn AlwaysOn off |
 | `--always-on-pid 1234` | Keep awake while the process with that id runs |
+| `--always-on-parent` | Keep awake while the process that launched PowerKit runs |
+| `--always-on-until 18:30` | Keep awake until the next 18:30 in local time |
+| `--always-on-until 2030-12-31T18:30` | Keep awake until a specific future local date and time |
 | `--resize <files>` | Open the ImageResizer window with those images |
 | `--rename <files or folders>` | Open them as a preview in MediaRenamer |
 

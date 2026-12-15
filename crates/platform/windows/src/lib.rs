@@ -71,7 +71,7 @@ pub const UNAVAILABLE_TOOLS: &[powerkit_app::controller::settings::Tool] = &[];
 pub enum Balloon {
     #[default]
     Info,
-    AlwaysOnEnding,
+    AlwaysOnEnding(u64),
     PowerStoreUpdates,
 }
 

@@ -6,7 +6,7 @@ use crate::ports::{
     Autostart, Clock, Hotkeys, KeepAwake, PinnableWindows, PowerStatus, Processes, SettingsStore,
     WakeTimer, WatchedProcess,
 };
-use powerkit_core::always_on::{Mode, PowerSource};
+use powerkit_core::always_on::{LocalExpiry, Mode, PowerSource};
 use powerkit_core::hotkey::Hotkey;
 use powerkit_core::primitives::UtcTicks;
 use powerkit_core::settings::Preferences;
@@ -22,11 +22,15 @@ use std::{
 pub struct FakeHost {
     pub uptime: u64,
     pub utc: UtcTicks,
+    /// Mappings in the simulated current time zone, in order of preference.
+    pub local_times: Vec<(LocalExpiry, UtcTicks)>,
     pub source: PowerSource,
     /// The keep-awake request currently held.
     pub awake: (Mode, bool),
     /// Makes the next keep-awake changes fail.
     pub fail_keep_awake: bool,
+    /// Fail just the next power change after this many successful changes.
+    pub fail_power_after: Option<usize>,
     /// The scheduled wake-up, if any.
     pub wake: Option<u64>,
     /// Makes scheduling a wake-up fail; cancelling still works.
@@ -52,12 +56,14 @@ impl Default for FakeHost {
             uptime: 0,
             // 2026-01-01T00:00:00Z.
             utc: UtcTicks::from_unix_ms(1_767_225_600_000),
+            local_times: Vec::new(),
             source: PowerSource {
                 on_ac: true,
                 battery: None,
             },
             awake: (Mode::Off, false),
             fail_keep_awake: false,
+            fail_power_after: None,
             wake: None,
             fail_wake: false,
             pid: 1,
@@ -87,11 +93,28 @@ impl Clock for FakeHost {
     fn now_utc(&self) -> UtcTicks {
         self.utc
     }
+    fn local_expiry(&self, target: UtcTicks) -> Option<LocalExpiry> {
+        self.local_times
+            .iter()
+            .find(|(_, instant)| *instant == target)
+            .map(|(local, _)| *local)
+    }
+    fn expiry_utc(&self, local: LocalExpiry) -> Option<UtcTicks> {
+        self.local_times
+            .iter()
+            .filter(|(fields, target)| *fields == local && *target > self.utc)
+            .map(|(_, target)| *target)
+            .min()
+    }
 }
 impl KeepAwake for FakeHost {
     fn keep_awake(&mut self, mode: Mode, display: bool) -> io::Result<()> {
-        if self.fail_keep_awake {
+        if self.fail_keep_awake || self.fail_power_after == Some(0) {
+            self.fail_power_after = None;
             return Err(io::Error::other("keep-awake refused"));
+        }
+        if let Some(left) = &mut self.fail_power_after {
+            *left -= 1;
         }
         self.awake = (mode, mode.active() && display);
         Ok(())

@@ -6,12 +6,18 @@
 use super::{clock, power, top};
 use powerkit_app::controller::always_on::{Controller, Error, Notice, Refresh, Update};
 use powerkit_app::ports::{Clock, KeepAwake, PowerStatus, Processes, WakeTimer, WatchedProcess};
-use powerkit_core::always_on::{Mode, PowerSource, Request, Session};
+use powerkit_app::view::AlwaysOnView;
+use powerkit_core::always_on::{LocalExpiry, Mode, PowerSource, Request, Session};
 use powerkit_core::primitives::UtcTicks;
 use powerkit_core::settings::Preferences;
 use std::{cell::RefCell, io};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
+    System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        WTS_SESSIONSTATE_UNLOCK, WTSDisconnected, WTSFreeMemory, WTSINFOEXW,
+        WTSQuerySessionInformationW, WTSSessionInfoEx,
+    },
     System::{SystemInformation::GetTickCount64, Threading::*},
     UI::WindowsAndMessaging::{GetWindowThreadProcessId, KillTimer, SetTimer},
 };
@@ -89,6 +95,12 @@ impl Clock for Host {
     fn now_utc(&self) -> UtcTicks {
         clock::now_utc()
     }
+    fn local_expiry(&self, target: UtcTicks) -> Option<LocalExpiry> {
+        clock::local_expiry(target)
+    }
+    fn expiry_utc(&self, local: LocalExpiry) -> Option<UtcTicks> {
+        clock::expiry_utc(local, clock::now_utc())
+    }
 }
 impl KeepAwake for Host {
     fn keep_awake(&mut self, mode: Mode, display: bool) -> io::Result<()> {
@@ -163,10 +175,17 @@ fn carry_out(hwnd: HWND, update: Update) {
     }
     for notice in update.notices {
         let (body, kind) = match notice {
-            Notice::Ending => (strings().warn_body, super::Balloon::AlwaysOnEnding),
-            Notice::BatteryStopped => (strings().battery_stopped, super::Balloon::Info),
+            Notice::Ending(token) => {
+                let (lead, extension) =
+                    with(|a| (a.controller.warn_minutes(), a.controller.extend_minutes()));
+                (
+                    strings().warn_message(lead, extension),
+                    super::Balloon::AlwaysOnEnding(token),
+                )
+            }
+            Notice::BatteryStopped => (strings().battery_stopped.to_owned(), super::Balloon::Info),
         };
-        super::tray_balloon(hwnd, "PowerKit", body, kind);
+        super::tray_balloon(hwnd, "PowerKit", &body, kind);
     }
 }
 /// The controller's refusal in the user's language; OS errors keep their text.
@@ -178,42 +197,48 @@ fn worded(error: Error) -> io::Error {
         Error::NoProcess => io::Error::other(t.bind_none),
         Error::ProcessUnavailable => io::Error::other(t.bind_failed),
         Error::Timer(error) => error,
+        Error::InvalidExpiry => io::Error::other(t.expiry_past),
+        Error::Rollback(_) => super::fault::Fault::AlwaysOnRollback.into(),
     }
 }
 
 pub fn session() -> Session {
     with(|a| a.controller.session())
 }
-pub fn bound_app() -> Option<String> {
-    with(|a| a.controller.bound_app().map(str::to_owned))
-}
-/// Local end time while an expiry session runs.
-pub fn expiry_label() -> Option<String> {
-    match session() {
-        Session::Expiry { target, .. } => Some(clock::label(target, clock::now_utc())),
-        _ => None,
-    }
-}
-pub fn status(t: &powerkit_core::locale::Strings) -> String {
-    use powerkit_core::locale::StatusDetail;
-    let session = session();
-    let expiry = expiry_label();
-    let app = bound_app();
-    let detail = match session {
-        Session::Interval { .. } => StatusDetail::Remaining(session.remaining_minutes(uptime_ms())),
-        Session::Expiry { .. } => expiry
-            .as_deref()
-            .map_or(StatusDetail::None, StatusDetail::Until),
-        Session::Process { .. } => app.as_deref().map_or(StatusDetail::None, StatusDetail::App),
-        Session::Off | Session::Indefinite => StatusDetail::None,
-    };
-    t.always_on_status(session.active(), detail)
+pub fn view(prefs: &Preferences, tray_available: bool) -> AlwaysOnView {
+    let now = uptime_ms();
+    let utc = clock::now_utc();
+    let source = power::source();
+    with(|a| {
+        let c = &a.controller;
+        let session = c.session();
+        let end_time = session.deadline().map(|end| {
+            let target = match session {
+                Session::Expiry { target, .. } => target,
+                _ => utc.plus_ms(end.saturating_sub(now)),
+            };
+            clock::label(target, utc)
+        });
+        AlwaysOnView {
+            session,
+            remaining_minutes: session.remaining_minutes(now),
+            end_time,
+            bound_app: c.bound_app().map(str::to_owned),
+            source,
+            locked: c.locked(),
+            display_active: c.display_active(),
+            stop_reason: c.stop_reason(),
+            presets: prefs.always_on_presets,
+            warn_minutes: prefs.always_on_warn_minutes,
+            extend_minutes: prefs.always_on_extend_minutes,
+            notifications_available: tray_available && prefs.show_tray,
+        }
+    })
 }
 
 /// Hands the preferences to the controller.
-pub fn apply_prefs(hwnd: HWND, prefs: &Preferences) {
-    let update = with(|a| a.controller.configure(&mut Host { hwnd }, prefs));
-    carry_out(hwnd, update);
+pub fn apply_prefs(hwnd: HWND, prefs: &Preferences) -> io::Result<()> {
+    drive(hwnd, |controller, host| controller.configure(host, prefs))
 }
 /// Releases the power request, timer and process handle.
 pub fn shutdown(hwnd: HWND) -> io::Result<()> {
@@ -237,8 +262,20 @@ pub fn reconcile(hwnd: HWND) -> io::Result<()> {
 pub fn toggle(hwnd: HWND) -> io::Result<()> {
     drive(hwnd, |controller, host| controller.toggle(host))
 }
-pub fn extend(hwnd: HWND) -> io::Result<()> {
-    drive(hwnd, |controller, host| controller.extend(host))
+pub fn extend(hwnd: HWND, minutes: u32) -> io::Result<()> {
+    drive(hwnd, |controller, host| controller.extend_by(host, minutes))
+}
+pub fn extend_notice(hwnd: HWND, token: u64) -> io::Result<()> {
+    drive(hwnd, |controller, host| {
+        controller.extend_notice(host, token)
+    })
+}
+pub fn current_notice(token: u64) -> bool {
+    with(|a| {
+        let session = a.controller.session();
+        a.controller.generation() == token
+            && session.deadline().is_some_and(|end| end > uptime_ms())
+    })
 }
 /// Binds to the process that owns the last eligible foreground window.
 pub fn bind_last(hwnd: HWND) -> io::Result<()> {
@@ -264,7 +301,64 @@ pub fn on_timer(hwnd: HWND) -> io::Result<()> {
     drive(hwnd, |controller, host| controller.on_wake(host))
 }
 /// Stops an active session when the battery policy no longer allows it.
-pub fn enforce_policy(hwnd: HWND) {
-    let update = with(|a| a.controller.enforce_policy(&mut Host { hwnd }));
-    carry_out(hwnd, update);
+pub fn enforce_policy(hwnd: HWND) -> io::Result<()> {
+    drive(hwnd, |controller, host| controller.enforce_policy(host))
+}
+pub fn resume(hwnd: HWND) -> io::Result<()> {
+    power::close_named();
+    sync_lock(hwnd)?;
+    reconcile(hwnd)
+}
+
+/// WTS notifications describe transitions only. Read the current state on a
+/// locked launch, reconnect and resume. A failed query preserves the last state.
+pub fn sync_lock(hwnd: HWND) -> io::Result<()> {
+    if let Some(locked) = session_locked() {
+        set_locked(hwnd, locked)?;
+    }
+    Ok(())
+}
+pub fn set_locked(hwnd: HWND, locked: bool) -> io::Result<()> {
+    drive(hwnd, |controller, host| controller.set_locked(host, locked))
+}
+fn session_locked() -> Option<bool> {
+    let mut buffer = std::ptr::null_mut();
+    let mut bytes = 0;
+    // SAFETY: the synchronous WTS query fills two live locals. On success
+    // the returned buffer belongs to this caller until WTSFreeMemory below.
+    if unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        )
+    } == 0
+        || buffer.is_null()
+    {
+        return None;
+    }
+    let locked = if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
+        // SAFETY: the byte count covers WTSINFOEXW. Only read the level-1
+        // union member after verifying its tag, on this UI thread.
+        let info = unsafe { buffer.cast::<WTSINFOEXW>().read_unaligned() };
+        (info.Level == 1)
+            .then(|| {
+                // SAFETY: the level check above selects this member.
+                let state = unsafe { info.Data.WTSInfoExLevel1 };
+                match state.SessionFlags as u32 {
+                    _ if state.SessionState == WTSDisconnected => Some(true),
+                    WTS_SESSIONSTATE_LOCK => Some(true),
+                    WTS_SESSIONSTATE_UNLOCK => Some(false),
+                    _ => None,
+                }
+            })
+            .flatten()
+    } else {
+        None
+    };
+    // SAFETY: free the one WTS allocation after copying the fields, on its caller thread.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    locked
 }

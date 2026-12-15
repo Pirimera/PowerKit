@@ -5,6 +5,16 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- AlwaysOn shows the remaining time, local end time, power source and reason
+  a session stopped. Stop or extend it from the page, edit the three preset
+  durations and choose when to be warned and how much time a click adds.
+- Locking Windows lets the display turn off while AlwaysOn keeps the system
+  awake. On resume it checks the battery, the linked app and the deadline.
+  Earlier notifications can no longer extend a replacement session.
+- Use `--always-on-until` for a local end time or `--always-on-parent` to
+  follow the calling process. The toggle shortcut remembers a command-line
+  duration. Turning AlwaysOn off on Home also blocks command-line starts.
+
 - PowerStore keeps cached packages read-only and verifies the program and
   installed copy again before an update or removal. PowerShell removes only
   the reviewed module version.

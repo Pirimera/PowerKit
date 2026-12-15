@@ -1,6 +1,7 @@
 //! The Windows clock and calendar behind the neutral [`UtcTicks`]: the system
 //! time, local calendar input for an AlwaysOn expiry and local date text.
 //! `UtcTicks` and `FILETIME` share an epoch and unit, so the conversion is exact.
+use powerkit_core::always_on::LocalExpiry;
 use powerkit_core::media_renamer::time::WallClock;
 use powerkit_core::primitives::UtcTicks;
 use windows_sys::Win32::{
@@ -9,8 +10,8 @@ use windows_sys::Win32::{
         SystemInformation::GetSystemTimeAsFileTime,
         Time::{
             DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
-            SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
-            SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
+            GetTimeZoneInformationForYear, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+            SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
             TzSpecificLocalTimeToSystemTime,
         },
     },
@@ -66,14 +67,105 @@ fn to_utc(local: &SYSTEMTIME) -> Option<i64> {
     }
     from_fields(&utc)
 }
-/// UTC ticks of `minute_of_day` on the local calendar day that contains `day`.
-fn on_local_day(day: i64, minute_of_day: u32) -> Option<i64> {
-    let mut local = to_local(day)?;
-    local.wHour = (minute_of_day / 60) as u16;
-    local.wMinute = (minute_of_day % 60) as u16;
-    local.wSecond = 0;
-    local.wMilliseconds = 0;
-    to_utc(&local)
+/// The calendar fields used to preserve a chosen end time across time-zone changes.
+pub fn local_expiry(target: UtcTicks) -> Option<LocalExpiry> {
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: null selects the system's dynamic zone. The input and output
+    // live for this synchronous calendar conversion, which has no thread affinity.
+    (unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &fields(target.0)?, &mut local) }
+        != 0)
+        .then(|| local_minute_fields(&local))
+}
+
+fn local_minute_fields(local: &SYSTEMTIME) -> LocalExpiry {
+    LocalExpiry {
+        year: local.wYear,
+        month: local.wMonth,
+        day: local.wDay,
+        minute_of_day: local.wHour * 60 + local.wMinute,
+    }
+}
+
+/// A calendar value with no UTC offset. Adding a day to this number advances
+/// the local date by one even when the corresponding real day is 23 or 25 hours.
+fn calendar_ticks(local: LocalExpiry) -> Option<i64> {
+    from_fields(&SYSTEMTIME {
+        wYear: local.year,
+        wMonth: local.month,
+        wDay: local.day,
+        wHour: local.minute_of_day / 60,
+        wMinute: local.minute_of_day % 60,
+        ..Default::default()
+    })
+}
+
+fn zone_for_year(year: u16) -> Option<TIME_ZONE_INFORMATION> {
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    // SAFETY: null selects the current zone for the requested local year.
+    // Windows only fills the live stack value during this thread-neutral query.
+    (unsafe { GetTimeZoneInformationForYear(year, std::ptr::null(), &mut zone) } != 0)
+        .then_some(zone)
+}
+
+/// Try both possible offsets and require an exact round trip. Missing minutes
+/// have no match. Repeated minutes use the earliest match after `after`.
+fn resolve_minute(
+    local: LocalExpiry,
+    zone: &TIME_ZONE_INFORMATION,
+    after: UtcTicks,
+) -> Option<UtcTicks> {
+    let calendar = calendar_ticks(local)?;
+    let biases = [zone.StandardBias, zone.DaylightBias];
+    let offsets: &[i32] = if zone.StandardDate.wMonth == 0 {
+        &[0]
+    } else {
+        &biases
+    };
+    offsets
+        .iter()
+        .filter_map(|extra| {
+            let offset = i64::from(zone.Bias.checked_add(*extra)?);
+            let utc = UtcTicks(calendar.checked_add(offset * TICKS_PER_MINUTE)?);
+            if utc <= after {
+                return None;
+            }
+            let mut checked = SYSTEMTIME::default();
+            // SAFETY: zone, UTC input and local output are live for the synchronous
+            // conversion. These calendar functions can run on any thread.
+            let ok =
+                unsafe { SystemTimeToTzSpecificLocalTime(zone, &fields(utc.0)?, &mut checked) };
+            (ok != 0 && local_minute_fields(&checked) == local).then_some(utc)
+        })
+        .min()
+}
+
+fn next_time(
+    today: LocalExpiry,
+    minute_of_day: u16,
+    now: UtcTicks,
+    zone: impl Fn(u16) -> Option<TIME_ZONE_INFORMATION>,
+) -> Option<UtcTicks> {
+    let local = LocalExpiry {
+        minute_of_day,
+        ..today
+    };
+    let target = resolve_minute(local, &zone(local.year)?, now);
+    if target.is_some() || minute_of_day > today.minute_of_day {
+        // A future minute skipped by daylight saving must not silently roll forward.
+        return target;
+    }
+    let tomorrow = fields(calendar_ticks(local)?.checked_add(TICKS_PER_DAY)?)?;
+    resolve_minute(local_minute_fields(&tomorrow), &zone(tomorrow.wYear)?, now)
+}
+
+/// Launch, picker and time-zone changes all choose the first future match.
+/// Only an undated time may roll to tomorrow, even across a new year.
+pub fn expiry_utc(local: LocalExpiry, now: UtcTicks) -> Option<UtcTicks> {
+    if (local.year, local.month, local.day) == (0, 0, 0) {
+        next_time(local_expiry(now)?, local.minute_of_day, now, zone_for_year)
+    } else {
+        resolve_minute(local, &zone_for_year(local.year)?, now)
+    }
 }
 /// The next wall-clock instant for a local date and time of day.
 ///
@@ -85,28 +177,28 @@ pub fn expiry_target(
     minute_of_day: u32,
     now: UtcTicks,
 ) -> Option<UtcTicks> {
-    let now = now.0;
-    let minute_of_day = minute_of_day.min(24 * 60 - 1);
-    let target = on_local_day(date.map_or(now, |date| date.0), minute_of_day)?;
-    if target > now {
-        return Some(UtcTicks(target));
+    let minute_of_day = u16::try_from(minute_of_day).ok()?;
+    match date {
+        Some(date) => expiry_utc(
+            LocalExpiry {
+                minute_of_day,
+                ..local_expiry(date)?
+            },
+            now,
+        ),
+        None => next_time(local_expiry(now)?, minute_of_day, now, zone_for_year),
     }
-    if date.is_some() {
-        return None;
-    }
-    let tomorrow = on_local_day(target + TICKS_PER_DAY, minute_of_day)?;
-    (tomorrow > now).then_some(UtcTicks(tomorrow))
 }
 /// "18:30" for today, otherwise "2026-11-16 18:30" in local time.
 pub fn label(target: UtcTicks, now: UtcTicks) -> String {
-    let (Some(at), Some(today)) = (to_local(target.0), to_local(now.0)) else {
+    let (Some(at), Some(today)) = (local_expiry(target), local_expiry(now)) else {
         return String::new();
     };
-    let time = format!("{:02}:{:02}", at.wHour, at.wMinute);
-    if (at.wYear, at.wMonth, at.wDay) == (today.wYear, today.wMonth, today.wDay) {
+    let time = format!("{:02}:{:02}", at.minute_of_day / 60, at.minute_of_day % 60);
+    if (at.year, at.month, at.day) == (today.year, today.month, today.day) {
         time
     } else {
-        format!("{:04}-{:02}-{:02} {time}", at.wYear, at.wMonth, at.wDay)
+        format!("{:04}-{:02}-{:02} {time}", at.year, at.month, at.day)
     }
 }
 /// "2026-11-16" in local time, for package install and update dates.
@@ -195,13 +287,109 @@ pub fn minute_of_day(time_of_day: i64) -> Option<u32> {
 mod tests {
     use super::*;
     fn local_minute(utc: UtcTicks) -> u32 {
-        let local = to_local(utc.0).unwrap();
-        u32::from(local.wHour) * 60 + u32::from(local.wMinute)
+        u32::from(local_expiry(utc).unwrap().minute_of_day)
+    }
+
+    fn dst_zone() -> TIME_ZONE_INFORMATION {
+        // The second Sunday of March skips 02:00 and the first Sunday of
+        // November repeats 01:00. No change to the machine's real time zone.
+        TIME_ZONE_INFORMATION {
+            Bias: 300,
+            DaylightBias: -60,
+            StandardDate: SYSTEMTIME {
+                wMonth: 11,
+                wDay: 1,
+                wHour: 2,
+                ..Default::default()
+            },
+            DaylightDate: SYSTEMTIME {
+                wMonth: 3,
+                wDay: 2,
+                wHour: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+    fn local(month: u16, day: u16, hour: u16, minute: u16) -> LocalExpiry {
+        LocalExpiry {
+            year: 2026,
+            month,
+            day,
+            minute_of_day: hour * 60 + minute,
+        }
+    }
+    fn utc(month: u16, day: u16, hour: u16, minute: u16) -> UtcTicks {
+        UtcTicks(calendar_ticks(local(month, day, hour, minute)).unwrap())
+    }
+    #[test]
+    fn tomorrow_is_the_next_calendar_day_across_both_dst_changes() {
+        let zone = |_| Some(dst_zone());
+        // Mar 7 at 23:45 local. A fixed 24 hours past 23:30 lands on Mar 9.
+        assert_eq!(
+            next_time(local(3, 7, 23, 45), 23 * 60 + 30, utc(3, 8, 4, 45), zone),
+            Some(utc(3, 9, 3, 30))
+        );
+        // Nov 1 at noon local. A fixed 24 hours past 00:15 is still Nov 1.
+        assert_eq!(
+            next_time(local(11, 1, 12, 0), 15, utc(11, 1, 17, 0), zone),
+            Some(utc(11, 2, 5, 15))
+        );
+    }
+    #[test]
+    fn skipped_time_is_rejected_and_repeated_time_uses_first_future_occurrence() {
+        let zone = |_| Some(dst_zone());
+        assert_eq!(
+            next_time(local(3, 8, 0, 15), 150, utc(3, 8, 5, 15), zone),
+            None
+        );
+        assert_eq!(
+            next_time(local(3, 7, 12, 0), 150, utc(3, 7, 17, 0), zone),
+            None
+        );
+        assert_eq!(
+            next_time(local(11, 1, 0, 30), 90, utc(11, 1, 4, 30), zone),
+            Some(utc(11, 1, 5, 30))
+        );
+        assert_eq!(
+            next_time(local(11, 1, 1, 45), 90, utc(11, 1, 5, 45), zone),
+            Some(utc(11, 1, 6, 30))
+        );
+    }
+    #[test]
+    fn date_rollover_uses_the_rules_of_the_new_local_year() {
+        let zone = |year| {
+            (year == 2027 || year == 2026).then_some(TIME_ZONE_INFORMATION {
+                Bias: if year == 2026 { 0 } else { -60 },
+                ..Default::default()
+            })
+        };
+        let target = next_time(local(12, 31, 21, 0), 30, utc(12, 31, 21, 0), zone);
+        assert_eq!(target, Some(utc(12, 31, 23, 30)));
+    }
+    #[test]
+    fn local_expiry_round_trips_and_cli_and_picker_share_the_same_clock() {
+        let target = local(6, 15, 12, 30);
+        let future = expiry_utc(target, UtcTicks(0)).unwrap();
+        let now = UtcTicks(future.0 - TICKS_PER_MINUTE);
+        assert_eq!(local_expiry(future), Some(target));
+        assert_eq!(expiry_utc(target, now), Some(future));
+        assert_eq!(expiry_utc(target, future), None);
+        assert_eq!(expiry_target(Some(future), 750, now), Some(future));
+        let time_only = LocalExpiry {
+            year: 0,
+            month: 0,
+            day: 0,
+            minute_of_day: 750,
+        };
+        assert_eq!(expiry_utc(time_only, now), expiry_target(None, 750, now));
+        assert_eq!(expiry_target(None, 1440, now), None);
+        assert_eq!(expiry_utc(local(2, 29, 18, 15), UtcTicks(0)), None);
     }
     #[test]
     fn time_without_date_rolls_to_the_next_occurrence() {
         // Native integration with the machine's current time zone.
-        let now = now_utc();
+        let now = expiry_utc(local(6, 15, 12, 0), UtcTicks(0)).unwrap();
         let current = local_minute(now);
         let earlier = (current + 24 * 60 - 1) % (24 * 60);
         let target = expiry_target(None, earlier, now).unwrap();
@@ -215,7 +403,7 @@ mod tests {
     }
     #[test]
     fn explicit_past_date_is_rejected_and_future_date_is_kept() {
-        let now = now_utc();
+        let now = expiry_utc(local(6, 15, 12, 0), UtcTicks(0)).unwrap();
         let days = |days: i64| UtcTicks(now.0 + days * TICKS_PER_DAY);
         assert_eq!(expiry_target(Some(days(-2)), 0, now), None);
         let future = expiry_target(Some(days(2)), 9 * 60, now).unwrap();

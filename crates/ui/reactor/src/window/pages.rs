@@ -2,11 +2,10 @@
 use super::super::settings_ui;
 use super::view_helpers::{icon_button_width, sized_icon};
 use super::{
-    CaptureTarget, ColorTarget, Command, LANG_ORDER, MODE_ORDER, Message, Page, PageGlyph,
-    RELEASE_NOTES_URI, RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER,
-    Shell, THEME_ORDER, installed_about_facts, page_copy, tray_page,
+    CaptureTarget, ColorTarget, Command, LANG_ORDER, Message, Page, PageGlyph, RELEASE_NOTES_URI,
+    RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER, Shell, THEME_ORDER,
+    installed_about_facts, page_copy, tray_page,
 };
-use powerkit_core::always_on::MAX_INTERVAL_HOURS;
 use powerkit_core::image_resizer::FallbackEncoder;
 use powerkit_core::tray_layout::TrayEdit;
 use std::time::Duration;
@@ -46,120 +45,6 @@ impl Shell {
             Page::Settings => self.settings(context),
         });
         settings_ui::stack(rows, 8.0)
-    }
-
-    fn always_on(&self, context: &ViewContext<Self>) -> Vec<View> {
-        let s = &self.snapshot;
-        let t = self.t();
-        let custom = format!(
-            "{} ({})",
-            t.mode_custom,
-            t.duration(u64::from(s.interval_minutes))
-        );
-        let number = |value: u32, maximum: u32| {
-            NumberBox::new()
-                .minimum(0.0)
-                .maximum(f64::from(maximum))
-                .value(f64::from(value))
-                .min_width(88.0)
-        };
-        let interval = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
-            .children((
-                number(s.interval_minutes / 60, MAX_INTERVAL_HOURS)
-                    .on_value_changed(context.callback(Message::IntervalHours)),
-                TextBlock::new()
-                    .text(t.unit_hours)
-                    .vertical_alignment(VerticalAlignment::Center),
-                number(s.interval_minutes % 60, 59)
-                    .on_value_changed(context.callback(Message::IntervalMinutes)),
-                TextBlock::new()
-                    .text(t.unit_minutes)
-                    .vertical_alignment(VerticalAlignment::Center),
-            ));
-        let expiry = settings_ui::stack(
-            vec![
-                DatePicker::new()
-                    .on_selected_date_changed(context.callback(Message::ExpiryDate))
-                    .into(),
-                TimePicker::new()
-                    .on_selected_time_changed(context.callback(Message::ExpiryTime))
-                    .into(),
-                Button::new()
-                    .style(ButtonStyle::Accent)
-                    .is_enabled(self.expiry_time.is_some())
-                    .on_click(context.message(Message::StartExpiry))
-                    .content(t.expiry_start),
-                settings_ui::caption(t.expiry_hint),
-            ],
-            8.0,
-        );
-        let bind_status = match &s.bound_app {
-            Some(app) => t.process_status.replace("{app}", app),
-            None => t.bind_hint.into(),
-        };
-        let battery_floor = match s.battery_floor {
-            0 => t.off.to_string(),
-            floor => format!("%{floor}"),
-        };
-        vec![
-            settings_ui::status_card(&s.status, t.always_on_lead),
-            settings_ui::section(t.mode),
-            self.choices(
-                context,
-                &MODE_ORDER,
-                [
-                    t.mode_off,
-                    t.mode_half,
-                    t.mode_hour,
-                    t.mode_two,
-                    &custom,
-                    t.mode_forever,
-                ],
-            ),
-            settings_ui::described_card(
-                t.interval_title,
-                settings_ui::caption(t.interval_hint),
-                interval,
-            ),
-            settings_ui::section(t.expiry_title),
-            settings_ui::surface(expiry),
-            settings_ui::section(t.bind_title),
-            settings_ui::surface(settings_ui::stack(
-                vec![
-                    settings_ui::caption(&bind_status),
-                    Button::new()
-                        .on_click(context.message(Message::Command(Command::AlwaysOnBindProcess)))
-                        .content(t.bind_action),
-                ],
-                8.0,
-            )),
-            self.toggle_card(context, Command::ToggleDisplay, t.display),
-            settings_ui::section(t.section_controls),
-            self.hotkey_card(
-                context,
-                Command::CaptureAlwaysOnHotkey,
-                t.hotkey_always_on,
-                &s.always_on_hotkey,
-            ),
-            self.toggle_described(
-                context,
-                Command::ToggleAlwaysOnWarn,
-                t.warn_toggle,
-                t.warn_hint,
-            ),
-            settings_ui::section(t.power_title),
-            self.toggle_described(context, Command::ToggleAcOnly, t.ac_only, t.ac_only_hint),
-            self.stepper_card(
-                context,
-                t.battery_floor,
-                battery_floor,
-                Command::BatteryFloorDown,
-                Command::BatteryFloorUp,
-            ),
-            settings_ui::caption(t.battery_floor_hint),
-        ]
     }
 
     fn always_top(&self, context: &ViewContext<Self>) -> Vec<View> {
@@ -800,7 +685,7 @@ impl Shell {
         settings_ui::card(label, self.toggle_switch(context, command))
     }
 
-    fn toggle_described(
+    pub(super) fn toggle_described(
         &self,
         context: &ViewContext<Self>,
         command: Command,
@@ -814,7 +699,7 @@ impl Shell {
         )
     }
 
-    fn hotkey_card(
+    pub(super) fn hotkey_card(
         &self,
         context: &ViewContext<Self>,
         command: Command,
@@ -861,7 +746,7 @@ impl Shell {
         )
     }
 
-    fn stepper_card(
+    pub(super) fn stepper_card(
         &self,
         context: &ViewContext<Self>,
         title: &str,

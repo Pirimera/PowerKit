@@ -27,6 +27,10 @@ pub enum Intent {
     RulerColor(Rgb),
     /// The custom AlwaysOn interval in minutes.
     Interval(u32),
+    AlwaysOnPreset(usize, u32),
+    AlwaysOnWarnMinutes(u32),
+    AlwaysOnExtendMinutes(u32),
+    AlwaysOnExtend(u32),
     /// Keep awake until the picked date and time.
     Expiry(ExpiryPick),
     /// The Image Resizer filename pattern as typed; it is validated on arrival.
@@ -50,7 +54,12 @@ impl Intent {
             Self::ShellOpacity(_) | Self::Tray(_) | Self::ShowPage(_) => None,
             Self::FrameColor(_) => Some(Tool::AlwaysTop),
             Self::RulerColor(_) => Some(Tool::ScreenRuler),
-            Self::Interval(_) | Self::Expiry(_) => Some(Tool::AlwaysOn),
+            Self::Interval(_)
+            | Self::Expiry(_)
+            | Self::AlwaysOnPreset(..)
+            | Self::AlwaysOnWarnMinutes(_)
+            | Self::AlwaysOnExtendMinutes(_)
+            | Self::AlwaysOnExtend(_) => Some(Tool::AlwaysOn),
             Self::ResizeFilename(_) | Self::RememberResize(_) => Some(Tool::ImageResizer),
             Self::PowerStore(_) => Some(Tool::PowerStore),
             Self::MediaRenamer(_) => Some(Tool::MediaRenamer),

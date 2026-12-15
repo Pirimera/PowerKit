@@ -6,6 +6,7 @@
 //! publishes the snapshot the `powerkit_ui_reactor` UI renders. The platform
 //! crate and the UI crate meet only here. All UI and power calls run on the
 //! message-loop thread.
+mod balloons;
 mod smoke;
 
 use command::{Command, EXIT, MenuId, OPEN};
@@ -19,7 +20,7 @@ use powerkit_app::controller::settings::Edit;
 use powerkit_app::event::Event;
 use powerkit_app::intent::Intent;
 use powerkit_app::ports::{Autostart, SettingsStore};
-use powerkit_app::view::tray;
+use powerkit_app::view::{AlwaysOnView, tray};
 use powerkit_core::always_on::{Request, Session};
 use powerkit_platform_windows::{
     Balloon, awake, clipboard, clock, color, command, events, fault, frame, hotkeys, icons,
@@ -61,8 +62,9 @@ thread_local! {
     static SHELL_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 struct State {
+    shutting_down: bool,
     taskbar_message: u32,
-    balloon: Balloon,
+    balloons: balloons::Queue,
     tray_available: bool,
     smoke: bool,
     fault: Option<String>,
@@ -70,6 +72,7 @@ struct State {
     /// True after a logon/tray start until the WinUI settings shell is started.
     shell_deferred: bool,
     last_caption: String,
+    last_always_on: Option<AlwaysOnView>,
     smoke_stage: u8,
     icons: IconSet,
     /// Preferences, the PowerStore and MediaRenamer sessions and the
@@ -86,13 +89,15 @@ impl Default for State {
         let renamer = media_renamer::session(null_mut(), &prefs.rename);
         Self {
             taskbar_message: 0,
-            balloon: Balloon::default(),
+            shutting_down: false,
+            balloons: balloons::Queue::default(),
             tray_available: false,
             smoke: false,
             fault: None,
             settings_unavailable: false,
             shell_deferred: false,
             last_caption: String::new(),
+            last_always_on: None,
             smoke_stage: 0,
             icons: IconSet::default(),
             app: App::new(prefs, power_store::session(), renamer),
@@ -150,19 +155,23 @@ impl Autostart for Disk {
 /// Saves and applies preferences.
 fn persist(hwnd: HWND, prefs: powerkit_core::settings::Preferences) -> io::Result<()> {
     Disk::current().save(&prefs)?;
-    adopt(hwnd, prefs);
-    Ok(())
+    adopt(hwnd, prefs)
 }
 /// Makes saved preferences the running ones: state, tools, shell tint and view.
-fn adopt(hwnd: HWND, prefs: powerkit_core::settings::Preferences) {
+fn adopt(hwnd: HWND, prefs: powerkit_core::settings::Preferences) -> io::Result<()> {
     with_state_mut(|s| {
         s.app.adopt(prefs.clone());
         powerkit_platform_windows::set_language(prefs.language);
     });
     winui_host::end_key_capture();
-    apply_feature_prefs(hwnd, &prefs);
+    if let Err(error) = apply_feature_prefs(hwnd, &prefs) {
+        let message = fault::describe(&error, ui_strings());
+        fail_closed(hwnd, error);
+        return Err(io::Error::other(message));
+    }
     winui_host::apply_shell_opacity(prefs.shell_opacity);
     update_view(hwnd, true);
+    Ok(())
 }
 /// Commits one preference edit and carries out what follows from it: the
 /// Explorer command labels after a language change, the tray icon after its
@@ -182,7 +191,7 @@ fn commit_edit(hwnd: HWND, edit: Edit) -> io::Result<bool> {
     let page = window::current_page();
     let leave =
         tool_switch && !page.module_enabled(change.prefs.modules, change.prefs.mouse.enabled);
-    adopt(hwnd, change.prefs);
+    adopt(hwnd, change.prefs)?;
     if leave {
         window::show_page(window::Page::General);
     }
@@ -204,7 +213,7 @@ fn commit_capture(hwnd: HWND, edit: Edit) {
         Err(error) => report_error(&error),
     }
 }
-fn apply_feature_prefs(hwnd: HWND, prefs: &powerkit_core::settings::Preferences) {
+fn apply_feature_prefs(hwnd: HWND, prefs: &powerkit_core::settings::Preferences) -> io::Result<()> {
     // Workers read the manager switches and program paths, so publish them first.
     power_store::managers().configure(&prefs.power_store);
     if prefs.modules.always_top {
@@ -218,13 +227,14 @@ fn apply_feature_prefs(hwnd: HWND, prefs: &powerkit_core::settings::Preferences)
         ruler::suspend();
     }
     if prefs.modules.always_on {
-        awake::apply_prefs(hwnd, prefs);
+        awake::apply_prefs(hwnd, prefs)?;
     } else {
-        let _ = awake::start(hwnd, powerkit_core::always_on::Session::Off);
+        awake::start(hwnd, Session::Off)?;
     }
     power_mouse::apply_prefs(prefs);
     // A tool that is off holds no chord; one switched back on gets it again.
     hotkeys::sync(prefs);
+    Ok(())
 }
 
 /// Starts listening for the key the application is now waiting for.
@@ -239,7 +249,10 @@ fn cancel_capture(hwnd: HWND) {
     }
     winui_host::end_key_capture();
     let prefs = with_state(|s| s.app.prefs.clone());
-    apply_feature_prefs(hwnd, &prefs);
+    if let Err(error) = apply_feature_prefs(hwnd, &prefs) {
+        fail_closed(hwnd, error);
+        return;
+    }
     update_view(hwnd, true);
 }
 /// Carries out what the application decided about a recorded key.
@@ -289,9 +302,12 @@ impl Drop for Handle {
         }
     }
 }
-fn tooltip() -> String {
+fn always_on_view() -> AlwaysOnView {
+    with_state(|s| awake::view(&s.app.prefs, s.tray_available))
+}
+fn tooltip(view: &AlwaysOnView) -> String {
     let t = ui_strings();
-    let always_on = awake::session().active().then(|| awake::status(t));
+    let always_on = view.session.active().then(|| view.status(t));
     App::caption(t, always_on.as_deref(), &top::session(), ruler::active())
 }
 fn current_resize() -> powerkit_core::image_resizer::ResizeSettings {
@@ -377,6 +393,7 @@ fn request_shell(hwnd: HWND) {
 }
 fn mark_tray_unavailable(hwnd: HWND) {
     let smoke = with_state_mut(|s| {
+        s.balloons = Default::default();
         s.tray_available = false;
         s.smoke
     });
@@ -528,10 +545,13 @@ fn answer(hwnd: HWND, ask: Ask) -> io::Result<()> {
     }
 }
 fn update_view(hwnd: HWND, force: bool) {
-    let caption = tooltip();
+    let view = always_on_view();
+    let caption = tooltip(&view);
     let (changed, available) = with_state_mut(|s| {
-        let changed = force || s.last_caption != caption;
+        let changed =
+            force || s.last_caption != caption || s.last_always_on.as_ref() != Some(&view);
         s.last_caption = caption.clone();
+        s.last_always_on = Some(view.clone());
         (changed, s.tray_available)
     });
     if !changed {
@@ -540,19 +560,19 @@ fn update_view(hwnd: HWND, force: bool) {
     if available && tray(hwnd, NIM_MODIFY, force).is_err() {
         mark_tray_unavailable(hwnd);
     }
-    window::publish(snapshot(caption));
+    window::publish(snapshot(caption, view));
 }
-fn snapshot(status: String) -> window::Snapshot {
+fn snapshot(status: String, mut always_on: AlwaysOnView) -> window::Snapshot {
     let pin = top::session();
     with_state(|s| {
         let prefs = &s.app.prefs;
+        always_on.notifications_available = s.tray_available && prefs.show_tray;
         // Smoke runs never register, and a recording pauses every shortcut.
         let quiet = s.smoke || s.app.capturing().is_some();
         s.app.snapshot(Readings {
             status,
             ui_language: language::resolve(prefs.language),
-            session: awake::session(),
-            bound_app: awake::bound_app(),
+            always_on,
             pin: &pin,
             ruler_active: ruler::active(),
             hotkey_label: &|slot| hotkeys::label(slot, prefs),
@@ -580,29 +600,40 @@ fn display_version() -> &'static str {
         revision => format!("{}.{revision}", env!("CARGO_PKG_VERSION")),
     })
 }
-fn fail_closed(hwnd: HWND, error: io::Error) {
-    let message = error.to_string();
+/// The window procedure and all its exit paths run on the power request's
+/// owning thread. Mark teardown before callbacks can reenter the procedure.
+fn shutdown_tools(hwnd: HWND) {
+    if with_state_mut(|s| std::mem::replace(&mut s.shutting_down, true)) {
+        return;
+    }
+    if let Err(error) = awake::shutdown(hwnd) {
+        with_state_mut(|s| {
+            s.fault.get_or_insert_with(|| error.to_string());
+        });
+    }
     with_state_mut(|s| {
-        s.fault = Some(message);
         s.app.power_store.shutdown();
         s.app.media_renamer.shutdown();
     });
-    // Release BEFORE displaying any modal error dialog.
     hotkeys::shutdown();
-    let _ = awake::shutdown(hwnd);
     top::shutdown();
     ruler::shutdown();
     power_mouse::shutdown();
+}
+fn fail_closed(hwnd: HWND, error: io::Error) {
+    let message = fault::describe(&error, ui_strings());
+    with_state_mut(|s| s.fault = Some(message));
+    shutdown_tools(hwnd);
+    // SAFETY: only the owner thread destroys this live app window.
     unsafe {
         DestroyWindow(hwnd);
     }
     // main displays the saved error after cleanup.
 }
 /// Applies a command-line AlwaysOn request from this or a later instance.
-fn apply_request(hwnd: HWND, request: Request) {
-    if let Err(error) = awake::request(hwnd, request) {
-        report_error(&error);
-    }
+fn apply_request(hwnd: HWND, request: Request) -> io::Result<()> {
+    with_state(|s| s.app.check_always_on(request))?;
+    awake::request(hwnd, request)
 }
 fn start_expiry(hwnd: HWND, pick: window::ExpiryPick) -> io::Result<()> {
     let now = clock::now_utc();
@@ -628,18 +659,25 @@ fn apply_interval(hwnd: HWND, minutes: u32) -> io::Result<()> {
 fn toggle_display(hwnd: HWND) -> io::Result<()> {
     let mut prefs = with_state(|s| s.app.prefs.clone());
     let previous = prefs.display;
-    awake::set_display(hwnd, !previous)?;
     prefs.display = !previous;
-    persist(hwnd, prefs).inspect_err(|_| {
-        if let Err(error) = awake::set_display(hwnd, previous) {
-            let t = ui_strings();
-            report(&format!(
-                "{} ({})",
-                t.err_display_rollback,
-                fault::describe(&error, t)
-            ));
-        }
-    })
+    commit_display(
+        previous,
+        |value| awake::set_display(hwnd, value),
+        || Disk::current().save(&prefs),
+    )?;
+    adopt(hwnd, prefs)
+}
+fn commit_display(
+    previous: bool,
+    mut set: impl FnMut(bool) -> io::Result<()>,
+    save: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    set(!previous)?;
+    if let Err(error) = save() {
+        set(previous).map_err(|_| fault::Fault::AlwaysOnRollback)?;
+        return Err(error);
+    }
+    Ok(())
 }
 fn tray_icon(hwnd: HWND, refresh: bool) -> isize {
     if !refresh {
@@ -655,6 +693,9 @@ fn tray_icon(hwnd: HWND, refresh: bool) -> isize {
     icon
 }
 fn tray(hwnd: HWND, operation: u32, refresh_icon: bool) -> io::Result<()> {
+    if matches!(operation, NIM_ADD | NIM_DELETE) {
+        with_state_mut(|s| s.balloons = Default::default());
+    }
     if operation != NIM_DELETE && !with_state(|s| s.app.prefs.show_tray) {
         return Ok(());
     }
@@ -673,7 +714,7 @@ fn tray(hwnd: HWND, operation: u32, refresh_icon: bool) -> io::Result<()> {
         .szTip
         .iter_mut()
         .take(127)
-        .zip(tooltip().encode_utf16())
+        .zip(tooltip(&always_on_view()).encode_utf16())
     {
         *dst = src;
     }
@@ -688,13 +729,28 @@ fn tray_balloon(hwnd: HWND, title: &str, body: &str, kind: Balloon) {
     if !with_state(|s| s.tray_available && s.app.prefs.show_tray) {
         return;
     }
-    with_state_mut(|s| s.balloon = kind);
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = 1;
-    data.uFlags = NIF_INFO;
-    data.dwInfoFlags = NIIF_INFO;
+    with_state_mut(|s| s.balloons.push(title, body, kind));
+    show_next_balloon(hwnd);
+}
+fn show_next_balloon(hwnd: HWND) {
+    while let Some(next) = with_state_mut(|s| s.balloons.begin()) {
+        if !matches!(next.kind, Balloon::AlwaysOnEnding(token) if !awake::current_notice(token))
+            && send_balloon(hwnd, &next.title, &next.body)
+        {
+            break;
+        }
+        with_state_mut(|s| s.balloons.finish());
+    }
+}
+fn send_balloon(hwnd: HWND, title: &str, body: &str) -> bool {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
     for (dst, src) in data
         .szInfoTitle
         .iter_mut()
@@ -706,9 +762,9 @@ fn tray_balloon(hwnd: HWND, title: &str, body: &str, kind: Balloon) {
     for (dst, src) in data.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
         *dst = src;
     }
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
+    // SAFETY: the local data contains the app window and inline UTF-16 arrays.
+    // The shell copies them synchronously before the owning thread returns.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
 }
 fn open_shell_uri(uri: &str) -> bool {
     let operation = wide("open");
@@ -765,10 +821,8 @@ fn menu(hwnd: HWND) {
                 s.app.prefs.tray,
             )
         });
-    let session = awake::session();
-    let status = awake::status(lang.strings());
-    let expiry = awake::expiry_label();
-    let bound_app = awake::bound_app();
+    let view = always_on_view();
+    let status = view.status(lang.strings());
     // Only chords that are registered: the tray never lists an inactive one.
     let pin_hotkey = hotkeys::active_label(Slot::Pin);
     let opacity_up = hotkeys::active_label(Slot::OpacityUp);
@@ -781,12 +835,10 @@ fn menu(hwnd: HWND) {
         &tray::entries(tray::Menus {
             mouse: mouse_enabled,
             always_on: tray::AlwaysOnMenu {
-                session,
+                view,
                 display,
                 interval_minutes,
                 status: &status,
-                expiry: expiry.as_deref(),
-                bound_app: bound_app.as_deref(),
             },
             always_top: tray::AlwaysTopMenu {
                 pin: &top::session(),
@@ -867,11 +919,15 @@ fn on_event(hwnd: HWND, event: Event) {
         Event::Suspending => power_mouse::on_suspend(),
         Event::Resumed => {
             power_mouse::on_resume();
-            if let Err(e) = awake::reconcile(hwnd) {
+            if let Err(e) = awake::resume(hwnd) {
                 fail_closed(hwnd, e);
             }
         }
-        Event::PowerSourceChanged => awake::enforce_policy(hwnd),
+        Event::PowerSourceChanged => {
+            if let Err(e) = awake::enforce_policy(hwnd) {
+                fail_closed(hwnd, e);
+            }
+        }
         Event::ClockChanged => {
             if let Err(e) = awake::reconcile(hwnd) {
                 fail_closed(hwnd, e);
@@ -881,6 +937,15 @@ fn on_event(hwnd: HWND, event: Event) {
         | Event::SessionUnlocked
         | Event::SessionDisconnected
         | Event::SessionConnected => {
+            let result = match event {
+                Event::SessionLocked | Event::SessionDisconnected => awake::set_locked(hwnd, true),
+                Event::SessionUnlocked => awake::set_locked(hwnd, false),
+                _ => awake::sync_lock(hwnd),
+            };
+            if let Err(error) = result {
+                fail_closed(hwnd, error);
+                return;
+            }
             power_mouse::on_session_change(match event {
                 Event::SessionLocked => power_mouse::SessionChange::Locked,
                 Event::SessionUnlocked => power_mouse::SessionChange::Unlocked,
@@ -937,7 +1002,7 @@ fn run_tool(hwnd: HWND, request: ToolRequest) -> io::Result<()> {
             Ok(())
         }
         ToolRequest::ToggleDisplay => toggle_display(hwnd),
-        ToolRequest::ExtendAlwaysOn => awake::extend(hwnd),
+        ToolRequest::ExtendAlwaysOn(minutes) => awake::extend(hwnd, minutes),
         ToolRequest::BindLastWindow => awake::bind_last(hwnd),
         ToolRequest::StartAlwaysOn(choice) => {
             let interval = with_state(|s| s.app.prefs.interval_minutes);
@@ -967,8 +1032,15 @@ fn run_tool(hwnd: HWND, request: ToolRequest) -> io::Result<()> {
 }
 /// Reports a failed command; the smoke test instead stops at the first failure.
 fn settle(hwnd: HWND, result: io::Result<()>) {
+    if with_state(|s| s.shutting_down) {
+        return;
+    }
     if let Err(e) = result {
-        if with_state(|s| s.smoke) {
+        if with_state(|s| s.smoke)
+            || e.get_ref()
+                .and_then(|cause| cause.downcast_ref::<fault::Fault>())
+                == Some(&fault::Fault::AlwaysOnRollback)
+        {
             fail_closed(hwnd, e);
         } else {
             report_error(&e);
@@ -978,6 +1050,21 @@ fn settle(hwnd: HWND, result: io::Result<()>) {
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: Windows invokes this procedure with a live window on its UI thread.
     unsafe {
+        if with_state(|s| s.shutting_down)
+            && matches!(
+                msg,
+                WM_COPYDATA
+                    | instance::ALWAYS_ON
+                    | WM_COMMAND
+                    | WM_HOTKEY
+                    | intents::WAKE
+                    | CALLBACK
+                    | WM_TIMER
+                    | events::EVENT
+            )
+        {
+            return 0;
+        }
         let taskbar = with_state(|s| s.taskbar_message);
         if taskbar != 0 && msg == taskbar {
             let smoke = with_state(|s| s.smoke);
@@ -996,25 +1083,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         match msg {
             instance::ALWAYS_ON => {
                 if let Some(request) = instance::always_on_from_message(w, l) {
-                    apply_request(hwnd, request);
+                    settle(hwnd, apply_request(hwnd, request));
                 }
                 0
             }
             CALLBACK if l as u32 == NIN_BALLOONUSERCLICK => {
-                let kind = with_state_mut(|s| std::mem::take(&mut s.balloon));
+                let kind = with_state_mut(|s| s.balloons.finish());
                 match kind {
-                    Balloon::AlwaysOnEnding => {
-                        on_intent(hwnd, Intent::Command(Command::AlwaysOnExtend));
+                    Balloon::AlwaysOnEnding(token) => {
+                        settle(hwnd, awake::extend_notice(hwnd, token));
                     }
                     Balloon::PowerStoreUpdates => {
                         on_intent(hwnd, Intent::Command(Command::PowerStoreOpen));
                     }
                     Balloon::Info => {}
                 }
+                show_next_balloon(hwnd);
                 0
             }
             CALLBACK if l as u32 == NIN_BALLOONTIMEOUT || l as u32 == NIN_BALLOONHIDE => {
-                with_state_mut(|s| s.balloon = Balloon::Info);
+                with_state_mut(|s| s.balloons.finish());
+                show_next_balloon(hwnd);
                 0
             }
             CALLBACK
@@ -1106,8 +1195,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         PostMessageW(hwnd, resize::SHOW, 0, 0);
                     }
                     Some(instance::Request::AlwaysOn(request)) => {
+                        if with_state(|s| s.app.check_always_on(request)).is_err() {
+                            return instance::DISABLED;
+                        }
                         let (kind, value) = instance::always_on_message(request);
-                        PostMessageW(hwnd, instance::ALWAYS_ON, kind, value);
+                        if PostMessageW(hwnd, instance::ALWAYS_ON, kind, value) == 0 {
+                            return 0;
+                        }
                     }
                     Some(instance::Request::Open) => {
                         PostMessageW(hwnd, WM_COMMAND, OPEN, 0);
@@ -1168,7 +1262,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     update_view(hwnd, true);
                 } else if age_changed {
                     // Only the visible label changed. No tray write or catalogue refresh.
-                    window::publish(snapshot(tooltip()));
+                    let view = always_on_view();
+                    window::publish(snapshot(tooltip(&view), view));
                 }
                 if let Some(count) = updates {
                     let t = ui_strings();
@@ -1211,32 +1306,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 0
             }
             WM_ENDSESSION if w != 0 => {
-                with_state_mut(|s| {
-                    s.app.power_store.shutdown();
-                    s.app.media_renamer.shutdown();
-                });
-                hotkeys::shutdown();
-                let _ = awake::shutdown(hwnd);
-                top::shutdown();
-                ruler::shutdown();
-                power_mouse::shutdown();
+                shutdown_tools(hwnd);
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
                 KillTimer(hwnd, SMOKE);
                 KillTimer(hwnd, POLL_TIMER);
-                with_state_mut(|s| {
-                    s.app.power_store.shutdown();
-                    s.app.media_renamer.shutdown();
-                });
-                hotkeys::shutdown();
-                if let Err(e) = awake::shutdown(hwnd) {
-                    with_state_mut(|s| s.fault = Some(e.to_string()));
-                }
-                top::shutdown();
-                ruler::shutdown();
-                power_mouse::shutdown();
+                shutdown_tools(hwnd);
                 WTSUnRegisterSessionNotification(hwnd);
                 let _ = tray(hwnd, NIM_DELETE, false);
                 let icons = with_state_mut(|s| std::mem::take(&mut s.icons));
@@ -1306,14 +1383,16 @@ pub fn run() -> io::Result<()> {
         let launch = if smoke {
             instance::Request::Open
         } else {
-            instance::Request::parse(&args, instance::take_path_list)
+            instance::resolve_launch(
+                instance::Request::parse(&args, instance::take_path_list)
+                    .map_err(|_| fault::Fault::AlwaysOnInvalid)?,
+            )?
         };
         if already_running {
             let forwarded = instance::forward(&launch);
             return match launch {
-                // The user chose files; say so when they went nowhere.
-                instance::Request::Resize(_) | instance::Request::Rename(_) => forwarded,
-                instance::Request::AlwaysOn(_) | instance::Request::Open => Ok(()),
+                instance::Request::Open => Ok(()),
+                _ => forwarded,
             };
         }
         let (resize_files, rename_paths, request) = match launch {
@@ -1398,7 +1477,10 @@ pub fn run() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         with_state_mut(|s| s.app.media_renamer = media_renamer::session(hwnd, &prefs.rename));
-        apply_feature_prefs(hwnd, &prefs);
+        if let Err(error) = apply_feature_prefs(hwnd, &prefs) {
+            DestroyWindow(hwnd);
+            return Err(error);
+        }
         // Self-test must not add an icon to, or change preferences in, the user's desktop.
         if !smoke {
             top::listen(hwnd);
@@ -1409,9 +1491,11 @@ pub fn run() -> io::Result<()> {
             hotkeys::sync(&prefs);
             power_mouse::listen(hwnd);
             // Lock, unlock and user switches arrive as WM_WTSSESSION_CHANGE.
-            // Without them PowerMouse still works; it just keeps running on
-            // the lock screen, so a failure is not reported.
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+            if let Err(error) = awake::sync_lock(hwnd) {
+                DestroyWindow(hwnd);
+                return Err(error);
+            }
             recovery::arm();
             if !package::is_packaged() {
                 resize::register_context_menu();
@@ -1460,8 +1544,11 @@ pub fn run() -> io::Result<()> {
         if smoke {
             pump(hwnd)?;
         } else {
-            if let Some(request) = request {
-                apply_request(hwnd, request);
+            if let Some(request) = request
+                && let Err(error) = apply_request(hwnd, request)
+            {
+                DestroyWindow(hwnd);
+                return Err(error);
             }
             if let Some(paths) = rename_paths.clone() {
                 with_state_mut(|s| s.app.replace_rename(paths, std::time::Instant::now()));
@@ -1533,10 +1620,8 @@ fn run_settings_shell(hwnd: HWND, start_hidden: bool) -> io::Result<()> {
         s.settings_unavailable = true;
         s.app.warning = Some(warning.clone());
     });
-    report(&warning);
-    unsafe {
-        DestroyWindow(hwnd);
-    }
+    // Tear down before a modal error can pump commands or hold a power request.
+    fail_closed(hwnd, io::Error::other(warning));
     pump(hwnd)
 }
 
@@ -1587,6 +1672,35 @@ fn pump_loop(hwnd: HWND, watch_shell: bool) -> io::Result<PumpEnd> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn display_write_failure_restores_power_or_requires_teardown() {
+        for reject_undo in [false, true] {
+            let mut applied = Vec::new();
+            let error = commit_display(
+                false,
+                |on| {
+                    applied.push(on);
+                    if !on && reject_undo {
+                        return Err(io::Error::other("power failure"));
+                    }
+                    Ok(())
+                },
+                || Err(io::Error::other("disk failure")),
+            )
+            .unwrap_err();
+            assert_eq!(applied, [true, false]);
+            if reject_undo {
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<fault::Fault>()),
+                    Some(&fault::Fault::AlwaysOnRollback)
+                );
+            } else {
+                assert_eq!(error.to_string(), "disk failure");
+            }
+        }
+    }
     #[test]
     fn executable_exposes_icon_index_zero() {
         const RT_GROUP_ICON: usize = 14;

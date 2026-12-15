@@ -117,22 +117,6 @@ pub fn choice_content(label: &str, selected: bool) -> View {
         ))
 }
 
-/// Prominent live-status surface for a tool page.
-pub fn status_card(title: &str, detail: &str) -> View {
-    surface(stack(
-        vec![
-            TextBlock::new()
-                .text(title)
-                .font_size(16.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .text_wrapping(TextWrapping::Wrap)
-                .into(),
-            caption(detail),
-        ],
-        4.0,
-    ))
-}
-
 pub fn described_card(title: &str, description: View, control: impl Into<View>) -> View {
     let labels = stack(
         vec![

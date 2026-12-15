@@ -7,16 +7,16 @@
 //! [`Intent`]: crate::intent::Intent
 use crate::controller::hotkeys::Slot;
 use crate::controller::settings::{Edit, Tool};
-use powerkit_core::always_on::{Choice, PRESET_MINUTES, Session};
+use powerkit_core::always_on::Choice;
 use powerkit_core::image_resizer::{FallbackEncoder, PngInterlace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     AlwaysOnOff,
     AlwaysOnForever,
-    AlwaysOnHalfHour,
-    AlwaysOnHour,
-    AlwaysOnTwoHours,
+    AlwaysOnPresetOne,
+    AlwaysOnPresetTwo,
+    AlwaysOnPresetThree,
     AlwaysOnInterval,
     AlwaysOnExpiry,
     AlwaysOnBindProcess,
@@ -137,9 +137,9 @@ impl Command {
             | Self::ResetGeneralSettings => return None,
             Self::AlwaysOnOff
             | Self::AlwaysOnForever
-            | Self::AlwaysOnHalfHour
-            | Self::AlwaysOnHour
-            | Self::AlwaysOnTwoHours
+            | Self::AlwaysOnPresetOne
+            | Self::AlwaysOnPresetTwo
+            | Self::AlwaysOnPresetThree
             | Self::AlwaysOnInterval
             | Self::AlwaysOnExpiry
             | Self::AlwaysOnBindProcess
@@ -290,37 +290,16 @@ impl Command {
     }
 
     /// The AlwaysOn choice a mode command names; `None` for other commands.
-    pub fn always_on_choice(self) -> Option<Choice> {
-        let [half, hour, two] = PRESET_MINUTES;
+    pub fn always_on_choice(self, presets: [u32; 3]) -> Option<Choice> {
         Some(match self {
             Self::AlwaysOnOff => Choice::Off,
             Self::AlwaysOnForever => Choice::Indefinite,
-            Self::AlwaysOnHalfHour => Choice::Preset(half),
-            Self::AlwaysOnHour => Choice::Preset(hour),
-            Self::AlwaysOnTwoHours => Choice::Preset(two),
+            Self::AlwaysOnPresetOne => Choice::Preset(presets[0]),
+            Self::AlwaysOnPresetTwo => Choice::Preset(presets[1]),
+            Self::AlwaysOnPresetThree => Choice::Preset(presets[2]),
             Self::AlwaysOnInterval => Choice::CustomInterval,
             _ => return None,
         })
-    }
-
-    /// The mode command that represents a running session in radio groups.
-    pub fn for_session(session: Session) -> Self {
-        Self::for_choice(Choice::of(session))
-    }
-
-    /// The mode command for an AlwaysOn choice.
-    pub fn for_choice(choice: Choice) -> Self {
-        let [half, hour, two] = PRESET_MINUTES;
-        match choice {
-            Choice::Off => Self::AlwaysOnOff,
-            Choice::Indefinite => Self::AlwaysOnForever,
-            Choice::Preset(minutes) if minutes == half => Self::AlwaysOnHalfHour,
-            Choice::Preset(minutes) if minutes == hour => Self::AlwaysOnHour,
-            Choice::Preset(minutes) if minutes == two => Self::AlwaysOnTwoHours,
-            Choice::Preset(_) | Choice::CustomInterval => Self::AlwaysOnInterval,
-            Choice::Expiry => Self::AlwaysOnExpiry,
-            Choice::Process => Self::AlwaysOnBindProcess,
-        }
     }
 
     pub fn ruler_mode(self) -> Option<powerkit_core::screen_ruler::Mode> {
@@ -387,9 +366,9 @@ impl Command {
 
 pub const MODE_ORDER: [Command; 6] = [
     Command::AlwaysOnOff,
-    Command::AlwaysOnHalfHour,
-    Command::AlwaysOnHour,
-    Command::AlwaysOnTwoHours,
+    Command::AlwaysOnPresetOne,
+    Command::AlwaysOnPresetTwo,
+    Command::AlwaysOnPresetThree,
     Command::AlwaysOnInterval,
     Command::AlwaysOnForever,
 ];
@@ -434,26 +413,28 @@ pub const LANG_ORDER: [Command; 4] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use powerkit_core::always_on::{IntervalOrigin, PRESET_MINUTES, Session};
 
     #[test]
     fn mode_commands_start_sessions_without_wrapping() {
         let minute = powerkit_core::always_on::MINUTE_MS;
-        let session = |command: Command, now| command.always_on_choice()?.start(now, 195);
+        let session =
+            |command: Command, now| command.always_on_choice(PRESET_MINUTES)?.start(now, 195);
         assert_eq!(session(Command::AlwaysOnOff, 1_000), Some(Session::Off));
         assert_eq!(
             session(Command::AlwaysOnForever, 1_000),
             Some(Session::Indefinite)
         );
         assert_eq!(
-            session(Command::AlwaysOnHour, 1_000),
-            Some(Session::interval(1_000, 60, false))
+            session(Command::AlwaysOnPresetTwo, 1_000),
+            Some(Session::interval(1_000, 60, IntervalOrigin::Preset))
         );
         assert_eq!(
             session(Command::AlwaysOnInterval, 0).map(Session::mode),
             Some(powerkit_core::always_on::Mode::Until(195 * minute))
         );
         assert_eq!(
-            session(Command::AlwaysOnHalfHour, u64::MAX - 1).map(Session::mode),
+            session(Command::AlwaysOnPresetOne, u64::MAX - 1).map(Session::mode),
             Some(powerkit_core::always_on::Mode::Until(u64::MAX))
         );
         for command in [
@@ -462,32 +443,26 @@ mod tests {
             Command::TogglePin,
             Command::OpacityUp,
         ] {
-            assert_eq!(command.always_on_choice(), None);
+            assert_eq!(command.always_on_choice(PRESET_MINUTES), None);
         }
     }
 
     #[test]
     fn running_sessions_select_the_command_that_started_them() {
-        for command in MODE_ORDER {
-            let session = command.always_on_choice().unwrap().start(0, 45).unwrap();
-            assert_eq!(Command::for_session(session), command);
+        for (index, command) in MODE_ORDER.into_iter().enumerate() {
+            let presets = [10, 45, 90];
+            let session = command
+                .always_on_choice(presets)
+                .unwrap()
+                .start(0, 45)
+                .unwrap();
+            let view = crate::view::AlwaysOnView {
+                session,
+                presets,
+                ..Default::default()
+            };
+            assert_eq!(view.mode_index(), Some(index));
         }
-        // A custom interval equal to a preset still shows as the custom choice.
-        assert_eq!(
-            Command::for_session(Session::interval(0, 60, true)),
-            Command::AlwaysOnInterval
-        );
-        assert_eq!(
-            Command::for_session(Session::Expiry {
-                end: 1,
-                target: powerkit_core::primitives::UtcTicks(1)
-            }),
-            Command::AlwaysOnExpiry
-        );
-        assert_eq!(
-            Command::for_session(Session::Process { pid: 8 }),
-            Command::AlwaysOnBindProcess
-        );
     }
 
     #[test]

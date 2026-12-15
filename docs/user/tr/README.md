@@ -116,6 +116,9 @@ kendi ayarları o aracın sayfasındadır.
 | `--always-on 90` | 90 dakika uyanık tutar |
 | `--always-on off` | AlwaysOn'u kapatır |
 | `--always-on-pid 1234` | O kimlikteki işlem çalıştıkça uyanık tutar |
+| `--always-on-parent` | PowerKit'i başlatan işlem çalıştıkça uyanık tutar |
+| `--always-on-until 18:30` | Yerel saatle bir sonraki 18.30'a kadar uyanık tutar |
+| `--always-on-until 2030-12-31T18:30` | Gelecekteki belirli bir yerel tarih ve saate kadar uyanık tutar |
 | `--resize <dosyalar>` | ImageResizer penceresini o resimlerle açar |
 | `--rename <dosyalar ya da klasörler>` | Onları MediaRenamer'da önizleme olarak açar |
 

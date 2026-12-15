@@ -9,6 +9,10 @@
 use powerkit_core::{always_on, image_resizer, media_renamer};
 use std::path::{Path, PathBuf};
 
+/// An explicit AlwaysOn option was present but did not name a valid request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidArguments;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Nothing specific: bring the settings window forward.
@@ -20,31 +24,41 @@ pub enum Request {
     Rename(Vec<PathBuf>),
 }
 impl Request {
-    /// Reads a command line (without the program name).
+    /// Reads a command line, with or without the leading executable path.
     ///
     /// `--resize FILE..` and `--rename PATH..` name their paths inline;
     /// `--resize-list FILE` and `--rename-list FILE` name a list the file
     /// manager integration wrote for a long selection. `read_list` reads such
     /// a list, up to the given number of paths, and disposes of it. A resize
     /// request wins over a rename request, and either over `--always-on`.
-    pub fn parse(args: &[String], mut read_list: impl FnMut(&Path, usize) -> Vec<PathBuf>) -> Self {
+    pub fn parse(
+        args: &[String],
+        mut read_list: impl FnMut(&Path, usize) -> Vec<PathBuf>,
+    ) -> Result<Self, InvalidArguments> {
         if let Some(list) = value_of(args, "--resize-list") {
-            return Self::Resize(read_list(Path::new(list), image_resizer::MAX_BATCH));
+            return Ok(Self::Resize(read_list(
+                Path::new(list),
+                image_resizer::MAX_BATCH,
+            )));
         }
         // Resize paths end at the next option of any kind.
         if let Some(files) = inline_paths(args, "--resize", "-") {
-            return Self::Resize(files);
+            return Ok(Self::Resize(files));
         }
         if args.iter().any(|arg| arg == "--rename-list") {
             if let Some(list) = value_of(args, "--rename-list") {
-                return Self::Rename(read_list(Path::new(list), media_renamer::MAX_BATCH));
+                return Ok(Self::Rename(read_list(
+                    Path::new(list),
+                    media_renamer::MAX_BATCH,
+                )));
             }
         } else if let Some(paths) = inline_paths(args, "--rename", "--") {
-            return Self::Rename(paths);
+            return Ok(Self::Rename(paths));
         }
         match always_on::Request::parse(args) {
-            Some(request) => Self::AlwaysOn(request),
-            None => Self::Open,
+            Some(request) => Ok(Self::AlwaysOn(request)),
+            None if args.iter().any(|arg| arg.starts_with("--always-on")) => Err(InvalidArguments),
+            None => Ok(Self::Open),
         }
     }
 }
@@ -73,7 +87,7 @@ mod tests {
         items.iter().map(|item| item.to_string()).collect()
     }
     fn parse(items: &[&str]) -> Request {
-        Request::parse(&args(items), |_, _| panic!("no list was named"))
+        Request::parse(&args(items), |_, _| panic!("no list was named")).unwrap()
     }
     fn paths(items: &[&str]) -> Vec<PathBuf> {
         items.iter().map(PathBuf::from).collect()
@@ -83,8 +97,25 @@ mod tests {
     fn a_launch_without_a_request_opens_the_window() {
         assert_eq!(parse(&[]), Request::Open);
         assert_eq!(parse(&["--background"]), Request::Open);
-        // A malformed AlwaysOn request asks for nothing.
-        assert_eq!(parse(&["--always-on", "soon"]), Request::Open);
+    }
+
+    #[test]
+    fn invalid_always_on_arguments_never_open_settings() {
+        for items in [
+            &["--always-on"][..],
+            &["--always-on", "soon"],
+            &["--always-on-pid", "0"],
+            &["--always-on-until", "0000-00-00T18:30"],
+            &["--always-on-until", "24:00"],
+            &["--always-on-parent", "--always-on", "on"],
+            &["powerkit.exe", "--always-on", "off", "--always-on", "on"],
+            &["--always-on-unknown"],
+        ] {
+            assert_eq!(
+                Request::parse(&args(items), |_, _| unreachable!()),
+                Err(InvalidArguments)
+            );
+        }
     }
 
     #[test]
@@ -122,12 +153,12 @@ mod tests {
             seen.push((path.to_path_buf(), limit));
             paths(&["a.jpg"])
         });
-        assert_eq!(request, Request::Resize(paths(&["a.jpg"])));
+        assert_eq!(request, Ok(Request::Resize(paths(&["a.jpg"]))));
         let request = Request::parse(&args(&["--rename-list", "n.txt"]), |path, limit| {
             seen.push((path.to_path_buf(), limit));
             Vec::new()
         });
-        assert_eq!(request, Request::Rename(Vec::new()));
+        assert_eq!(request, Ok(Request::Rename(Vec::new())));
         assert_eq!(
             seen,
             [
@@ -148,6 +179,27 @@ mod tests {
         assert_eq!(
             parse(&["--always-on-pid", "4242"]),
             Request::AlwaysOn(always_on::Request::Process(4242))
+        );
+        assert_eq!(
+            parse(&["--always-on-parent"]),
+            Request::AlwaysOn(always_on::Request::Parent)
+        );
+        assert_eq!(
+            parse(&[
+                r"C:\Program Files\PowerKit\powerkit.exe",
+                "--background",
+                "--always-on-parent"
+            ]),
+            Request::AlwaysOn(always_on::Request::Parent)
+        );
+        assert_eq!(
+            parse(&["--always-on-until", "2028-02-29T18:30"]),
+            Request::AlwaysOn(always_on::Request::Until(always_on::LocalExpiry {
+                year: 2028,
+                month: 2,
+                day: 29,
+                minute_of_day: 1110,
+            }))
         );
         assert_eq!(
             parse(&["--always-on", "90", "--resize", "a.jpg"]),

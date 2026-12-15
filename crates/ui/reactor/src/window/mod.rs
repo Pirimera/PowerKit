@@ -5,6 +5,7 @@
 //! carries its own value, so preference writes, power requests and hotkey
 //! ownership stay in `mod.rs`.
 //! Shared Fluent surfaces live in `super::settings_ui`; per-tool pages in `pages`.
+mod always_on;
 mod manager_icon;
 mod mouse_page;
 mod pages;
@@ -26,7 +27,7 @@ use powerkit_app::controller::media_renamer::Action as MediaRenamerAction;
 use powerkit_app::controller::power_store::{Action as PowerStoreAction, DrawerView};
 pub use powerkit_app::intent::{ExpiryPick, Intent, MouseAction as PowerMouseAction, MouseSlot};
 use powerkit_app::ui::{DeviceImage, HostHandle, MouseImageKind};
-pub use powerkit_app::view::{CaptureTarget, Page, Snapshot, mode_index, tray_page};
+pub use powerkit_app::view::{CaptureTarget, Page, Snapshot, tray_page};
 use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::primitives::{Rgb, UtcTicks};
 use powerkit_core::tray_layout::{TrayEdit, TrayTool};
@@ -289,6 +290,8 @@ enum Message {
     OpenResize,
     IntervalHours(Option<f64>),
     IntervalMinutes(Option<f64>),
+    AlwaysOnMinutes(always_on::MinutesField, Option<f64>),
+    ExtendAlwaysOn(u32),
     ExpiryDate(Option<DateTime>),
     ExpiryTime(Option<TimeSpan>),
     StartExpiry,
@@ -317,6 +320,7 @@ struct Shell {
     /// Uncontrolled picker values; cleared when the page remounts the pickers.
     expiry_date: Option<i64>,
     expiry_time: Option<i64>,
+    invalid_minutes: Option<always_on::MinutesField>,
 }
 impl Component for Shell {
     type Input = AppWindow;
@@ -353,6 +357,7 @@ impl Component for Shell {
             power_store_options_draft: None,
             expiry_date: None,
             expiry_time: None,
+            invalid_minutes: None,
         }
     }
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
@@ -384,6 +389,7 @@ impl Component for Shell {
                 if entered {
                     self.expiry_date = None;
                     self.expiry_time = None;
+                    self.invalid_minutes = None;
                     if self.page == Page::PowerStore
                         && self.snapshot.power_store.confirmation.is_some()
                     {
@@ -405,6 +411,8 @@ impl Component for Shell {
                 let hours = self.snapshot.interval_minutes / 60;
                 self.apply_interval(minutes, |minutes| i64::from(hours) * 60 + minutes);
             }
+            Message::AlwaysOnMinutes(field, value) => self.edit_minutes(field, value),
+            Message::ExtendAlwaysOn(minutes) => self.app.send(Intent::AlwaysOnExtend(minutes)),
             Message::ExpiryDate(date) => self.expiry_date = date.map(|date| date.universal_time),
             Message::ExpiryTime(time) => self.expiry_time = time.map(|time| time.duration),
             Message::StartExpiry => {
@@ -735,7 +743,6 @@ impl Shell {
     fn t(&self) -> &'static powerkit_core::locale::Strings {
         self.snapshot.ui_language.strings()
     }
-    /// Posts a changed custom interval; NumberBox also reports programmatic values.
     fn post_power_store(&self, action: PowerStoreAction) {
         self.app.send(Intent::PowerStore(action));
     }
@@ -763,6 +770,7 @@ impl Shell {
     fn post_tray(&self, edit: TrayEdit) {
         self.app.send(Intent::Tray(edit));
     }
+    /// NumberBox also reports programmatic changes on refresh.
     fn apply_interval(&self, value: Option<f64>, total: impl FnOnce(i64) -> i64) {
         let Some(value) = value.filter(|value| value.is_finite()) else {
             return;

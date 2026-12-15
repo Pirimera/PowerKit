@@ -58,7 +58,7 @@ fn create_named() -> Option<HANDLE> {
 }
 /// Sets or clears each request type at most once; requests are reference counted.
 fn mirror(system: bool, display: bool) {
-    NAMED.with(|named| {
+    let clear_failed = NAMED.with(|named| {
         let mut named = named.borrow_mut();
         if named.handle.is_none() && (system || display) {
             named.handle = create_named();
@@ -69,9 +69,10 @@ fn mirror(system: bool, display: bool) {
             display: held_display,
         } = &mut *named
         else {
-            return;
+            return false;
         };
         let handle = *handle;
+        let mut failed = false;
         for (want, kind, held) in [
             (system, PowerRequestSystemRequired, held_system),
             (display, PowerRequestDisplayRequired, held_display),
@@ -89,11 +90,25 @@ fn mirror(system: bool, display: bool) {
             } != 0;
             if ok {
                 *held = want;
+            } else if !want {
+                failed = true;
             }
         }
+        failed
     });
+    // Even if clearing a single flag failed, never retain a request that the
+    // user turned off. The thread's execution state remains authoritative.
+    if !system || clear_failed {
+        close_named();
+    }
+    if clear_failed && system {
+        // A fresh request starts with no held flags, so no clear can fail.
+        mirror(system, display);
+    }
 }
-fn close_named() {
+/// The OS can discard requests on entry to sleep. Forget this thread's
+/// mirror before the controller reapplies the surviving session on resume.
+pub(crate) fn close_named() {
     NAMED.with(|named| {
         let mut named = named.borrow_mut();
         if let Some(handle) = named.handle.take() {
@@ -176,7 +191,18 @@ mod tests {
         power(Mode::Indefinite, false).unwrap();
         NAMED.with(|named| assert!(named.borrow().system && !named.borrow().display));
         power(Mode::Off, true).unwrap();
-        NAMED.with(|named| assert!(!named.borrow().system && !named.borrow().display));
+        NAMED.with(|named| assert!(named.borrow().handle.is_none()));
+    }
+    #[test]
+    fn resume_rebuilds_the_named_request_without_reusing_held_flags() {
+        let _guard = PowerGuard::default();
+        power(Mode::Indefinite, true).unwrap();
+        close_named();
+        power(Mode::Indefinite, false).unwrap();
+        NAMED.with(|named| {
+            let named = named.borrow();
+            assert!(named.handle.is_some() && named.system && !named.display);
+        });
     }
     #[test]
     fn power_source_reports_a_plausible_battery() {

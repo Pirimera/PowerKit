@@ -1,4 +1,5 @@
 //! Small versioned settings file; no runtime framework or network dependency.
+use crate::always_on::{EXTEND_MINUTES, MAX_INTERVAL_MINUTES, PRESET_MINUTES};
 use crate::always_top::{
     DEFAULT_FRAME_OPACITY, DEFAULT_FRAME_THICKNESS, clamp_frame_opacity, clamp_frame_thickness,
 };
@@ -91,14 +92,29 @@ impl Modules {
         ));
     }
 }
+pub const DEFAULT_ALWAYS_ON_WARN_MINUTES: u32 = 5;
+pub const MAX_ALWAYS_ON_WARN_MINUTES: u32 = 60;
+
+/// Keep the three mode choices unambiguous in both the tray and settings.
+pub fn valid_always_on_presets(presets: [u32; 3]) -> bool {
+    presets.iter().enumerate().all(|(i, minutes)| {
+        (1..=MAX_INTERVAL_MINUTES).contains(minutes) && !presets[..i].contains(minutes)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub display: bool,
     /// Custom AlwaysOn interval; a duration preference, never a running session.
     pub interval_minutes: u32,
+    /// Durations for the three timed shortcuts, in display order.
+    pub always_on_presets: [u32; 3],
     pub always_on_hotkey: Hotkey,
     /// Notify shortly before a timed AlwaysOn session ends.
     pub always_on_warn: bool,
+    pub always_on_warn_minutes: u32,
+    /// Amount added by a notification click or the tray command.
+    pub always_on_extend_minutes: u32,
     pub always_on_battery: crate::always_on::BatteryPolicy,
     pub sound: bool,
     pub startup: bool,
@@ -143,8 +159,11 @@ impl Default for Preferences {
         Self {
             display: false,
             interval_minutes: crate::always_on::DEFAULT_INTERVAL_MINUTES,
+            always_on_presets: PRESET_MINUTES,
             always_on_hotkey: Hotkey::always_on_default(),
             always_on_warn: true,
+            always_on_warn_minutes: DEFAULT_ALWAYS_ON_WARN_MINUTES,
+            always_on_extend_minutes: EXTEND_MINUTES,
             always_on_battery: crate::always_on::BatteryPolicy::default(),
             sound: true,
             startup: false,
@@ -241,13 +260,34 @@ fn parse_bounded(value: &str, clamp: fn(i32) -> i32) -> io::Result<i32> {
     }
     Ok(next)
 }
+fn parse_minutes(value: &str, maximum: u32) -> io::Result<u32> {
+    value
+        .parse()
+        .ok()
+        .filter(|minutes| (1..=maximum).contains(minutes))
+        .ok_or_else(invalid)
+}
+fn parse_presets(value: &str) -> io::Result<[u32; 3]> {
+    let mut parts = value.split(',');
+    let mut presets = [0; 3];
+    for minutes in &mut presets {
+        *minutes = parse_minutes(parts.next().ok_or_else(invalid)?, MAX_INTERVAL_MINUTES)?;
+    }
+    if parts.next().is_some() || !valid_always_on_presets(presets) {
+        return Err(invalid());
+    }
+    Ok(presets)
+}
 /// Settings that only the parser itself recognises; any other key is a newer build's.
 fn is_known_key(key: &str) -> bool {
     const KNOWN: &[&str] = &[
         "display",
         "always_on_interval",
+        "always_on_presets",
         "always_on_hotkey",
         "always_on_warn",
+        "always_on_warn_minutes",
+        "always_on_extend_minutes",
         "always_on_ac_only",
         "always_on_battery_floor",
         "sound",
@@ -321,8 +361,11 @@ fn parse(text: &str) -> io::Result<Loaded> {
     let mut prefs = Preferences::default();
     let mut display = None;
     let mut interval = None;
+    let mut always_on_presets = None;
     let mut always_on_hotkey = None;
     let mut always_on_warn = None;
+    let mut always_on_warn_minutes = None;
+    let mut always_on_extend_minutes = None;
     let mut ac_only = None;
     let mut battery_floor = None;
     let mut sound = None;
@@ -393,17 +436,23 @@ fn parse(text: &str) -> io::Result<Loaded> {
             match key {
                 "display" if display.is_none() => display = Some(parse_flag(value)?),
                 "always_on_interval" if interval.is_none() => {
-                    let minutes = value.parse::<i64>().map_err(|_| invalid())?;
-                    if i64::from(crate::always_on::clamp_interval(minutes)) != minutes {
-                        return Err(invalid());
-                    }
-                    interval = Some(minutes as u32);
+                    interval = Some(parse_minutes(value, MAX_INTERVAL_MINUTES)?);
+                }
+                "always_on_presets" if always_on_presets.is_none() => {
+                    always_on_presets = Some(parse_presets(value)?);
                 }
                 "always_on_hotkey" if always_on_hotkey.is_none() => {
                     always_on_hotkey = Some(parse_hotkey(value)?)
                 }
                 "always_on_warn" if always_on_warn.is_none() => {
                     always_on_warn = Some(parse_flag(value)?)
+                }
+                "always_on_warn_minutes" if always_on_warn_minutes.is_none() => {
+                    always_on_warn_minutes =
+                        Some(parse_minutes(value, MAX_ALWAYS_ON_WARN_MINUTES)?);
+                }
+                "always_on_extend_minutes" if always_on_extend_minutes.is_none() => {
+                    always_on_extend_minutes = Some(parse_minutes(value, MAX_INTERVAL_MINUTES)?);
                 }
                 "always_on_ac_only" if ac_only.is_none() => ac_only = Some(parse_flag(value)?),
                 "always_on_battery_floor" if battery_floor.is_none() => {
@@ -640,11 +689,20 @@ fn parse(text: &str) -> io::Result<Loaded> {
     if let Some(interval) = interval {
         prefs.interval_minutes = interval;
     }
+    if let Some(presets) = always_on_presets {
+        prefs.always_on_presets = presets;
+    }
     if let Some(hotkey) = always_on_hotkey {
         prefs.always_on_hotkey = hotkey;
     }
     if let Some(warn) = always_on_warn {
         prefs.always_on_warn = warn;
+    }
+    if let Some(minutes) = always_on_warn_minutes {
+        prefs.always_on_warn_minutes = minutes;
+    }
+    if let Some(minutes) = always_on_extend_minutes {
+        prefs.always_on_extend_minutes = minutes;
     }
     if let Some(ac_only) = ac_only {
         prefs.always_on_battery.ac_only = ac_only;
@@ -854,10 +912,15 @@ pub fn encode(prefs: &Preferences) -> String {
         modules.push('\n');
     }
     let mut text = String::new();
+    let [first, second, third] = prefs.always_on_presets;
+    let durations = format!(
+        "always_on_presets={first},{second},{third}\nalways_on_warn_minutes={}\nalways_on_extend_minutes={}\n",
+        prefs.always_on_warn_minutes, prefs.always_on_extend_minutes
+    );
     // Writing to a String cannot fail.
     let _ = write!(
         text,
-        "version=1\ndisplay={}\nalways_on_interval={}\nalways_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\n{resize}{power_store}{rename}{mouse}{modules}",
+        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\n{resize}{power_store}{rename}{mouse}{modules}",
         prefs.display,
         prefs.interval_minutes,
         prefs.always_on_hotkey.mods_mask(),
@@ -902,6 +965,48 @@ mod tests {
             return Err(invalid());
         }
         Ok(loaded.prefs)
+    }
+    #[test]
+    fn always_on_durations_keep_old_defaults_and_validate_the_whole_preset_list() {
+        let old = strict("version=1\nalways_on_interval=45").unwrap();
+        assert_eq!(old.interval_minutes, 45);
+        assert_eq!(old.always_on_presets, [30, 60, 120]);
+        assert_eq!(old.always_on_warn_minutes, 5);
+        assert_eq!(old.always_on_extend_minutes, 30);
+        let prefs = Preferences {
+            always_on_presets: [5999, 1, 90],
+            always_on_warn_minutes: 60,
+            always_on_extend_minutes: 5999,
+            ..old
+        };
+        assert_eq!(strict(&encode(&prefs)).unwrap(), prefs);
+        for invalid in [
+            "always_on_presets=30,60",
+            "always_on_presets=30,60,90,120",
+            "always_on_presets=30,60,30",
+            "always_on_presets=0,1,2",
+            "always_on_presets=1,2,6000",
+            "always_on_presets=1,2,three",
+            "always_on_warn_minutes=0",
+            "always_on_warn_minutes=61",
+            "always_on_extend_minutes=0",
+            "always_on_extend_minutes=6000",
+        ] {
+            let loaded = parse(&format!("version=1\n{invalid}\ndisplay=true")).unwrap();
+            assert_eq!(loaded.dropped, 1, "{invalid}");
+            assert_eq!(
+                loaded.prefs,
+                Preferences {
+                    display: true,
+                    ..Preferences::default()
+                }
+            );
+        }
+        let loaded = parse("version=1\nalways_on_presets=1,2,3\nalways_on_presets=4,5,6\nalways_on_warn_minutes=4\nalways_on_warn_minutes=5\nalways_on_extend_minutes=6\nalways_on_extend_minutes=7").unwrap();
+        assert_eq!(loaded.dropped, 3);
+        assert_eq!(loaded.prefs.always_on_presets, [1, 2, 3]);
+        assert_eq!(loaded.prefs.always_on_warn_minutes, 4);
+        assert_eq!(loaded.prefs.always_on_extend_minutes, 6);
     }
     #[test]
     fn a_bad_line_is_skipped_without_resetting_the_others() {

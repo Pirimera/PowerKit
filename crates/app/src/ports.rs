@@ -11,7 +11,7 @@ use crate::controller::power_mouse::RequestError;
 use crate::controller::power_store::{
     CatalogError, InstalledList, ManagerProbe, ManagerStatus, Prepared,
 };
-use powerkit_core::always_on::{Mode, PowerSource};
+use powerkit_core::always_on::{LocalExpiry, Mode, PowerSource};
 use powerkit_core::hotkey::Hotkey;
 use powerkit_core::image_resizer::{PlannedWrite, ResizeSettings, SourceImage};
 use powerkit_core::media_renamer::{Kind, exif::ExifTag, history::Fingerprint, plan::Probe};
@@ -34,6 +34,15 @@ pub trait Clock {
     /// the machine sleeps.
     fn uptime_ms(&self) -> u64;
     fn now_utc(&self) -> UtcTicks;
+    /// Calendar fields of an expiry in the currently active time zone.
+    fn local_expiry(&self, _target: UtcTicks) -> Option<LocalExpiry> {
+        None
+    }
+    /// First future occurrence, both at launch and after a time-zone change.
+    /// Only an undated time may roll over to the next day.
+    fn expiry_utc(&self, _local: LocalExpiry) -> Option<UtcTicks> {
+        None
+    }
 }
 
 /// Holds the request that keeps the system, and optionally the display, awake.
@@ -66,7 +75,7 @@ pub trait Processes {
 /// The one wake-up a controller keeps scheduled on the main thread.
 pub trait WakeTimer {
     /// Wakes the controller after `delay_ms`, replacing any earlier wake-up;
-    /// `None` cancels it.
+    /// `None` cancels it. A rejected replacement leaves the previous wake-up in place.
     fn wake_after(&mut self, delay_ms: Option<u64>) -> io::Result<()>;
 }
 

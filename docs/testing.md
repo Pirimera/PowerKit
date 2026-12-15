@@ -35,11 +35,25 @@ window. They are not a substitute for real sleep or installed-package testing.
   With "Only when plugged in", unplugging must stop AlwaysOn and starting on
   battery must be refused; with a battery floor, AlwaysOn must stop below it.
 - Bind AlwaysOn to an app, close the app, and confirm the session ends within
-  a few seconds. Start a short custom interval with the end notice on and click
-  the notification: the deadline moves by 30 minutes. Press Win+Ctrl+Shift+A to
-  toggle. While a session runs, an elevated `powercfg /requests` lists
-  "PowerKit AlwaysOn". Run `powerkit --always-on 5` with and without a running
-  instance.
+  a few seconds. Check the stop reason, power source and remaining time.
+- Start a six-minute session with the default five-minute warning. Click the
+  warning and check for a 30-minute extension. Change both settings and repeat.
+  A warning for an earlier session must have no effect. Check +15, +30, +60
+  and a different configured amount with the tray visible and hidden.
+- Change the three presets and confirm the page and tray agree. Editing a
+  preset leaves the running deadline alone. Reject duplicates. Check the
+  active card in each language for expiry, process and command-line modes.
+- Run `powerkit --always-on 90` with and without a running instance. Press
+  Win+Ctrl+Shift+A twice and verify a fresh 90 minutes. Try a local time and
+  an explicit future date with `--always-on-until`, then `--always-on-parent`
+  from a disposable shell. Close that shell and check the session ends.
+  Disable the module on Home. Both launch paths should reject starts and
+  still accept `--always-on off`.
+- Check `powercfg /requests` from an elevated terminal for "PowerKit AlwaysOn".
+  With the display option on, lock the PC and check that the display can
+  sleep. Unlock before and after expiry. Also start while locked. After
+  resume confirm both request types match the surviving session. On battery
+  test the floor during indefinite use and unplug during sleep with AC only.
 
 ### Window, settings and tray
 

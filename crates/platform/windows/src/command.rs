@@ -5,9 +5,9 @@
 //! and worker threads post them); [`MenuId`] is the only adapter between the two.
 pub const OFF: usize = 10;
 pub const FOREVER: usize = 11;
-pub const HALF_HOUR: usize = 12;
-pub const HOUR: usize = 13;
-pub const TWO_HOURS: usize = 14;
+pub const PRESET_ONE: usize = 12;
+pub const PRESET_TWO: usize = 13;
+pub const PRESET_THREE: usize = 14;
 pub const DISPLAY: usize = 15;
 pub const EXIT: usize = 16;
 pub const OPEN: usize = 17;
@@ -111,9 +111,9 @@ impl MenuId for Command {
         match self {
             Self::AlwaysOnOff => OFF,
             Self::AlwaysOnForever => FOREVER,
-            Self::AlwaysOnHalfHour => HALF_HOUR,
-            Self::AlwaysOnHour => HOUR,
-            Self::AlwaysOnTwoHours => TWO_HOURS,
+            Self::AlwaysOnPresetOne => PRESET_ONE,
+            Self::AlwaysOnPresetTwo => PRESET_TWO,
+            Self::AlwaysOnPresetThree => PRESET_THREE,
             Self::AlwaysOnInterval => CUSTOM,
             Self::AlwaysOnExpiry => EXPIRY,
             Self::AlwaysOnBindProcess => BIND,
@@ -210,9 +210,9 @@ impl MenuId for Command {
         Some(match id {
             OFF => Self::AlwaysOnOff,
             FOREVER => Self::AlwaysOnForever,
-            HALF_HOUR => Self::AlwaysOnHalfHour,
-            HOUR => Self::AlwaysOnHour,
-            TWO_HOURS => Self::AlwaysOnTwoHours,
+            PRESET_ONE => Self::AlwaysOnPresetOne,
+            PRESET_TWO => Self::AlwaysOnPresetTwo,
+            PRESET_THREE => Self::AlwaysOnPresetThree,
             CUSTOM => Self::AlwaysOnInterval,
             EXPIRY => Self::AlwaysOnExpiry,
             BIND => Self::AlwaysOnBindProcess,
@@ -316,7 +316,7 @@ mod tests {
     fn the_always_on_choices_keep_their_menu_ids() {
         assert_eq!(
             MODE_ORDER.map(Command::id),
-            [OFF, HALF_HOUR, HOUR, TWO_HOURS, CUSTOM, FOREVER]
+            [OFF, PRESET_ONE, PRESET_TWO, PRESET_THREE, CUSTOM, FOREVER]
         );
     }
 

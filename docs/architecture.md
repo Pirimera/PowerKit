@@ -111,6 +111,7 @@ What a second platform or UI kit meets first:
 | crates/platform/windows/src/intents.rs | Queue that carries `Intent` values from the settings shell to the app window on the UI thread |
 | crates/ui/reactor/src/window/ | WinUI 3 settings shell (windows-reactor): renders `powerkit_app::view::Snapshot` and sends intents through `powerkit_app::ui::Host` |
 | crates/ui/reactor/src/window/pages.rs | Per-tool settings pages composed from shared surfaces |
+| crates/ui/reactor/src/window/always_on.rs | AlwaysOn live status, mode cards, quick actions and duration editors |
 | crates/ui/reactor/src/window/store_page.rs | Power Store workspace with a fixed status line, adaptive filters, installed table and confirmation dialog |
 | crates/ui/reactor/src/window/store_catalogue.rs | Expandable catalogue overlay with separate results, selection and an in-place inspector |
 | crates/ui/reactor/src/window/view_helpers.rs | Fluent helpers shared by the Power Store and MediaRenamer pages: icon labels, button rows, sized icons and the virtualized item width filler |
@@ -214,7 +215,8 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   Failures raised below the UI that the user sees travel as a typed `Fault` in
   `io::Error` (`crates/app/src/fault.rs`) and are worded in the current
   language only when shown; OS errors keep the system's text. Persist AlwaysOn display sleep, the
-  custom interval length, toggle hotkey, end notice and battery policy (not a
+  custom interval length, three presets, toggle hotkey, end notice, warning
+  lead, extension length and battery policy (not a
   running session, an expiry target, a bound process or the last mode), AlwaysTop
   sound, activation/opacity hotkeys and frame color/opacity/thickness, and
   ScreenRuler activation, default mode, capture, edge detection, units and line
@@ -339,32 +341,42 @@ for the tray, hotkeys and PowerMouse. Prefer WinUI 3 for settings, dialogs and
 on-screen toolbars; keep tray, hotkeys, measurement overlays and the AlwaysTop
 frame on Win32/Direct2D.
 
-AlwaysOn follows the PowerToys Awake modes except persistence: off, indefinite,
-interval (30/60/120-minute presets plus a custom 1 minute to 99 h 59 min
-interval) and expiry (keep awake until a local date and time). `Session` records
-how a deadline was chosen so the tray and settings select the matching choice;
-`Mode` alone drives `SetThreadExecutionState`. Deadlines are `GetTickCount64`
-projections. An expiry also keeps its UTC FILETIME target, so `WM_TIMECHANGE`
-and resume re-project it to follow the wall clock; intervals are never extended.
-Without a date, an expiry time that already passed today means tomorrow; an
-explicit past date is rejected. Editing the custom interval while it runs
-restarts the countdown. Unlike Awake, PowerKit never resumes a session at
-launch, and the tray only reports a running expiry rather than starting one.
+AlwaysOn starts off. The app controller owns the session, its last restartable
+choice, the local expiry and the watched process. `IntervalOrigin` distinguishes
+the three configurable presets (initially 30, 60 and 120 minutes), the saved
+custom interval and an exact CLI duration. The shortcut remembers the chosen
+minutes for presets and CLI requests. A custom interval follows the saved
+value and editing it while it runs restarts it. The page and tray use one
+`AlwaysOnView`. Menu IDs refer to preset positions, so edits keep their IDs.
 
-The `powerkit-app` AlwaysOn controller owns the running session; `awake.rs`
-keeps it on the UI thread and supplies its Windows ports. One timer fires when the
-displayed minute changes or the deadline passes (every 5 s for a bound
-process), instead of a 1 Hz tick. A process-bound session keeps an
-`OpenProcess(SYNCHRONIZE)` handle so a reused pid cannot extend it; PowerKit
-refuses to bind to itself. Battery policy (AC only, optional floor) blocks a
-start and stops a running session on `PBT_APMPOWERSTATUSCHANGE` or a timer
-tick; unknown AC status counts as AC. The end notice fires once per deadline
-at 5 minutes and is suppressed when a session starts with less left; clicking
-it extends by 30 minutes. A named `PowerCreateRequest` mirrors the
-execution-state flags only so `powercfg /requests` shows a reason; failure to
-create it is not an error. `--always-on` and `--always-on-pid` are parsed in the
-domain module; a second instance forwards them, like every other launch
-request, as a `powerkit_app::instance::Request` in one tagged `WM_COPYDATA`.
+An interval uses uptime including sleep. An expiry also keeps a UTC instant
+and local calendar fields. Resume and clock changes reproject the deadline,
+preserving the chosen local time across a time-zone change. A time without a
+date can roll to the next local calendar day. Conversions round-trip both
+offsets, rejecting skipped minutes and choosing the first future occurrence
+of a repeated minute. A past explicit date and time is invalid.
+
+`awake.rs` supplies the Windows ports on the owning UI thread. The controller
+commits a session after power and timer setup succeed. A display-only change
+leaves the timer alone. A process handle stays live across failed changes.
+One timer follows minute boundaries and deadlines, checks a bound process
+every five seconds, or checks an indefinite session on battery every minute
+when a floor is set. Resume rechecks the deadline, process and power policy.
+Unknown AC status counts as AC. WTS lock and disconnect suspend the display
+request only. Startup and resume query the current lock state. The named
+request visible in `powercfg /requests` is rebuilt on resume and released on
+stop. `PowerGuard` backs up the shell's shared cleanup path.
+
+Warnings carry a deadline generation. Starting, stopping or extending a
+session invalidates its earlier warning. The lead defaults to five minutes
+and the notification and tray extension to 30 minutes. A session starting
+inside the warning window suppresses that warning.
+
+Both direct and forwarded starts check the Home switch. The caller resolves
+`--always-on-parent` to its own parent PID and dates a time-only
+`--always-on-until` before forwarding. An accepted `WM_COPYDATA` acknowledges
+queueing. The owner checks the switch again on dispatch and evaluates the
+power policy and process there. An `off` request remains valid while disabled.
 
 AlwaysTop follows the PowerToys Always On Top pin/border contract for any
 number of windows: `SetProp` plus `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE |

@@ -35,7 +35,7 @@ fn id(command: Option<TrayCommand>) -> usize {
         return 0;
     };
     match command {
-        TrayCommand::AlwaysOn(choice) => Command::for_choice(choice).id(),
+        TrayCommand::AlwaysOn(command) => command.id(),
         TrayCommand::BindProcess => Command::AlwaysOnBindProcess.id(),
         TrayCommand::Extend => Command::AlwaysOnExtend.id(),
         TrayCommand::ToggleDisplay => Command::ToggleDisplay.id(),
@@ -217,31 +217,32 @@ pub fn track(hwnd: HWND, entries: &[Entry]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use powerkit_core::always_on::Choice;
 
     #[test]
     fn every_tray_command_has_an_id_the_app_window_dispatches() {
-        let [half, hour, two] = powerkit_core::always_on::PRESET_MINUTES;
         let commands = [
-            (TrayCommand::AlwaysOn(Choice::Off), Command::AlwaysOnOff),
             (
-                TrayCommand::AlwaysOn(Choice::Preset(half)),
-                Command::AlwaysOnHalfHour,
+                TrayCommand::AlwaysOn(Command::AlwaysOnOff),
+                Command::AlwaysOnOff,
             ),
             (
-                TrayCommand::AlwaysOn(Choice::Preset(hour)),
-                Command::AlwaysOnHour,
+                TrayCommand::AlwaysOn(Command::AlwaysOnPresetOne),
+                Command::AlwaysOnPresetOne,
             ),
             (
-                TrayCommand::AlwaysOn(Choice::Preset(two)),
-                Command::AlwaysOnTwoHours,
+                TrayCommand::AlwaysOn(Command::AlwaysOnPresetTwo),
+                Command::AlwaysOnPresetTwo,
             ),
             (
-                TrayCommand::AlwaysOn(Choice::CustomInterval),
+                TrayCommand::AlwaysOn(Command::AlwaysOnPresetThree),
+                Command::AlwaysOnPresetThree,
+            ),
+            (
+                TrayCommand::AlwaysOn(Command::AlwaysOnInterval),
                 Command::AlwaysOnInterval,
             ),
             (
-                TrayCommand::AlwaysOn(Choice::Indefinite),
+                TrayCommand::AlwaysOn(Command::AlwaysOnForever),
                 Command::AlwaysOnForever,
             ),
             (TrayCommand::BindProcess, Command::AlwaysOnBindProcess),

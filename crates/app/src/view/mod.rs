@@ -8,8 +8,9 @@
 pub mod tray;
 
 use crate::command::{Command, MODE_ORDER};
+use crate::controller::always_on::StopReason;
 use crate::intent::MouseSlot;
-use powerkit_core::always_on::Session;
+use powerkit_core::always_on::{Choice, EXTEND_MINUTES, PRESET_MINUTES, PowerSource, Session};
 use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::locale::UiLanguage;
 use powerkit_core::primitives::Rgb;
@@ -117,6 +118,7 @@ pub fn tray_page(tool: TrayTool) -> Page {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub status: String,
+    pub always_on: AlwaysOnView,
     pub mode: Option<usize>,
     pub display: bool,
     pub interval_minutes: u32,
@@ -126,8 +128,6 @@ pub struct Snapshot {
     pub always_on_warn: bool,
     pub ac_only: bool,
     pub battery_floor: u8,
-    /// Process name while a process-bound session runs.
-    pub bound_app: Option<String>,
     pub top_status: String,
     pub sound: bool,
     pub capturing: Option<CaptureTarget>,
@@ -201,11 +201,68 @@ pub enum CaptureTarget {
     MouseCustom(MouseSlot),
     MouseAddFKey,
 }
-/// Index of the AlwaysOn session in `MODE_ORDER`; `None` for an expiry, which
-/// has its own card rather than a radio choice.
-pub fn mode_index(session: Session) -> Option<usize> {
-    let command = Command::for_session(session);
-    MODE_ORDER.iter().position(|item| *item == command)
+/// A single reading for the AlwaysOn page, tray menu and tooltip. Times
+/// are computed by the platform in the user's current time zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlwaysOnView {
+    pub session: Session,
+    pub remaining_minutes: u64,
+    pub end_time: Option<String>,
+    pub bound_app: Option<String>,
+    pub source: PowerSource,
+    pub stop_reason: Option<StopReason>,
+    pub locked: bool,
+    pub display_active: bool,
+    pub presets: [u32; 3],
+    pub warn_minutes: u32,
+    pub extend_minutes: u32,
+    pub notifications_available: bool,
+}
+impl Default for AlwaysOnView {
+    fn default() -> Self {
+        Self {
+            session: Session::Off,
+            remaining_minutes: 0,
+            end_time: None,
+            bound_app: None,
+            source: PowerSource {
+                on_ac: true,
+                battery: None,
+            },
+            stop_reason: None,
+            locked: false,
+            display_active: false,
+            presets: PRESET_MINUTES,
+            warn_minutes: powerkit_core::settings::DEFAULT_ALWAYS_ON_WARN_MINUTES,
+            extend_minutes: EXTEND_MINUTES,
+            notifications_available: false,
+        }
+    }
+}
+impl AlwaysOnView {
+    /// A CLI duration or a preset that was subsequently edited has no
+    /// matching radio button. The session card still shows the exact choice.
+    pub fn mode_index(&self) -> Option<usize> {
+        MODE_ORDER
+            .iter()
+            .position(|cmd| cmd.always_on_choice(self.presets) == Some(Choice::of(self.session)))
+    }
+    pub fn status(&self, t: &powerkit_core::locale::Strings) -> String {
+        use powerkit_core::locale::StatusDetail;
+        let detail = match self.session {
+            Session::Interval { .. } => StatusDetail::Remaining(self.remaining_minutes),
+            Session::Expiry { .. } => self
+                .end_time
+                .as_deref()
+                .map_or(StatusDetail::None, StatusDetail::Until),
+            Session::Process { .. } => self
+                .bound_app
+                .as_deref()
+                .map_or(StatusDetail::None, StatusDetail::App),
+            Session::Off | Session::Indefinite => StatusDetail::None,
+        };
+        t.always_on_status(self.session.active(), detail)
+    }
 }
 
 #[cfg(test)]
@@ -238,10 +295,35 @@ mod tests {
 
     #[test]
     fn mode_index_follows_the_running_session() {
-        use Session;
+        use powerkit_core::always_on::IntervalOrigin;
+        let mode_index = |session| {
+            AlwaysOnView {
+                session,
+                ..Default::default()
+            }
+            .mode_index()
+        };
+        let mut view = AlwaysOnView {
+            session: Session::interval(0, 45, IntervalOrigin::Preset),
+            presets: [15, 45, 75],
+            ..Default::default()
+        };
+        assert_eq!(view.mode_index(), Some(2));
+        view.presets[1] = 35;
+        assert_eq!(view.mode_index(), None);
+        assert_eq!(
+            mode_index(Session::interval(0, 60, IntervalOrigin::CommandLine)),
+            None
+        );
         assert_eq!(mode_index(Session::Off), Some(0));
-        assert_eq!(mode_index(Session::interval(0, 60, false)), Some(2));
-        assert_eq!(mode_index(Session::interval(0, 60, true)), Some(4));
+        assert_eq!(
+            mode_index(Session::interval(0, 60, IntervalOrigin::Preset)),
+            Some(2)
+        );
+        assert_eq!(
+            mode_index(Session::interval(0, 60, IntervalOrigin::Custom)),
+            Some(4)
+        );
         assert_eq!(mode_index(Session::Indefinite), Some(5));
         assert_eq!(
             mode_index(Session::Expiry {

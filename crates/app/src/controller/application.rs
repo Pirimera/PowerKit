@@ -16,10 +16,11 @@ use crate::command::Command;
 use crate::controller::hotkeys::{self, Problem, Rejected, Slot};
 use crate::controller::media_renamer::{self, Action as RenameAction};
 use crate::controller::power_store::{self, Action as StoreAction, Notice};
-use crate::controller::settings::Edit;
+use crate::controller::settings::{Edit, Tool};
+use crate::fault::Fault;
 use crate::intent::{ExpiryPick, Intent, MouseAction, MouseSlot};
-use crate::view::{CaptureTarget, Page, Snapshot, mode_index};
-use powerkit_core::always_on::{Choice, Session};
+use crate::view::{AlwaysOnView, CaptureTarget, Page, Snapshot};
+use powerkit_core::always_on::{Choice, IntervalOrigin, Request, Session};
 use powerkit_core::always_top::{OPACITY_STEP, Pin};
 use powerkit_core::hotkey::Hotkey;
 use powerkit_core::image_resizer::ResizeSettings;
@@ -111,7 +112,7 @@ pub enum ToolRequest {
     OpenResize,
     /// Keep the display on, or stop doing so, and store the choice.
     ToggleDisplay,
-    ExtendAlwaysOn,
+    ExtendAlwaysOn(u32),
     /// Keep awake while the last eligible window's process runs.
     BindLastWindow,
     StartAlwaysOn(Choice),
@@ -215,8 +216,7 @@ pub struct Readings<'a> {
     /// The tray caption, also the status line of the Home page.
     pub status: String,
     pub ui_language: UiLanguage,
-    pub session: Session,
-    pub bound_app: Option<String>,
+    pub always_on: AlwaysOnView,
     pub pin: &'a Pin,
     pub ruler_active: bool,
     /// The registered form of a shortcut, as the platform words it.
@@ -299,8 +299,20 @@ impl App {
     /// custom interval starts over with the new length, counted from now.
     /// Every other session, a preset interval among them, is left alone.
     pub fn interval_restart(&self, running: &Session, uptime_ms: u64) -> Option<Session> {
-        matches!(running, Session::Interval { custom: true, .. })
-            .then(|| Session::interval(uptime_ms, self.prefs.interval_minutes, true))
+        matches!(
+            running,
+            Session::Interval {
+                origin: IntervalOrigin::Custom,
+                ..
+            }
+        )
+        .then(|| {
+            Session::interval(
+                uptime_ms,
+                self.prefs.interval_minutes,
+                IntervalOrigin::Custom,
+            )
+        })
     }
 
     /// Carries out what a successful [`Step::Save`] asked for.
@@ -340,6 +352,16 @@ impl App {
 
     // ---- every request ---------------------------------------------------
 
+    /// Check both before acknowledging a handoff and when it is dispatched.
+    /// Stopping an outstanding power request must always remain possible.
+    pub fn check_always_on(&self, request: Request) -> Result<(), Fault> {
+        if request == Request::Off || Tool::AlwaysOn.enabled(&self.prefs) {
+            Ok(())
+        } else {
+            Err(Fault::AlwaysOnDisabled)
+        }
+    }
+
     /// What a request from the UI, the tray or a shortcut means. A request
     /// for a tool that is switched off means nothing.
     pub fn intent(&mut self, intent: Intent) -> Reply {
@@ -364,6 +386,18 @@ impl App {
             Intent::FrameColor(color) => Step::Commit(Edit::FrameColor(color)).into(),
             Intent::RulerColor(color) => Step::Commit(Edit::RulerColor(color)).into(),
             Intent::Interval(minutes) => Step::Tool(ToolRequest::SetInterval(minutes)).into(),
+            Intent::AlwaysOnPreset(index, minutes) => {
+                Step::CommitDraft(Edit::AlwaysOnPreset(index, minutes)).into()
+            }
+            Intent::AlwaysOnWarnMinutes(minutes) => {
+                Step::CommitDraft(Edit::AlwaysOnWarnMinutes(minutes)).into()
+            }
+            Intent::AlwaysOnExtendMinutes(minutes) => {
+                Step::CommitDraft(Edit::AlwaysOnExtendMinutes(minutes)).into()
+            }
+            Intent::AlwaysOnExtend(minutes) => {
+                Step::Tool(ToolRequest::ExtendAlwaysOn(minutes)).into()
+            }
             Intent::Expiry(pick) => Step::Tool(ToolRequest::StartExpiry(pick)).into(),
             Intent::ResizeFilename(text) => match ResizeSettings::parse_filename(&text) {
                 Some(filename) => Step::CommitDraft(Edit::ResizeFilename(filename)).into(),
@@ -400,7 +434,9 @@ impl App {
             Command::ToggleMeasure => tool(ToolRequest::ToggleRuler),
             Command::ResizeOpen => tool(ToolRequest::OpenResize),
             Command::ToggleDisplay => tool(ToolRequest::ToggleDisplay),
-            Command::AlwaysOnExtend => tool(ToolRequest::ExtendAlwaysOn),
+            Command::AlwaysOnExtend => tool(ToolRequest::ExtendAlwaysOn(
+                self.prefs.always_on_extend_minutes,
+            )),
             Command::AlwaysOnBindProcess => tool(ToolRequest::BindLastWindow),
             Command::ToggleFrameAccent => tool(ToolRequest::ToggleFrameAccent),
             Command::PowerMouseRing => tool(ToolRequest::ToggleRing),
@@ -443,7 +479,7 @@ impl App {
                 self.power_store.cancel_running();
                 changed
             }
-            command => match command.always_on_choice() {
+            command => match command.always_on_choice(self.prefs.always_on_presets) {
                 Some(choice) => tool(ToolRequest::StartAlwaysOn(choice)),
                 None => Step::Done.into(),
             },
@@ -938,7 +974,8 @@ impl App {
 
         Snapshot {
             status: readings.status,
-            mode: mode_index(readings.session),
+            mode: readings.always_on.mode_index(),
+            always_on: readings.always_on,
             display: prefs.display,
             interval_minutes: prefs.interval_minutes,
             hotkey_notes: self.hotkey_notes(&readings.hotkey_problems, t),
@@ -946,7 +983,6 @@ impl App {
             always_on_warn: prefs.always_on_warn,
             ac_only: prefs.always_on_battery.ac_only,
             battery_floor: prefs.always_on_battery.floor,
-            bound_app: readings.bound_app,
             top_status,
             sound: prefs.sound,
             capturing: self.capturing.map(|capturing| match capturing {
@@ -1081,6 +1117,21 @@ mod tests {
     }
 
     #[test]
+    fn disabled_always_on_rejects_starts_but_can_release_an_existing_request() {
+        let mut app = bench().app;
+        assert!(app.check_always_on(Request::Indefinite).is_ok());
+        app.prefs.modules.always_on = false;
+        for request in [
+            Request::Indefinite,
+            Request::Minutes(15),
+            Request::Process(12),
+        ] {
+            assert_eq!(app.check_always_on(request), Err(Fault::AlwaysOnDisabled));
+        }
+        assert!(app.check_always_on(Request::Off).is_ok());
+    }
+
+    #[test]
     fn a_shortcut_acts_on_the_window_in_front_and_only_while_its_tool_is_on() {
         let mut app = bench().app;
         let press = |app: &mut App, slot| app.intent(Intent::Shortcut(slot)).step;
@@ -1120,12 +1171,12 @@ mod tests {
     fn only_a_running_custom_interval_starts_over_with_the_new_length() {
         let mut app = bench().app;
         app.prefs.interval_minutes = 45;
-        let custom = Session::interval(1_000, 20, true);
+        let custom = Session::interval(1_000, 20, IntervalOrigin::Custom);
         assert_eq!(
             app.interval_restart(&custom, 9_000),
-            Some(Session::interval(9_000, 45, true))
+            Some(Session::interval(9_000, 45, IntervalOrigin::Custom))
         );
-        let preset = Session::interval(1_000, 30, false);
+        let preset = Session::interval(1_000, 30, IntervalOrigin::Preset);
         assert_eq!(app.interval_restart(&preset, 9_000), None);
         assert_eq!(app.interval_restart(&Session::Off, 9_000), None);
         assert_eq!(app.interval_restart(&Session::Indefinite, 9_000), None);
@@ -1175,7 +1226,7 @@ mod tests {
             Step::Tool(ToolRequest::StepOpacity(-OPACITY_STEP))
         );
         assert_eq!(
-            step(&mut app, Command::AlwaysOnHour),
+            step(&mut app, Command::AlwaysOnPresetTwo),
             Step::Tool(ToolRequest::StartAlwaysOn(Choice::Preset(60)))
         );
         // The expiry radio needs its date and time; alone it starts nothing.
@@ -1665,8 +1716,7 @@ mod tests {
         let readings = |tray_available: bool, problems: Vec<(Slot, Problem)>| Readings {
             status: "status".into(),
             ui_language: t,
-            session: Session::Off,
-            bound_app: None,
+            always_on: AlwaysOnView::default(),
             pin: &pin,
             ruler_active: false,
             hotkey_label: &|slot| format!("{slot:?}"),

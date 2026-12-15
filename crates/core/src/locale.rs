@@ -1,4 +1,5 @@
 //! UI language resolution and string catalogs (Turkish, English, Arabic).
+mod awake;
 mod faults;
 mod media_renamer;
 mod power_mouse;
@@ -7,6 +8,7 @@ pub mod store_drawer;
 pub mod store_setup;
 
 use crate::settings::AppLanguage;
+pub use awake::AwakeStrings;
 pub use faults::FaultStrings;
 pub use media_renamer::RenameStrings;
 pub use power_mouse::MouseStrings;
@@ -114,12 +116,14 @@ pub struct Strings {
     pub hint_tray_hidden: &'static str,
     pub hint_no_tray: &'static str,
     pub always_on_title: &'static str,
+    pub awake: &'static AwakeStrings,
     pub always_on_lead: &'static str,
+    pub always_on_disabled: &'static str,
+    pub always_on_invalid: &'static str,
+    pub always_on_rollback: &'static str,
+    pub always_on_cli: &'static str,
     pub mode: &'static str,
     pub mode_off: &'static str,
-    pub mode_half: &'static str,
-    pub mode_hour: &'static str,
-    pub mode_two: &'static str,
     pub mode_forever: &'static str,
     pub mode_custom: &'static str,
     pub interval_title: &'static str,
@@ -151,7 +155,6 @@ pub struct Strings {
     pub battery_stopped: &'static str,
     pub battery_blocked: &'static str,
     pub err_power: &'static str,
-    pub err_display_rollback: &'static str,
     pub warn_settings_unreadable: &'static str,
     pub warn_settings_partial: &'static str,
     pub warn_startup: &'static str,
@@ -469,9 +472,7 @@ pub struct Strings {
     pub tray_pin: &'static str,
     pub tray_off_radio: &'static str,
     pub tray_forever: &'static str,
-    pub tray_half: &'static str,
-    pub tray_hour: &'static str,
-    pub tray_two: &'static str,
+    pub tray_preset: &'static str,
     pub tray_custom: &'static str,
     pub tray_extend: &'static str,
     pub tray_bind: &'static str,
@@ -546,6 +547,19 @@ impl Strings {
                 self.unit_hours, self.unit_minutes
             ),
         }
+    }
+    pub fn warn_message(&self, lead: u32, extension: u32) -> String {
+        self.warn_body
+            .replace("{lead}", &self.duration(u64::from(lead)))
+            .replace("{extension}", &self.duration(u64::from(extension)))
+    }
+    pub fn preset_label(&self, minutes: u32) -> String {
+        self.tray_preset
+            .replace("{duration}", &self.duration(u64::from(minutes)))
+    }
+    pub fn extend_label(&self, minutes: u32) -> String {
+        self.tray_extend
+            .replace("{duration}", &self.duration(u64::from(minutes)))
     }
     /// AlwaysTop session text for the tray and settings; `None` when nothing is pinned.
     pub fn always_top_status(&self, pin: &crate::always_top::Pin) -> Option<String> {
@@ -668,12 +682,14 @@ const TR: Strings = Strings {
     hint_tray_hidden: "Sistem tepsisi simgesi kapalı. Ayarları açmak için Başlat menüsünden PowerKit’i yeniden çalıştırın.",
     hint_no_tray: "Bildirim alanına erişilemiyor. Bu pencereyi kapatmak AlwaysOn'u durdurur ve uygulamadan çıkar.",
     always_on_title: "AlwaysOn",
-    always_on_lead: "Ekranı ve sistemi uyanık tutar. Zamanlayıcılar uykuya taşınmaz.",
+    awake: &awake::TR,
+    always_on_lead: "Bilgisayarı ve isterseniz ekranı açık tutar. Uykuda geçen süre de geri sayıma dahildir.",
+    always_on_disabled: "AlwaysOn devre dışı. Başlatmak için Ana Sayfa'da AlwaysOn'u etkinleştirin.",
+    always_on_invalid: "AlwaysOn komutu geçersiz. --always-on ile on, off veya dakika sayısı, --always-on-pid ile işlem kimliği, --always-on-until ile saat (HH:MM) veya tarih ve saat (YYYY-MM-DDTHH:MM) girin. Üst işlem için --always-on-parent kullanın.",
+    always_on_rollback: "Önceki güç isteği geri yüklenemedi. AlwaysOn durduruldu.",
+    always_on_cli: "Komut satırı",
     mode: "Oturum",
     mode_off: "AlwaysOn kapalı",
-    mode_half: "30 dakika",
-    mode_hour: "1 saat",
-    mode_two: "2 saat",
     mode_forever: "Süresiz",
     mode_custom: "Özel süre",
     interval_title: "Özel süre",
@@ -681,15 +697,15 @@ const TR: Strings = Strings {
     unit_hours: "sa",
     unit_minutes: "dk",
     expiry_title: "Belirli bir zamana kadar açık tut",
-    expiry_hint: "Tarih seçilmezse geçmiş bir saat yarına kurulur. Sistem saati değişirse bitiş zamanı korunur.",
+    expiry_hint: "Tarih seçmezseniz geçmiş bir saat yarına ayarlanır. Saat dilimi değişse de seçtiğiniz yerel bitiş saati korunur.",
     expiry_start: "Başlat",
     expiry_until: "bitiş",
-    expiry_past: "Bitiş zamanı geçmişte. Gelecekte bir tarih ve saat seçin.",
+    expiry_past: "Bitiş zamanı geçmişte veya bu saat diliminde geçersiz. Gelecekte geçerli bir yerel saat seçin.",
     display: "Ekranı da açık tut",
     hotkey_always_on: "Aç/kapat kısayolu",
     warn_toggle: "Bitmeden önce uyar",
-    warn_hint: "Süreli oturum bitmeden 5 dakika önce bildirim gösterir; tıklamak 30 dakika uzatır.",
-    warn_body: "AlwaysOn 5 dakika içinde kapanacak. 30 dakika uzatmak için tıklayın.",
+    warn_hint: "Uyarı süresinden uzun oturumlarda bildirim gösterir. Bildirime tıklayarak süreyi uzatabilirsiniz.",
+    warn_body: "AlwaysOn {lead} içinde kapanacak. {extension} uzatmak için tıklayın.",
     bind_title: "Uygulama çalıştıkça açık tut",
     bind_hint: "Son etkin pencerenin uygulamasına bağlanır; uygulama kapanınca AlwaysOn da kapanır.",
     bind_action: "Son uygulamaya bağla",
@@ -704,7 +720,6 @@ const TR: Strings = Strings {
     battery_stopped: "Güç koşulu karşılanmadığı için AlwaysOn durduruldu.",
     battery_blocked: "Güç koşulu karşılanmıyor; AlwaysOn başlatılmadı.",
     err_power: "Windows güç isteğini uygulayamadı",
-    err_display_rollback: "Güç isteği değişmedi; ayar geri alınamadı",
     warn_settings_unreadable: "Ayar okunamadı; varsayılan tercihlerle başlatıldı. Mevcut dosya korunmuştur. Bir tercihi değiştirerek yeniden kaydedebilirsiniz.",
     warn_settings_partial: "Bazı ayar satırları okunamadı; bunlar için varsayılanlar kullanılıyor. Mevcut dosya, bir tercihi değiştirene kadar korunur.",
     warn_startup: "Başlangıç kaydı uygulanamadı. Tercih dosyası korundu.",
@@ -1017,11 +1032,9 @@ const TR: Strings = Strings {
     tray_pin: "Pencereyi üstte tut",
     tray_off_radio: "Kapalı",
     tray_forever: "Süresiz açık tut",
-    tray_half: "30 dakika açık tut",
-    tray_hour: "1 saat açık tut",
-    tray_two: "2 saat açık tut",
+    tray_preset: "{duration} açık tut",
     tray_custom: "Özel süre açık tut",
-    tray_extend: "30 dakika uzat",
+    tray_extend: "{duration} uzat",
     tray_bind: "Uygulama çalıştıkça açık tut",
     tray_display: "Ekranı da açık tut",
     tray_resize: "Resimleri yeniden boyutlandır",
@@ -1109,12 +1122,14 @@ const EN: Strings = Strings {
     hint_tray_hidden: "Tray icon is off. Launch PowerKit again from Start to open settings.",
     hint_no_tray: "Tray is unavailable. Closing this window stops AlwaysOn and exits.",
     always_on_title: "AlwaysOn",
-    always_on_lead: "Keeps the display and system awake. Timers do not survive sleep.",
+    awake: &awake::EN,
+    always_on_lead: "Keeps your computer awake and optionally keeps the display on. Time asleep counts toward the timer.",
+    always_on_disabled: "AlwaysOn is disabled. Enable it on Home to start a session.",
+    always_on_invalid: "Invalid AlwaysOn command. Use --always-on with on, off or a number of minutes, --always-on-pid with a process ID, or --always-on-until with a time (HH:MM) or date and time (YYYY-MM-DDTHH:MM). Use --always-on-parent for the parent process.",
+    always_on_rollback: "The previous power request could not be restored. AlwaysOn has stopped.",
+    always_on_cli: "Command line",
     mode: "Session",
     mode_off: "AlwaysOn off",
-    mode_half: "30 minutes",
-    mode_hour: "1 hour",
-    mode_two: "2 hours",
     mode_forever: "Indefinite",
     mode_custom: "Custom interval",
     interval_title: "Custom interval",
@@ -1122,15 +1137,15 @@ const EN: Strings = Strings {
     unit_hours: "h",
     unit_minutes: "min",
     expiry_title: "Keep awake until",
-    expiry_hint: "Without a date, a time that already passed means tomorrow. The end time holds if the system clock changes.",
+    expiry_hint: "Without a date, a time that has passed means tomorrow. The selected local end time stays the same across time zones.",
     expiry_start: "Start",
     expiry_until: "until",
-    expiry_past: "The end time is in the past. Choose a future date and time.",
+    expiry_past: "The end time has passed or is invalid in this time zone. Choose a valid local time in the future.",
     display: "Keep the display on too",
     hotkey_always_on: "Toggle shortcut",
     warn_toggle: "Warn before ending",
-    warn_hint: "Shows a notification 5 minutes before a timed session ends; clicking it adds 30 minutes.",
-    warn_body: "AlwaysOn ends in 5 minutes. Click to extend by 30 minutes.",
+    warn_hint: "Shows a notification for sessions longer than the warning time. Click the notification to add time.",
+    warn_body: "AlwaysOn ends within {lead}. Click to add {extension}.",
     bind_title: "Keep on while an app runs",
     bind_hint: "Binds to the app of the last active window; AlwaysOn stops when that app exits.",
     bind_action: "Bind to last app",
@@ -1145,7 +1160,6 @@ const EN: Strings = Strings {
     battery_stopped: "AlwaysOn stopped because a power condition is no longer met.",
     battery_blocked: "A power condition is not met; AlwaysOn was not started.",
     err_power: "Windows could not apply the power request",
-    err_display_rollback: "The power request did not change; the setting could not be restored",
     warn_settings_unreadable: "Settings could not be read; PowerKit started with defaults. The existing file was kept. Change any preference to save again.",
     warn_settings_partial: "Some settings could not be read; PowerKit uses defaults for them. The existing file is kept until you change a preference.",
     warn_startup: "The startup entry could not be applied. The preferences file was kept.",
@@ -1458,11 +1472,9 @@ const EN: Strings = Strings {
     tray_pin: "Keep window on top",
     tray_off_radio: "Off",
     tray_forever: "Keep on indefinitely",
-    tray_half: "Keep on for 30 minutes",
-    tray_hour: "Keep on for 1 hour",
-    tray_two: "Keep on for 2 hours",
+    tray_preset: "Keep on for {duration}",
     tray_custom: "Keep on for the custom interval",
-    tray_extend: "Extend by 30 minutes",
+    tray_extend: "Extend by {duration}",
     tray_bind: "Keep on while an app runs",
     tray_display: "Keep the display on too",
     tray_resize: "Resize images",
@@ -1550,12 +1562,14 @@ const AR: Strings = Strings {
     hint_tray_hidden: "أيقونة منطقة الإعلام متوقفة. شغّل PowerKit من ابدأ لفتح الإعدادات.",
     hint_no_tray: "منطقة الإعلام غير متاحة. إغلاق هذه النافذة يوقف AlwaysOn وينهي التطبيق.",
     always_on_title: "AlwaysOn",
-    always_on_lead: "يبقي الشاشة والنظام مستيقظين. المؤقتات لا تستمر بعد السكون.",
+    awake: &awake::AR,
+    always_on_lead: "يُبقي الكمبيوتر مستيقظًا ويمكنك أيضًا إبقاء الشاشة مضاءة. يُحتسب وقت السكون ضمن مدة المؤقت.",
+    always_on_disabled: "ميزة AlwaysOn معطّلة. فعّلها في الصفحة الرئيسية لبدء جلسة.",
+    always_on_invalid: "أمر AlwaysOn غير صالح. استخدم --always-on مع on أو off أو عدد الدقائق، أو --always-on-pid مع معرّف العملية، أو --always-on-until مع الوقت (HH:MM) أو التاريخ والوقت (YYYY-MM-DDTHH:MM). استخدم --always-on-parent للعملية الأصلية.",
+    always_on_rollback: "تعذرت استعادة طلب الطاقة السابق. توقف AlwaysOn.",
+    always_on_cli: "سطر الأوامر",
     mode: "الجلسة",
     mode_off: "AlwaysOn متوقف",
-    mode_half: "30 دقيقة",
-    mode_hour: "ساعة واحدة",
-    mode_two: "ساعتان",
     mode_forever: "غير محدد",
     mode_custom: "مدة مخصصة",
     interval_title: "مدة مخصصة",
@@ -1563,15 +1577,15 @@ const AR: Strings = Strings {
     unit_hours: "س",
     unit_minutes: "د",
     expiry_title: "إبقاء التشغيل حتى",
-    expiry_hint: "بدون تاريخ، يُضبط الوقت الذي مضى على الغد. يبقى وقت الانتهاء ثابتًا إذا تغيرت ساعة النظام.",
+    expiry_hint: "إذا لم تختر تاريخًا، يُضبط الوقت الذي مضى على الغد. يبقى وقت الانتهاء المحلي الذي اخترته ثابتًا عند تغيير المنطقة الزمنية.",
     expiry_start: "بدء",
     expiry_until: "حتى",
-    expiry_past: "وقت الانتهاء في الماضي. اختر تاريخًا ووقتًا في المستقبل.",
+    expiry_past: "وقت الانتهاء مضى أو غير صالح في هذه المنطقة الزمنية. اختر وقتًا محليًا صالحًا في المستقبل.",
     display: "إبقاء الشاشة قيد التشغيل أيضًا",
     hotkey_always_on: "اختصار التشغيل/الإيقاف",
     warn_toggle: "التنبيه قبل الانتهاء",
-    warn_hint: "يعرض إشعارًا قبل 5 دقائق من انتهاء الجلسة المؤقتة؛ النقر عليه يضيف 30 دقيقة.",
-    warn_body: "سيتوقف AlwaysOn خلال 5 دقائق. انقر للتمديد 30 دقيقة.",
+    warn_hint: "يعرض إشعارًا للجلسات الأطول من مهلة التنبيه. انقر على الإشعار لتمديد الجلسة.",
+    warn_body: "سيتوقف AlwaysOn خلال {lead}. انقر لإضافة {extension}.",
     bind_title: "الإبقاء قيد التشغيل أثناء عمل تطبيق",
     bind_hint: "يرتبط بتطبيق آخر نافذة نشطة؛ يتوقف AlwaysOn عند إغلاق ذلك التطبيق.",
     bind_action: "الربط بآخر تطبيق",
@@ -1586,7 +1600,6 @@ const AR: Strings = Strings {
     battery_stopped: "توقف AlwaysOn لأن شرط الطاقة لم يعد متحققًا.",
     battery_blocked: "شرط الطاقة غير متحقق؛ لم يبدأ AlwaysOn.",
     err_power: "تعذر على Windows تطبيق طلب الطاقة",
-    err_display_rollback: "لم يتغير طلب الطاقة؛ تعذرت استعادة الإعداد",
     warn_settings_unreadable: "تعذرت قراءة الإعدادات؛ بدأ PowerKit بالقيم الافتراضية. تم الاحتفاظ بالملف الحالي. غيّر أي تفضيل للحفظ مجددًا.",
     warn_settings_partial: "تعذرت قراءة بعض الإعدادات؛ يستخدم PowerKit القيم الافتراضية لها. يُحتفظ بالملف الحالي حتى تغيّر أي تفضيل.",
     warn_startup: "تعذر تطبيق إدخال بدء التشغيل. تم الاحتفاظ بملف التفضيلات.",
@@ -1899,11 +1912,9 @@ const AR: Strings = Strings {
     tray_pin: "إبقاء النافذة في الأعلى",
     tray_off_radio: "إيقاف",
     tray_forever: "إبقاء التشغيل إلى أجل غير مسمى",
-    tray_half: "إبقاء التشغيل 30 دقيقة",
-    tray_hour: "إبقاء التشغيل ساعة واحدة",
-    tray_two: "إبقاء التشغيل ساعتين",
+    tray_preset: "إبقاء التشغيل لمدة {duration}",
     tray_custom: "إبقاء التشغيل للمدة المخصصة",
-    tray_extend: "التمديد 30 دقيقة",
+    tray_extend: "تمديد لمدة {duration}",
     tray_bind: "الإبقاء قيد التشغيل أثناء عمل تطبيق",
     tray_display: "إبقاء الشاشة قيد التشغيل أيضًا",
     tray_resize: "تغيير حجم الصور",
@@ -2106,6 +2117,17 @@ mod tests {
             en.always_on_status(true, StatusDetail::App("vlc")),
             "AlwaysOn on (while vlc runs)"
         );
+    }
+    #[test]
+    fn always_on_text_uses_the_selected_durations() {
+        for language in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+            let t = language.strings();
+            let warning = t.warn_message(7, 75);
+            assert!(warning.contains(&t.duration(7)));
+            assert!(warning.contains(&t.duration(75)));
+            assert!(t.preset_label(49).contains(&t.duration(49)));
+            assert!(t.extend_label(75).contains(&t.duration(75)));
+        }
     }
     #[test]
     fn always_top_status_and_percent_follow_the_language() {

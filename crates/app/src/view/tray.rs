@@ -6,8 +6,10 @@
 //! shortcuts, "Open PowerKit" and Exit. A tool with several commands is a
 //! submenu whose label carries its status; a tool with one command is that
 //! command at the root.
+use super::AlwaysOnView;
+use crate::command::Command as AppCommand;
 use crate::controller::settings::Tool;
-use powerkit_core::always_on::{Choice, PRESET_MINUTES, Session};
+use powerkit_core::always_on::{Choice, Session};
 use powerkit_core::always_top::Pin;
 use powerkit_core::locale::{RenameStrings, Strings, UiLanguage};
 use powerkit_core::settings::Modules;
@@ -17,7 +19,7 @@ use powerkit_core::tray_layout::{TrayLayout, TrayTool};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Start (or stop) AlwaysOn with this choice.
-    AlwaysOn(Choice),
+    AlwaysOn(AppCommand),
     /// Keep awake while the last eligible foreground window's process runs.
     BindProcess,
     Extend,
@@ -56,12 +58,12 @@ pub enum RenamerStatus {
     Applying,
 }
 
-const OFF: Option<Command> = Some(Command::AlwaysOn(Choice::Off));
-const HALF_HOUR: Option<Command> = Some(Command::AlwaysOn(Choice::Preset(PRESET_MINUTES[0])));
-const HOUR: Option<Command> = Some(Command::AlwaysOn(Choice::Preset(PRESET_MINUTES[1])));
-const TWO_HOURS: Option<Command> = Some(Command::AlwaysOn(Choice::Preset(PRESET_MINUTES[2])));
-const CUSTOM: Option<Command> = Some(Command::AlwaysOn(Choice::CustomInterval));
-const FOREVER: Option<Command> = Some(Command::AlwaysOn(Choice::Indefinite));
+const OFF: Option<Command> = Some(Command::AlwaysOn(AppCommand::AlwaysOnOff));
+const PRESET_ONE: Option<Command> = Some(Command::AlwaysOn(AppCommand::AlwaysOnPresetOne));
+const PRESET_TWO: Option<Command> = Some(Command::AlwaysOn(AppCommand::AlwaysOnPresetTwo));
+const PRESET_THREE: Option<Command> = Some(Command::AlwaysOn(AppCommand::AlwaysOnPresetThree));
+const CUSTOM: Option<Command> = Some(Command::AlwaysOn(AppCommand::AlwaysOnInterval));
+const FOREVER: Option<Command> = Some(Command::AlwaysOn(AppCommand::AlwaysOnForever));
 const BIND: Option<Command> = Some(Command::BindProcess);
 const EXTEND: Option<Command> = Some(Command::Extend);
 const DISPLAY: Option<Command> = Some(Command::ToggleDisplay);
@@ -146,38 +148,35 @@ fn submenu(label: impl Into<String>, entries: Vec<Entry>) -> Entry {
         hint: None,
     }
 }
-fn radio_item(command: Option<Command>, label: &str, selected: Choice) -> Entry {
-    let on = command == Some(Command::AlwaysOn(selected));
-    item(command, label, Mark::Radio(on), true)
-}
 pub struct AlwaysOnMenu<'a> {
-    pub session: Session,
+    pub view: AlwaysOnView,
     pub display: bool,
     pub interval_minutes: u32,
     /// Submenu label from `Strings::always_on_status`.
     pub status: &'a str,
-    /// Local end time while an expiry session runs.
-    pub expiry: Option<&'a str>,
-    /// Process name while a process-bound session runs.
-    pub bound_app: Option<&'a str>,
 }
 fn always_on_entries(menu: &AlwaysOnMenu<'_>, t: &Strings) -> Vec<Entry> {
-    let radio = Choice::of(menu.session);
+    let view = &menu.view;
+    let radio = Choice::of(view.session);
+    let radio_item = |command, label: &str| {
+        let selected = matches!(command,Some(Command::AlwaysOn(cmd)) if cmd.always_on_choice(view.presets)==Some(radio));
+        item(command, label, Mark::Radio(selected), true)
+    };
     let custom = format!(
         "{} ({})",
         t.tray_custom,
         t.duration(u64::from(menu.interval_minutes))
     );
     let mut entries = vec![
-        radio_item(OFF, t.tray_off_radio, radio),
-        radio_item(HALF_HOUR, t.tray_half, radio),
-        radio_item(HOUR, t.tray_hour, radio),
-        radio_item(TWO_HOURS, t.tray_two, radio),
-        radio_item(CUSTOM, &custom, radio),
-        radio_item(FOREVER, t.tray_forever, radio),
+        radio_item(OFF, t.tray_off_radio),
+        radio_item(PRESET_ONE, &t.preset_label(view.presets[0])),
+        radio_item(PRESET_TWO, &t.preset_label(view.presets[1])),
+        radio_item(PRESET_THREE, &t.preset_label(view.presets[2])),
+        radio_item(CUSTOM, &custom),
+        radio_item(FOREVER, t.tray_forever),
     ];
     // Binding targets the last eligible foreground window, like AlwaysTop pinning.
-    let bind = match menu.bound_app {
+    let bind = match view.bound_app.as_deref() {
         Some(app) => format!("{} ({app})", t.tray_bind),
         None => t.tray_bind.into(),
     };
@@ -188,7 +187,9 @@ fn always_on_entries(menu: &AlwaysOnMenu<'_>, t: &Strings) -> Vec<Entry> {
         true,
     ));
     // An expiry needs a picked time, so the tray only reports the running one.
-    if let Some(end) = menu.expiry {
+    if let Session::Expiry { .. } = view.session
+        && let Some(end) = &view.end_time
+    {
         entries.push(item(
             REPORT,
             format!("{} {end}", t.expiry_until),
@@ -196,9 +197,25 @@ fn always_on_entries(menu: &AlwaysOnMenu<'_>, t: &Strings) -> Vec<Entry> {
             false,
         ));
     }
+    if let Session::Interval { minutes, .. } = view.session
+        && view.mode_index().is_none()
+    {
+        let duration = t.duration(u64::from(minutes));
+        let label = if matches!(radio, Choice::CommandLine(_)) {
+            format!("{} ({duration})", t.always_on_cli)
+        } else {
+            duration
+        };
+        entries.push(item(REPORT, label, Mark::Radio(true), false));
+    }
     entries.push(Entry::Separator);
-    if menu.session.deadline().is_some() {
-        entries.push(item(EXTEND, t.tray_extend, Mark::None, true));
+    if view.session.deadline().is_some() {
+        entries.push(item(
+            EXTEND,
+            t.extend_label(view.extend_minutes),
+            Mark::None,
+            true,
+        ));
     }
     entries.push(item(
         DISPLAY,
@@ -436,6 +453,7 @@ pub fn entries(menus: Menus<'_>) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use powerkit_core::always_on::IntervalOrigin;
     fn root_commands(entries: &[Entry]) -> Vec<Option<Command>> {
         entries
             .iter()
@@ -485,15 +503,15 @@ mod tests {
     fn menu_for(session: Session, display: bool, status: &str, expiry: Option<&str>) -> Vec<Entry> {
         entries(Menus {
             always_on: AlwaysOnMenu {
-                session,
+                view: AlwaysOnView {
+                    session,
+                    end_time: expiry.map(str::to_owned),
+                    bound_app: matches!(session, Session::Process { .. }).then(|| "vlc".to_owned()),
+                    ..Default::default()
+                },
                 display,
                 interval_minutes: 195,
                 status,
-                expiry,
-                bound_app: match session {
-                    Session::Process { .. } => Some("vlc"),
-                    _ => None,
-                },
             },
             always_top: AlwaysTopMenu {
                 pin: &Pin::Off,
@@ -515,12 +533,10 @@ mod tests {
     fn always_top_menu(pin: &Pin, hotkey: Option<&str>, sound: bool) -> Vec<Entry> {
         entries(Menus {
             always_on: AlwaysOnMenu {
-                session: Session::Off,
+                view: AlwaysOnView::default(),
                 display: false,
                 interval_minutes: 60,
                 status: "",
-                expiry: None,
-                bound_app: None,
             },
             always_top: AlwaysTopMenu { pin, sound },
             ruler: ScreenRulerMenu { active: false },
@@ -544,7 +560,7 @@ mod tests {
         let t = UiLanguage::Turkish.strings();
         let off = menu_for(Session::Off, false, t.tray_always_on_off, None);
         let timed = menu_for(
-            Session::interval(0, 30, false),
+            Session::interval(0, 30, IntervalOrigin::Preset),
             true,
             "AlwaysOn açık (23 dk kaldı)",
             None,
@@ -603,12 +619,10 @@ mod tests {
     fn laid_out(layout: TrayLayout, modules: Modules, ruler: ScreenRulerMenu) -> Vec<Entry> {
         entries(Menus {
             always_on: AlwaysOnMenu {
-                session: Session::Off,
+                view: AlwaysOnView::default(),
                 display: false,
                 interval_minutes: 60,
                 status: "AlwaysOn",
-                expiry: None,
-                bound_app: None,
             },
             always_top: AlwaysTopMenu {
                 pin: &Pin::Off,
@@ -708,12 +722,10 @@ mod tests {
         let t = UiLanguage::English.strings();
         let menus = |modules, shortcuts| Menus {
             always_on: AlwaysOnMenu {
-                session: Session::Off,
+                view: AlwaysOnView::default(),
                 display: false,
                 interval_minutes: 60,
                 status: "AlwaysOn",
-                expiry: None,
-                bound_app: None,
             },
             always_top: AlwaysTopMenu {
                 pin: &Pin::Off,
@@ -924,23 +936,28 @@ mod tests {
             marks(&off),
             [
                 (OFF, Mark::Radio(true)),
-                (HALF_HOUR, Mark::Radio(false)),
-                (HOUR, Mark::Radio(false)),
-                (TWO_HOURS, Mark::Radio(false)),
+                (PRESET_ONE, Mark::Radio(false)),
+                (PRESET_TWO, Mark::Radio(false)),
+                (PRESET_THREE, Mark::Radio(false)),
                 (CUSTOM, Mark::Radio(false)),
                 (FOREVER, Mark::Radio(false)),
                 (BIND, Mark::Radio(false)),
                 (DISPLAY, Mark::Check(false)),
             ]
         );
-        let running = menu_for(Session::interval(0, 60, false), true, "", None);
+        let running = menu_for(
+            Session::interval(0, 60, IntervalOrigin::Preset),
+            true,
+            "",
+            None,
+        );
         assert_eq!(
             radios(&running),
             [
                 (OFF, false),
-                (HALF_HOUR, false),
-                (HOUR, true),
-                (TWO_HOURS, false),
+                (PRESET_ONE, false),
+                (PRESET_TWO, true),
+                (PRESET_THREE, false),
                 (CUSTOM, false),
                 (FOREVER, false),
                 (BIND, false),
@@ -950,7 +967,12 @@ mod tests {
             marks(&running).into_iter().find(|(id, _)| *id == DISPLAY),
             Some((DISPLAY, Mark::Check(true)))
         );
-        let custom = menu_for(Session::interval(0, 60, true), false, "", None);
+        let custom = menu_for(
+            Session::interval(0, 60, IntervalOrigin::Custom),
+            false,
+            "",
+            None,
+        );
         assert_eq!(
             radios(&custom)
                 .into_iter()
@@ -989,7 +1011,7 @@ mod tests {
         assert!(!has_extend(&menu_for(Session::Off, false, "", None)));
         assert!(!has_extend(&menu_for(Session::Indefinite, false, "", None)));
         assert!(has_extend(&menu_for(
-            Session::interval(0, 30, false),
+            Session::interval(0, 30, IntervalOrigin::Preset),
             false,
             "",
             None

@@ -8,14 +8,17 @@
 //! returned preferences and applies them to the running tools.
 use crate::controller::hotkeys::Slot;
 use crate::ports::{Autostart, SettingsStore};
-use powerkit_core::always_on::{clamp_battery_floor, clamp_interval};
+use powerkit_core::always_on::{MAX_INTERVAL_MINUTES, clamp_battery_floor, clamp_interval};
 use powerkit_core::always_top::{clamp_frame_opacity, clamp_frame_thickness};
 use powerkit_core::hotkey::Hotkey;
 use powerkit_core::image_resizer::{FallbackEncoder, PngInterlace, ResizeSettings};
 use powerkit_core::power_mouse::{self, hidpp::WheelMode};
 use powerkit_core::primitives::Rgb;
 use powerkit_core::screen_ruler::{Mode as RulerMode, Unit as RulerUnit};
-use powerkit_core::settings::{AppLanguage, AppTheme, Preferences, clamp_shell_opacity};
+use powerkit_core::settings::{
+    AppLanguage, AppTheme, MAX_ALWAYS_ON_WARN_MINUTES, Preferences, clamp_shell_opacity,
+    valid_always_on_presets,
+};
 use powerkit_core::tray_layout::TrayEdit;
 use std::io;
 
@@ -93,6 +96,9 @@ pub enum Edit {
     StepBatteryFloor(i32),
     /// The custom interval in minutes, clamped to its valid range.
     Interval(u32),
+    AlwaysOnPreset(usize, u32),
+    AlwaysOnWarnMinutes(u32),
+    AlwaysOnExtendMinutes(u32),
     // AlwaysTop
     /// Switch between the system accent and a fixed frame color. `accent` is
     /// the current system accent, which becomes the fixed color.
@@ -217,6 +223,25 @@ impl Edit {
             Self::Interval(minutes) => {
                 prefs.interval_minutes = clamp_interval(i64::from(minutes));
             }
+            Self::AlwaysOnPreset(index, minutes) => {
+                let mut presets = prefs.always_on_presets;
+                if let Some(slot) = presets.get_mut(index) {
+                    *slot = minutes;
+                    if valid_always_on_presets(presets) {
+                        prefs.always_on_presets = presets;
+                    }
+                }
+            }
+            Self::AlwaysOnWarnMinutes(minutes) => {
+                if (1..=MAX_ALWAYS_ON_WARN_MINUTES).contains(&minutes) {
+                    prefs.always_on_warn_minutes = minutes;
+                }
+            }
+            Self::AlwaysOnExtendMinutes(minutes) => {
+                if (1..=MAX_INTERVAL_MINUTES).contains(&minutes) {
+                    prefs.always_on_extend_minutes = minutes;
+                }
+            }
             Self::RememberResize(last) => {
                 prefs.resize.selected = last.selected;
                 prefs.resize.custom = last.custom;
@@ -267,6 +292,9 @@ impl Edit {
             Self::Tray(_)
                 | Self::ResetGeneral
                 | Self::Interval(_)
+                | Self::AlwaysOnPreset(..)
+                | Self::AlwaysOnWarnMinutes(_)
+                | Self::AlwaysOnExtendMinutes(_)
                 | Self::RememberResize(_)
                 | Self::MouseBinding { .. }
                 | Self::MouseAddFunctionKey(_)
@@ -391,6 +419,38 @@ mod tests {
         // Reset hands the device settings back and drops the bindings.
         let reset = committed(&mut host, &hires, Edit::MouseResetDefaults).prefs;
         assert_eq!(reset.mouse, defaults.mouse);
+    }
+
+    #[test]
+    fn invalid_always_on_durations_do_not_replace_the_saved_choices() {
+        let mut host = FakeHost::default();
+        let prefs = Preferences::default();
+        for edit in [
+            Edit::AlwaysOnPreset(3, 15),
+            Edit::AlwaysOnPreset(0, 60),
+            Edit::AlwaysOnPreset(0, 30),
+            Edit::AlwaysOnPreset(0, 0),
+            Edit::AlwaysOnPreset(1, 6000),
+            Edit::AlwaysOnWarnMinutes(0),
+            Edit::AlwaysOnWarnMinutes(61),
+            Edit::AlwaysOnWarnMinutes(5),
+            Edit::AlwaysOnExtendMinutes(0),
+            Edit::AlwaysOnExtendMinutes(6000),
+            Edit::AlwaysOnExtendMinutes(30),
+        ] {
+            assert_eq!(commit(&mut host, &prefs, edit).unwrap(), None);
+        }
+        assert!(host.saved.is_empty());
+        let prefs = committed(&mut host, &prefs, Edit::AlwaysOnPreset(1, 90)).prefs;
+        let prefs = committed(&mut host, &prefs, Edit::AlwaysOnWarnMinutes(1)).prefs;
+        let prefs = committed(&mut host, &prefs, Edit::AlwaysOnExtendMinutes(45)).prefs;
+        assert_eq!(prefs.always_on_presets, [30, 90, 120]);
+        assert_eq!(prefs.always_on_warn_minutes, 1);
+        assert_eq!(prefs.always_on_extend_minutes, 45);
+        assert_eq!(
+            prefs.interval_minutes,
+            Preferences::default().interval_minutes
+        );
     }
 
     #[test]
