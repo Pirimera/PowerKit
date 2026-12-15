@@ -1,6 +1,6 @@
 //! Fake ports for controller tests: a host whose clock, power state and
 //! processes a test sets directly and whose requests it can read back.
-use crate::controller::always_top::{Cue, WindowId};
+use crate::controller::always_top::{Cue, PinId, WindowId};
 use crate::controller::hotkeys::Slot;
 use crate::ports::{
     Autostart, Clock, Hotkeys, KeepAwake, PinnableWindows, PowerStatus, Processes, SettingsStore,
@@ -200,8 +200,12 @@ impl WatchedProcess for FakeProcess {
 pub struct FakeWindows {
     /// The window in front.
     pub front: Option<WindowId>,
+    pub remembered: Option<WindowId>,
+    pub pending: Vec<WindowId>,
     /// Pinned windows in pin order; a closed window stays until unpinned.
     pub pins: Vec<WindowId>,
+    next_pin: u64,
+    pub pin_ids: HashMap<WindowId, PinId>,
     /// Every cue played, oldest first.
     pub cues: Vec<Cue>,
     /// Makes pin, unpin and opacity changes fail.
@@ -242,10 +246,11 @@ impl FakeWindows {
     }
     /// Closes a window; a pin on it stays until it is unpinned.
     pub fn close(&mut self, window: WindowId) {
+        self.pin_ids.remove(&window);
         self.windows.remove(&window);
     }
     pub fn opacity_of(&self, window: WindowId) -> i32 {
-        self.opacity(window)
+        self.opacity(window).unwrap()
     }
     fn refused(&self) -> io::Result<()> {
         if self.fail {
@@ -259,39 +264,77 @@ impl PinnableWindows for FakeWindows {
     fn foreground(&self) -> Option<WindowId> {
         self.front
     }
+    fn remembered(&self) -> Option<WindowId> {
+        self.remembered
+    }
     fn is_own(&self, window: WindowId) -> bool {
         self.windows.get(&window).is_some_and(|w| w.own)
     }
     fn eligible(&self, window: WindowId) -> bool {
         self.windows.get(&window).is_some_and(|w| w.eligible)
     }
-    fn is_live(&self, window: WindowId) -> bool {
-        self.windows.contains_key(&window)
-    }
     fn pinned(&self) -> Vec<WindowId> {
         self.pins.clone()
     }
+    fn pin_summary(&self) -> (usize, Option<WindowId>) {
+        (
+            self.pins.len(),
+            match self.pins.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            },
+        )
+    }
+    fn is_pinned(&self, window: WindowId) -> bool {
+        self.windows.contains_key(&window) && self.pins.contains(&window)
+    }
+    fn resolve_pin(&self, id: PinId) -> Option<WindowId> {
+        self.pin_ids
+            .iter()
+            .find_map(|(&window, &pin)| (pin == id && self.is_pinned(window)).then_some(window))
+    }
+    fn show(&mut self, window: WindowId) -> io::Result<()> {
+        self.refused()?;
+        self.front = Some(window);
+        Ok(())
+    }
     fn pin(&mut self, window: WindowId) -> io::Result<()> {
         self.refused()?;
+        if self.pending.contains(&window) {
+            self.unpin(window)?;
+        }
         if !self.pins.contains(&window) {
+            self.next_pin += 1;
+            self.pin_ids.insert(window, PinId(self.next_pin));
             self.pins.push(window);
         }
         Ok(())
     }
     fn unpin(&mut self, window: WindowId) -> io::Result<()> {
-        self.refused()?;
-        if self.fail_unpin == Some(window) {
-            return Err(io::Error::other("unpin refused"));
+        if !self.pins.contains(&window) && !self.pending.contains(&window) {
+            return Ok(());
         }
         self.pins.retain(|pin| *pin != window);
-        // Ending a pin restores the window's own opacity.
+        self.pin_ids.remove(&window);
+        self.pending.retain(|pin| *pin != window);
         if let Some(restored) = self.windows.get_mut(&window) {
+            if self.fail || self.fail_unpin == Some(window) {
+                self.pending.push(window);
+                return Err(io::Error::other("unpin refused"));
+            }
             restored.opacity = 100;
         }
         Ok(())
     }
-    fn opacity(&self, window: WindowId) -> i32 {
-        self.windows.get(&window).map_or(100, |w| w.opacity)
+    fn retry_restores(&mut self) -> io::Result<()> {
+        let mut first = Ok(());
+        for pending in self.pending.clone() {
+            first = first.and(self.unpin(pending));
+        }
+        first
+    }
+    fn opacity(&self, window: WindowId) -> io::Result<i32> {
+        Ok(self.windows.get(&window).map_or(100, |w| w.opacity))
     }
     fn set_opacity(&mut self, window: WindowId, percent: i32) -> io::Result<()> {
         self.refused()?;

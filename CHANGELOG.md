@@ -5,6 +5,20 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- Always Top now lists pinned windows with their titles, available app icons
+  and opacity controls. Show or unpin a single window from the list. The tray
+  submenu opens the list and also lets you unpin all windows at once.
+- Hide the Always Top border or switch to square corners. Both preferences
+  apply to current and future pins and are saved across restarts.
+- The AlwaysTop tray check and opacity commands follow the last eligible
+  window you used. Closing a pinned window updates the page and tray tooltip.
+  Turkish and Arabic labels now match the direction of opacity changes.
+- AlwaysTop retries restoring a window's opacity and always-on-top setting
+  if Windows refuses the first attempt. Borders follow display scaling.
+- Shortcuts assigned to enabled tools take priority over automatic Win+Alt
+  alternatives. If they conflict, the shortcut card names the command that
+  uses the alternative.
+
 - AlwaysOn shows the remaining time, local end time, power source and reason
   a session stopped. Stop or extend it from the page, edit the three preset
   durations and choose when to be warned and how much time a click adds.

@@ -3,7 +3,7 @@
 //! and carries out what the controller decides.
 //! Everything here runs on the app window's UI thread; the power request is
 //! made and released there and nowhere else.
-use super::{clock, power, top};
+use super::{clock, foreground, power};
 use powerkit_app::controller::always_on::{Controller, Error, Notice, Refresh, Update};
 use powerkit_app::ports::{Clock, KeepAwake, PowerStatus, Processes, WakeTimer, WatchedProcess};
 use powerkit_app::view::AlwaysOnView;
@@ -279,7 +279,7 @@ pub fn current_notice(token: u64) -> bool {
 }
 /// Binds to the process that owns the last eligible foreground window.
 pub fn bind_last(hwnd: HWND) -> io::Result<()> {
-    let target = top::remember_foreground(hwnd);
+    let target = foreground::remembered(hwnd);
     let mut pid = 0;
     if !target.is_null() {
         // SAFETY: target is a live top-level window; pid is a live local.

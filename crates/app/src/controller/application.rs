@@ -13,13 +13,14 @@
 //! [`App::adopt`]. A step that needs something done after the store succeeds
 //! names it in [`Then`], and the shell passes that back to [`App::saved`].
 use crate::command::Command;
+use crate::controller::always_top::PinAction;
 use crate::controller::hotkeys::{self, Problem, Rejected, Slot};
 use crate::controller::media_renamer::{self, Action as RenameAction};
 use crate::controller::power_store::{self, Action as StoreAction, Notice};
 use crate::controller::settings::{Edit, Tool};
 use crate::fault::Fault;
 use crate::intent::{ExpiryPick, Intent, MouseAction, MouseSlot};
-use crate::view::{AlwaysOnView, CaptureTarget, Page, Snapshot};
+use crate::view::{AlwaysOnView, CaptureTarget, Page, PinnedWindow, Snapshot};
 use powerkit_core::always_on::{Choice, IntervalOrigin, Request, Session};
 use powerkit_core::always_top::{OPACITY_STEP, Pin};
 use powerkit_core::hotkey::Hotkey;
@@ -98,6 +99,7 @@ pub enum Destination {
 pub enum ToolRequest {
     /// Pin or unpin the last eligible window.
     TogglePin,
+    PinAction(PinAction),
     /// Change the pinned window's opacity by this many percent.
     StepOpacity(i32),
     /// Pin or unpin the window in front.
@@ -218,6 +220,7 @@ pub struct Readings<'a> {
     pub ui_language: UiLanguage,
     pub always_on: AlwaysOnView,
     pub pin: &'a Pin,
+    pub pinned_windows: Vec<PinnedWindow>,
     pub ruler_active: bool,
     /// The registered form of a shortcut, as the platform words it.
     pub hotkey_label: &'a dyn Fn(Slot) -> String,
@@ -374,6 +377,7 @@ impl App {
         };
         match intent {
             Intent::Command(command) => self.command(command),
+            Intent::PinAction(action) => Step::Tool(ToolRequest::PinAction(action)).into(),
             Intent::Shortcut(slot) => Step::Tool(match slot {
                 Slot::Pin => ToolRequest::ToggleForegroundPin,
                 Slot::OpacityUp => ToolRequest::StepForegroundOpacity(OPACITY_STEP),
@@ -429,6 +433,7 @@ impl App {
             Command::OpenSettings => Step::Present.into(),
             Command::Exit => Step::Exit.into(),
             Command::TogglePin => tool(ToolRequest::TogglePin),
+            Command::UnpinAll => tool(ToolRequest::PinAction(PinAction::UnpinAll)),
             Command::OpacityUp => tool(ToolRequest::StepOpacity(step)),
             Command::OpacityDown => tool(ToolRequest::StepOpacity(-step)),
             Command::ToggleMeasure => tool(ToolRequest::ToggleRuler),
@@ -573,6 +578,9 @@ impl App {
                     Problem::Shared { holder } => {
                         t.hotkey_shared.replace("{name}", &hotkey_name(t, holder))
                     }
+                    Problem::FallbackShared { holder } => t
+                        .hotkey_fallback_shared
+                        .replace("{name}", &hotkey_name(t, holder)),
                     Problem::Taken => t.hotkey_taken.into(),
                 };
                 (Command::capture(slot), note)
@@ -984,6 +992,7 @@ impl App {
             ac_only: prefs.always_on_battery.ac_only,
             battery_floor: prefs.always_on_battery.floor,
             top_status,
+            pinned_windows: readings.pinned_windows,
             sound: prefs.sound,
             capturing: self.capturing.map(|capturing| match capturing {
                 Capturing::Hotkey(slot) => CaptureTarget::Hotkey(Command::capture(slot)),
@@ -993,6 +1002,8 @@ impl App {
             pin_hotkey: label(Slot::Pin),
             opacity_up_hotkey: label(Slot::OpacityUp),
             opacity_down_hotkey: label(Slot::OpacityDown),
+            frame_enabled: prefs.frame_enabled,
+            frame_rounded: prefs.frame_rounded,
             frame_accent: prefs.frame_color.is_none(),
             frame_color: prefs.frame_color.unwrap_or(readings.accent),
             frame_opacity: prefs.frame_opacity,
@@ -1709,6 +1720,48 @@ mod tests {
     }
 
     #[test]
+    fn fallback_notes_name_the_active_shortcut_in_each_language() {
+        let app = bench().app;
+        let problems = [(
+            Slot::Pin,
+            Problem::FallbackShared {
+                holder: Slot::OpacityUp,
+            },
+        )];
+        for lang in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+            let t = lang.strings();
+            let notes = app.hotkey_notes(&problems, t);
+            assert_eq!(notes[0].0, Command::CapturePinHotkey);
+            assert!(notes[0].1.contains(t.nav_always_top));
+            assert!(notes[0].1.contains(t.hotkey_op_up));
+        }
+    }
+
+    #[test]
+    fn pin_list_actions_require_an_enabled_tool_and_share_the_tray_bulk_action() {
+        use crate::controller::always_top::PinId;
+        let mut app = bench().app;
+        let show = PinAction::Show(PinId(91));
+        assert_eq!(
+            app.intent(Intent::PinAction(show)).step,
+            Step::Tool(ToolRequest::PinAction(show))
+        );
+        let unpin = Intent::Command(Command::UnpinAll);
+        assert_eq!(
+            app.intent(unpin.clone()).step,
+            app.intent(Intent::PinAction(PinAction::UnpinAll)).step
+        );
+        app.prefs.modules.always_top = false;
+        for intent in [
+            unpin,
+            Intent::PinAction(show),
+            Intent::PinAction(PinAction::UnpinAll),
+        ] {
+            assert_eq!(app.intent(intent).step, Step::Done);
+        }
+    }
+
+    #[test]
     fn the_snapshot_reflects_recording_problems_and_the_tray_hint() {
         let mut app = bench().app;
         let t = UiLanguage::English;
@@ -1718,6 +1771,7 @@ mod tests {
             ui_language: t,
             always_on: AlwaysOnView::default(),
             pin: &pin,
+            pinned_windows: Vec::new(),
             ruler_active: false,
             hotkey_label: &|slot| format!("{slot:?}"),
             hotkey_problems: problems,
@@ -1741,6 +1795,7 @@ mod tests {
         assert_eq!(view.hint, t.strings().hint_tray);
         assert_eq!(view.version, "1.2.3");
         assert_eq!(view.meta_key, "Meta");
+        assert!(view.frame_enabled && view.frame_rounded);
         // The frame follows the system accent until a color is chosen.
         assert!(view.frame_accent);
         assert_eq!(view.frame_color, Rgb::new(1, 2, 3));

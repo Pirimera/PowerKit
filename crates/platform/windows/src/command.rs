@@ -20,10 +20,13 @@ pub const MEASURE: usize = 24;
 pub const RESIZE: usize = 25;
 pub const BIND: usize = 26;
 pub const EXTEND: usize = 27;
+pub const UNPIN_ALL: usize = 28;
 pub const HOTKEY_PIN_EDIT: usize = 40;
 pub const HOTKEY_OP_UP_EDIT: usize = 41;
 pub const HOTKEY_OP_DOWN_EDIT: usize = 42;
 pub const FRAME_ACCENT: usize = 43;
+pub const FRAME_ENABLED: usize = 44;
+pub const FRAME_ROUNDED: usize = 45;
 pub const FRAME_OPACITY_DOWN: usize = 46;
 pub const FRAME_OPACITY_UP: usize = 47;
 pub const FRAME_THICK_DOWN: usize = 49;
@@ -127,6 +130,7 @@ impl MenuId for Command {
             Self::Exit => EXIT,
             Self::OpenSettings => OPEN,
             Self::TogglePin => PIN,
+            Self::UnpinAll => UNPIN_ALL,
             Self::ToggleSound => SOUND,
             Self::OpacityUp => OPACITY_UP,
             Self::OpacityDown => OPACITY_DOWN,
@@ -136,6 +140,8 @@ impl MenuId for Command {
             Self::CaptureOpacityUpHotkey => HOTKEY_OP_UP_EDIT,
             Self::CaptureOpacityDownHotkey => HOTKEY_OP_DOWN_EDIT,
             Self::ToggleFrameAccent => FRAME_ACCENT,
+            Self::ToggleFrameEnabled => FRAME_ENABLED,
+            Self::ToggleFrameRounded => FRAME_ROUNDED,
             Self::FrameOpacityDown => FRAME_OPACITY_DOWN,
             Self::FrameOpacityUp => FRAME_OPACITY_UP,
             Self::FrameThicknessDown => FRAME_THICK_DOWN,
@@ -226,6 +232,7 @@ impl MenuId for Command {
             EXIT => Self::Exit,
             OPEN => Self::OpenSettings,
             PIN => Self::TogglePin,
+            UNPIN_ALL => Self::UnpinAll,
             SOUND => Self::ToggleSound,
             OPACITY_UP => Self::OpacityUp,
             OPACITY_DOWN => Self::OpacityDown,
@@ -235,6 +242,8 @@ impl MenuId for Command {
             HOTKEY_OP_UP_EDIT => Self::CaptureOpacityUpHotkey,
             HOTKEY_OP_DOWN_EDIT => Self::CaptureOpacityDownHotkey,
             FRAME_ACCENT => Self::ToggleFrameAccent,
+            FRAME_ENABLED => Self::ToggleFrameEnabled,
+            FRAME_ROUNDED => Self::ToggleFrameRounded,
             FRAME_OPACITY_DOWN => Self::FrameOpacityDown,
             FRAME_OPACITY_UP => Self::FrameOpacityUp,
             FRAME_THICK_DOWN => Self::FrameThicknessDown,
@@ -327,6 +336,9 @@ mod tests {
             Command::AlwaysOnForever,
             Command::ResizeOpen,
             Command::TogglePin,
+            Command::UnpinAll,
+            Command::ToggleFrameEnabled,
+            Command::ToggleFrameRounded,
             Command::ThemeDark,
             Command::LanguageArabic,
             Command::CaptureRulerHotkey,

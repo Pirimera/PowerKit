@@ -60,6 +60,7 @@ impl Shell {
                     .on_click(context.message(Message::Command(Command::TogglePin)))
                     .content(t.pin_action),
             ),
+            self.pinned_windows(context),
             settings_ui::section(t.section_shortcuts),
             self.hotkey_card(
                 context,
@@ -80,28 +81,43 @@ impl Shell {
                 &s.opacity_down_hotkey,
             ),
             settings_ui::section(t.section_border),
-            self.toggle_card(context, Command::ToggleFrameAccent, t.frame_accent),
-            settings_ui::card(
-                t.frame_color,
-                self.color_button(context, ColorTarget::Frame, s.frame_color),
-            ),
-            self.stepper_card(
-                context,
-                t.frame_opacity,
-                t.percent(s.frame_opacity),
-                Command::FrameOpacityDown,
-                Command::FrameOpacityUp,
-            ),
-            self.stepper_card(
-                context,
-                t.frame_thickness,
-                format!("{} px", s.frame_thickness),
-                Command::FrameThicknessDown,
-                Command::FrameThicknessUp,
-            ),
+            self.frame_controls(context),
             settings_ui::section(t.section_behavior),
             self.toggle_card(context, Command::ToggleSound, t.sound),
         ]
+    }
+
+    // Keep the following sound switch at a stable key as this group expands.
+    fn frame_controls(&self, context: &ViewContext<Self>) -> View {
+        let s = &self.snapshot;
+        let t = self.t();
+        let mut rows =
+            vec![self.toggle_card(context, Command::ToggleFrameEnabled, t.frame_enabled)];
+        if s.frame_enabled {
+            rows.extend([
+                self.toggle_card(context, Command::ToggleFrameRounded, t.frame_rounded),
+                self.toggle_card(context, Command::ToggleFrameAccent, t.frame_accent),
+                settings_ui::card(
+                    t.frame_color,
+                    self.color_button(context, ColorTarget::Frame, s.frame_color),
+                ),
+                self.stepper_card(
+                    context,
+                    t.frame_opacity,
+                    t.percent(s.frame_opacity),
+                    Command::FrameOpacityDown,
+                    Command::FrameOpacityUp,
+                ),
+                self.stepper_card(
+                    context,
+                    t.frame_thickness,
+                    format!("{} px", s.frame_thickness),
+                    Command::FrameThicknessDown,
+                    Command::FrameThicknessUp,
+                ),
+            ]);
+        }
+        settings_ui::stack(rows, 8.0)
     }
 
     fn screen_ruler(&self, context: &ViewContext<Self>) -> Vec<View> {

@@ -5,34 +5,21 @@
 //! touches files, COM or the network. Downloaded logos are scaled down and kept in
 //! `%LOCALAPPDATA%\PowerKit\icons` so later starts need no network.
 use super::super::wide;
+use crate::icon_png::{MAX_PNG_BYTES, PngEncoder};
 use powerkit_core::power_store::PackageSummary;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::{
-    Foundation::HGLOBAL,
-    Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-        GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-        WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICConvertBitmapSource,
-        WICDecodeMetadataCacheOnDemand,
-    },
-    System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoUninitialize, STREAM_SEEK_CUR, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
-    },
-    UI::WindowsAndMessaging::HICON,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW};
+use windows::Win32::{System::Com::COINIT_MULTITHREADED, UI::WindowsAndMessaging::HICON};
+use windows::core::Owned;
+use windows_sys::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW;
 
 /// Pixel size of the extracted icon; the table shows it at 24 DIP, so this stays sharp to 200%.
 const ICON_PIXELS: i32 = 48;
 /// Downloaded logos are scaled down to this longest side before they are cached.
 const REMOTE_ICON_PIXELS: u32 = 96;
-/// A small BGRA PNG is far below this; larger output means a broken encoder or source.
-const MAX_PNG_BYTES: u64 = 256 * 1024;
 const MAX_ICON_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const ICON_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Larger bodies (the icon database) get more time.
@@ -104,7 +91,7 @@ pub fn prefetch_local(packages: &[PackageSummary]) {
     if pending.is_empty() {
         return;
     }
-    let encoder = PngEncoder::new();
+    let encoder = PngEncoder::new(COINIT_MULTITHREADED);
     for location in pending {
         let png = encoder
             .as_ref()
@@ -124,7 +111,7 @@ pub fn prefetch_remote(locations: &[String], cancelled: &AtomicBool, on_ready: &
         for _ in 0..DOWNLOAD_WORKERS.min(locations.len()) {
             scope.spawn(|| {
                 // Each worker owns its COM apartment and WIC factory.
-                let encoder = PngEncoder::new();
+                let encoder = PngEncoder::new(COINIT_MULTITHREADED);
                 while let Some(location) = locations.get(next.fetch_add(1, Ordering::Relaxed)) {
                     // Claim only when ready to fetch. Otherwise a superseded batch
                     // could leave every remaining URL marked Loading indefinitely.
@@ -168,7 +155,7 @@ fn resolve_remote(encoder: &PngEncoder, url: &str) -> Option<Vec<u8>> {
         return Some(png);
     }
     let bytes = super::http::download(url, MAX_ICON_DOWNLOAD_BYTES, ICON_DOWNLOAD_TIMEOUT, None)?;
-    let png = encoder.encode_image_bytes(&bytes)?;
+    let png = encoder.encode_image_bytes(&bytes, REMOTE_ICON_PIXELS)?;
     if let Some(path) = path {
         write_disk_icon(&path, &png);
     }
@@ -229,19 +216,7 @@ fn parse_location(raw: &str) -> Option<(String, i32)> {
     (!path.is_empty() && Path::new(path).is_file()).then(|| (path.to_string(), index))
 }
 
-/// Owned icon handle; destroyed on drop.
-struct Icon(HICON);
-
-impl Drop for Icon {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from PrivateExtractIconsW and is destroyed exactly once.
-        unsafe {
-            DestroyIcon(self.0.0);
-        }
-    }
-}
-
-fn extract_icon(path: &str, index: i32) -> Option<Icon> {
+fn extract_icon(path: &str, index: i32) -> Option<Owned<HICON>> {
     let path = wide(path);
     let mut icon = std::ptr::null_mut();
     let mut id = 0u32;
@@ -258,127 +233,9 @@ fn extract_icon(path: &str, index: i32) -> Option<Icon> {
             0,
         )
     };
-    (count != 0 && count != u32::MAX && !icon.is_null()).then(|| Icon(HICON(icon)))
-}
-
-/// Balances a successful `CoInitializeEx` on the same thread.
-struct ComGuard(bool);
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: only set after CoInitializeEx succeeded on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-/// WIC factory bound to the current worker thread's COM apartment.
-struct PngEncoder {
-    // Declaration order is drop order: release the factory before CoUninitialize.
-    factory: IWICImagingFactory,
-    _com: ComGuard,
-}
-
-impl PngEncoder {
-    fn new() -> Option<Self> {
-        // SAFETY: called on the catalog worker. RPC_E_CHANGED_MODE keeps the thread's
-        // existing apartment, which WIC also supports; only a successful init is balanced.
-        let com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
-        // SAFETY: the factory is used and released on this thread only.
-        let factory =
-            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-                .ok()?;
-        Some(Self { factory, _com: com })
-    }
-
-    fn encode_hicon(&self, icon: &Icon) -> Option<Vec<u8>> {
-        // SAFETY: every COM object below lives on this thread and is released before
-        // returning; `icon` stays valid for the CreateBitmapFromHICON call.
-        unsafe {
-            let bitmap = self.factory.CreateBitmapFromHICON(icon.0).ok()?;
-            self.encode_source(&bitmap)
-        }
-    }
-
-    /// Decodes any WIC-supported image and re-encodes it as a PNG whose longest side is at
-    /// most [`REMOTE_ICON_PIXELS`] (UniGetUI also downsizes before caching).
-    fn encode_image_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
-        // SAFETY: stream, decoder and converters stay on this thread; `bytes` outlives the decode.
-        unsafe {
-            let stream = self.factory.CreateStream().ok()?;
-            stream.InitializeFromMemory(bytes).ok()?;
-            let decoder = self
-                .factory
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            // Palette formats cannot be scaled directly; premultiplied alpha scales cleanly.
-            let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
-            let (mut width, mut height) = (0u32, 0u32);
-            source.GetSize(&mut width, &mut height).ok()?;
-            let longest = width.max(height);
-            if longest <= REMOTE_ICON_PIXELS {
-                return self.encode_source(&source);
-            }
-            let scale = f64::from(REMOTE_ICON_PIXELS) / f64::from(longest);
-            let scaled_width = ((f64::from(width) * scale).round() as u32).max(1);
-            let scaled_height = ((f64::from(height) * scale).round() as u32).max(1);
-            let scaler = self.factory.CreateBitmapScaler().ok()?;
-            scaler
-                .Initialize(
-                    &source,
-                    scaled_width,
-                    scaled_height,
-                    WICBitmapInterpolationModeFant,
-                )
-                .ok()?;
-            self.encode_source(&scaler)
-        }
-    }
-
-    unsafe fn encode_source(&self, source: &IWICBitmapSource) -> Option<Vec<u8>> {
-        // SAFETY: caller keeps `source` alive; all COM objects are released before return.
-        unsafe {
-            let (mut width, mut height) = (0u32, 0u32);
-            source.GetSize(&mut width, &mut height).ok()?;
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
-            let encoder = self
-                .factory
-                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
-                .ok()?;
-            encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
-            let mut frame = None;
-            let mut options = None;
-            encoder.CreateNewFrame(&mut frame, &mut options).ok()?;
-            let frame = frame?;
-            frame.Initialize(options.as_ref()).ok()?;
-            frame.SetSize(width, height).ok()?;
-            let mut format = GUID_WICPixelFormat32bppBGRA;
-            frame.SetPixelFormat(&mut format).ok()?;
-            frame.WriteSource(source, std::ptr::null()).ok()?;
-            frame.Commit().ok()?;
-            encoder.Commit().ok()?;
-
-            let mut length = 0u64;
-            stream.Seek(0, STREAM_SEEK_CUR, Some(&mut length)).ok()?;
-            if length == 0 || length > MAX_PNG_BYTES {
-                return None;
-            }
-            stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
-            let mut bytes = vec![0u8; length as usize];
-            let mut read = 0u32;
-            stream
-                .Read(bytes.as_mut_ptr().cast(), length as u32, Some(&mut read))
-                .ok()
-                .ok()?;
-            bytes.truncate(read as usize);
-            (!bytes.is_empty()).then_some(bytes)
-        }
-    }
+    // SAFETY: a successful extraction transfers one private HICON to the
+    // worker thread. Owned releases it once when encoding has finished.
+    (count != 0 && count != u32::MAX && !icon.is_null()).then(|| unsafe { Owned::new(HICON(icon)) })
 }
 
 #[cfg(test)]
@@ -428,52 +285,6 @@ mod tests {
     fn fnv_hash_is_stable_across_builds() {
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
-    }
-
-    #[test]
-    fn downloaded_images_are_scaled_to_the_logo_limit() {
-        use windows::Win32::Graphics::Imaging::WICBitmapCacheOnDemand;
-        let encoder = PngEncoder::new().expect("WIC factory");
-        // SAFETY: the synthetic bitmap lives on this thread for the whole block.
-        let (original, scaled) = unsafe {
-            let bitmap = encoder
-                .factory
-                .CreateBitmap(
-                    512,
-                    256,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapCacheOnDemand,
-                )
-                .expect("synthetic bitmap");
-            let original = encoder
-                .encode_source(&bitmap)
-                .expect("encode synthetic PNG");
-            let scaled = encoder
-                .encode_image_bytes(&original)
-                .expect("scale synthetic PNG");
-            (original, scaled)
-        };
-        assert_eq!(png_size(&encoder, &original), (512, 256));
-        assert_eq!(
-            png_size(&encoder, &scaled),
-            (REMOTE_ICON_PIXELS, REMOTE_ICON_PIXELS / 2)
-        );
-    }
-
-    fn png_size(encoder: &PngEncoder, bytes: &[u8]) -> (u32, u32) {
-        // SAFETY: decoder objects stay on this thread; `bytes` outlives them.
-        unsafe {
-            let stream = encoder.factory.CreateStream().unwrap();
-            stream.InitializeFromMemory(bytes).unwrap();
-            let decoder = encoder
-                .factory
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .unwrap();
-            let frame = decoder.GetFrame(0).unwrap();
-            let (mut width, mut height) = (0, 0);
-            frame.GetSize(&mut width, &mut height).unwrap();
-            (width, height)
-        }
     }
 
     #[test]

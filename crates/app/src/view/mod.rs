@@ -113,6 +113,16 @@ pub fn tray_page(tool: TrayTool) -> Page {
         TrayTool::PowerMouse => Page::PowerMouse,
     }
 }
+/// A current-session row. The id cannot be used to pin another window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedWindow {
+    pub id: crate::controller::always_top::PinId,
+    pub title: String,
+    /// Windows with per-pixel transparency may not expose an opacity.
+    pub opacity: Option<i32>,
+    pub icon: Option<std::sync::Arc<[u8]>>,
+}
+
 /// Everything a settings UI renders, rebuilt by the platform shell from the
 /// application state on each change.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -129,11 +139,14 @@ pub struct Snapshot {
     pub ac_only: bool,
     pub battery_floor: u8,
     pub top_status: String,
+    pub pinned_windows: Vec<PinnedWindow>,
     pub sound: bool,
     pub capturing: Option<CaptureTarget>,
     pub pin_hotkey: String,
     pub opacity_up_hotkey: String,
     pub opacity_down_hotkey: String,
+    pub frame_enabled: bool,
+    pub frame_rounded: bool,
     pub frame_accent: bool,
     pub frame_color: Rgb,
     pub frame_opacity: i32,

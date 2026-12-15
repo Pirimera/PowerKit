@@ -125,6 +125,8 @@ pub struct Preferences {
     pub pin: Hotkey,
     pub opacity_up: Hotkey,
     pub opacity_down: Hotkey,
+    pub frame_enabled: bool,
+    pub frame_rounded: bool,
     pub frame_color: Option<Rgb>,
     pub frame_opacity: i32,
     pub frame_thickness: i32,
@@ -174,6 +176,8 @@ impl Default for Preferences {
             pin: Hotkey::pin_default(),
             opacity_up: Hotkey::opacity_up_default(),
             opacity_down: Hotkey::opacity_down_default(),
+            frame_enabled: true,
+            frame_rounded: true,
             frame_color: None,
             frame_opacity: DEFAULT_FRAME_OPACITY,
             frame_thickness: DEFAULT_FRAME_THICKNESS,
@@ -299,6 +303,8 @@ fn is_known_key(key: &str) -> bool {
         "pin",
         "opacity_up",
         "opacity_down",
+        "frame_enabled",
+        "frame_rounded",
         "frame_color",
         "frame_opacity",
         "frame_thickness",
@@ -377,6 +383,8 @@ fn parse(text: &str) -> io::Result<Loaded> {
     let mut pin = None;
     let mut opacity_up = None;
     let mut opacity_down = None;
+    let mut frame_enabled = None;
+    let mut frame_rounded = None;
     let mut frame_color = None;
     let mut frame_opacity = None;
     let mut frame_thickness = None;
@@ -473,6 +481,12 @@ fn parse(text: &str) -> io::Result<Loaded> {
                 "opacity_up" if opacity_up.is_none() => opacity_up = Some(parse_hotkey(value)?),
                 "opacity_down" if opacity_down.is_none() => {
                     opacity_down = Some(parse_hotkey(value)?)
+                }
+                "frame_enabled" if frame_enabled.is_none() => {
+                    frame_enabled = Some(parse_flag(value)?)
+                }
+                "frame_rounded" if frame_rounded.is_none() => {
+                    frame_rounded = Some(parse_flag(value)?)
                 }
                 "frame_color" if frame_color.is_none() => frame_color = Some(parse_color(value)?),
                 "frame_opacity" if frame_opacity.is_none() => {
@@ -737,6 +751,12 @@ fn parse(text: &str) -> io::Result<Loaded> {
     if let Some(opacity_down) = opacity_down {
         prefs.opacity_down = opacity_down;
     }
+    if let Some(frame_enabled) = frame_enabled {
+        prefs.frame_enabled = frame_enabled;
+    }
+    if let Some(frame_rounded) = frame_rounded {
+        prefs.frame_rounded = frame_rounded;
+    }
     if let Some(frame_color) = frame_color {
         prefs.frame_color = frame_color;
     }
@@ -920,7 +940,7 @@ pub fn encode(prefs: &Preferences) -> String {
     // Writing to a String cannot fail.
     let _ = write!(
         text,
-        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\n{resize}{power_store}{rename}{mouse}{modules}",
+        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_enabled={}\nframe_rounded={}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\n{resize}{power_store}{rename}{mouse}{modules}",
         prefs.display,
         prefs.interval_minutes,
         prefs.always_on_hotkey.mods_mask(),
@@ -940,6 +960,8 @@ pub fn encode(prefs: &Preferences) -> String {
         prefs.opacity_up.key.stored(),
         prefs.opacity_down.mods_mask(),
         prefs.opacity_down.key.stored(),
+        prefs.frame_enabled,
+        prefs.frame_rounded,
         color_value(prefs.frame_color),
         prefs.frame_opacity,
         prefs.frame_thickness,
@@ -965,6 +987,24 @@ mod tests {
             return Err(invalid());
         }
         Ok(loaded.prefs)
+    }
+    #[test]
+    fn border_switches_default_on_and_round_trip_independently() {
+        let old = strict("version=1\nframe_color=0078D4\nframe_thickness=6").unwrap();
+        assert!(old.frame_enabled && old.frame_rounded);
+        for (frame_enabled, frame_rounded) in [(false, true), (true, false), (false, false)] {
+            let prefs = Preferences {
+                frame_enabled,
+                frame_rounded,
+                ..old.clone()
+            };
+            assert_eq!(strict(&encode(&prefs)).unwrap(), prefs);
+        }
+        let bad =
+            decode("version=1\nframe_enabled=false\nframe_enabled=true\nframe_rounded=x").unwrap();
+        assert_eq!(bad.dropped, 2);
+        assert!(!bad.prefs.frame_enabled && bad.prefs.frame_rounded);
+        assert!(bad.prefs.unknown.is_empty());
     }
     #[test]
     fn always_on_durations_keep_old_defaults_and_validate_the_whole_preset_list() {

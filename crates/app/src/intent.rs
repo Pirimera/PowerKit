@@ -5,6 +5,7 @@
 //! platform shell decides how intents travel to the thread that owns the
 //! application state; nothing here names a window message or a widget.
 use crate::command::Command;
+use crate::controller::always_top::PinAction;
 use crate::controller::hotkeys::Slot;
 use crate::controller::settings::{Edit, Tool};
 use crate::controller::{media_renamer, power_store};
@@ -21,6 +22,7 @@ pub enum Intent {
     /// A global shortcut was pressed. It acts on the window in front, where
     /// the same request from the tray acts on the last window used.
     Shortcut(Slot),
+    PinAction(PinAction),
     /// Settings-window opacity in percent.
     ShellOpacity(i32),
     FrameColor(Rgb),
@@ -52,7 +54,7 @@ impl Intent {
             Self::Command(command) => command.tool(),
             Self::Shortcut(slot) => Some(slot.tool()),
             Self::ShellOpacity(_) | Self::Tray(_) | Self::ShowPage(_) => None,
-            Self::FrameColor(_) => Some(Tool::AlwaysTop),
+            Self::FrameColor(_) | Self::PinAction(_) => Some(Tool::AlwaysTop),
             Self::RulerColor(_) => Some(Tool::ScreenRuler),
             Self::Interval(_)
             | Self::Expiry(_)

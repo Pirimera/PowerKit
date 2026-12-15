@@ -112,6 +112,7 @@ What a second platform or UI kit meets first:
 | crates/ui/reactor/src/window/ | WinUI 3 settings shell (windows-reactor): renders `powerkit_app::view::Snapshot` and sends intents through `powerkit_app::ui::Host` |
 | crates/ui/reactor/src/window/pages.rs | Per-tool settings pages composed from shared surfaces |
 | crates/ui/reactor/src/window/always_on.rs | AlwaysOn live status, mode cards, quick actions and duration editors |
+| crates/ui/reactor/src/window/always_top.rs | AlwaysTop pin list and actions for each pinned window |
 | crates/ui/reactor/src/window/store_page.rs | Power Store workspace with a fixed status line, adaptive filters, installed table and confirmation dialog |
 | crates/ui/reactor/src/window/store_catalogue.rs | Expandable catalogue overlay with separate results, selection and an in-place inspector |
 | crates/ui/reactor/src/window/view_helpers.rs | Fluent helpers shared by the Power Store and MediaRenamer pages: icon labels, button rows, sized icons and the virtualized item width filler |
@@ -119,6 +120,7 @@ What a second platform or UI kit meets first:
 | crates/ui/reactor/src/settings_ui.rs | Shared Fluent card/stack/stepper/hotkey/color surfaces for shell and dialogs |
 | crates/ui/reactor/src/winui_host.rs | Claims WinUI HWNDs by explicit `WindowRole`; hide-on-close, start hidden, exit and key capture |
 | crates/platform/windows/src/icons.rs | Branded window and notify-area icons from brand/windows ICOs |
+| crates/platform/windows/src/icon_png.rs | Shared WIC encoding of window and package icons to in-memory PNGs |
 | crates/platform/windows/src/theme.rs | Taskbar popup theme plus app light/dark colors for Win32 overlays |
 | crates/platform/windows/src/startup.rs | Start with Windows: HKCU Run key (`--background`) unpackaged, manifest `StartupTask` on the UI thread when packaged; both keep the shell in the tray |
 | crates/platform/windows/src/recovery.rs | Restart after a crash or hang (`RegisterApplicationRestart`) and the `--restarted` wait for the crashed instance |
@@ -151,7 +153,8 @@ What a second platform or UI kit meets first:
 | crates/app/src/testkit.rs | Fake ports for controller tests (`testkit` feature) |
 | crates/platform/windows/src/awake.rs | AlwaysOn Windows ports (power request, window timer, process handle, clocks); carries out the controller's refresh and notices |
 | crates/platform/windows/src/clock.rs | System and file times as `UtcTicks`; local date/time input for AlwaysOn expiry, end-time labels |
-| crates/platform/windows/src/top/ | PowerToys-aligned pin, border z-order and last eligible window (module map in always-top.md) |
+| crates/platform/windows/src/foreground.rs | Eligible foreground root shared by AlwaysOn and AlwaysTop |
+| crates/platform/windows/src/top/ | PowerToys-aligned pin, restore retries and border z-order (module map in always-top.md) |
 | crates/platform/windows/src/frame.rs | PowerToys FrameDrawer D2D ring for the AlwaysTop border |
 | crates/core/src/screen_ruler.rs | Pure Screen Ruler modes, edge detection, measurement text and per-monitor `Marks` (press, drag, release, right click, copied spans); the overlay only carries out their decisions |
 | crates/platform/windows/src/clipboard.rs | Plain-text clipboard writes (ScreenRuler measurements, PowerStore ids) with a short retry while another app holds the clipboard |
@@ -378,28 +381,37 @@ Both direct and forwarded starts check the Home switch. The caller resolves
 queueing. The owner checks the switch again on dispatch and evaluates the
 power policy and process there. An `off` request remains valid while disabled.
 
-AlwaysTop follows the PowerToys Always On Top pin/border contract for any
-number of windows: `SetProp` plus `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE |
-SWP_NOSIZE)`, a layered D2D frame sized from `DWMWA_EXTENDED_FRAME_BOUNDS`
-inflated by 4 px, drawn with the FrameDrawer ring (half-thickness + 1 px
-inset, accent color, DWM corner radius) and placed immediately behind each
-tracked window. Pinning another window does not unpin the others.
-The AlwaysTop page can rebind the activation and opacity hotkeys; defaults are
-Win+Ctrl+T and Win+Ctrl++ / Win+Ctrl+- with Win+Alt fallbacks if those defaults
-are taken. Opacity still steps between 20% and 100% in 10% increments; unpin
-restores the original layered style. Frame color follows the system accent unless
-the user picks a color; frame opacity and thickness are applied to the D2D ring
-and persisted. Pin and opacity changes play the same Windows Media cues as
-PowerToys when sound is enabled. A WinEvent hook records the last eligible
-foreground window for the tray and reapplies topmost when focus or restore
-drops the flag (PowerToys issues 17332 and 19168). The ring is shown only
-while its window is visible, not minimized and not cloaked (hide, show, cloak,
-minimize and uncloak events plus a 500 ms backup timer). Minimizing hides the
-ring window and restoring shows the same one; it is destroyed only when the pin
-ends. Its D2D frame repaints only when size, color, opacity, thickness or radius
-change. Destroy events match the pinned HWND exactly. Unpinning drops the pin before restoring the window, and releasing
-all pins tries every window. Shutdown releases the D2D factory on the UI
-thread rather than in a thread-local destructor at process exit. Excluded-app lists,
+AlwaysTop gives each pin a unique window property and uses
+`SetWindowPos(HWND_TOPMOST)`. The foreground hook tracks the last eligible
+root for both AlwaysTop and AlwaysOn. The tray check and opacity commands
+refer to that root. The submenu caption summarizes all pins. Defaults are
+Win+Ctrl+T and Win+Ctrl++ / Win+Ctrl+-. A saved shortcut for an enabled tool
+takes priority over an automatic Win+Alt fallback. Opacity steps by ten
+percentage points between 20% and 100%. Only successful changes play sound
+when enabled.
+
+The settings list receives a session-local `PinId`, title, optional opacity
+and optional icon bytes for each active pin. A queued operation can only
+affect the original pin. The shell refreshes the list on pin and opacity
+changes and polls for external changes while the page is visible. The tray
+and list use the same bulk release operation.
+
+The optional layered Direct2D ring sits immediately behind the target. It extends
+`DWMWA_EXTENDED_FRAME_BOUNDS` by the scaled stroke width plus the one-pixel
+FrameDrawer inset. With `frame_rounded` on, it follows the DWM corner
+preference. Turning that switch off gives square corners. Disabling
+`frame_enabled` frees the ring windows and drawing resources without
+releasing pins. Both switches default to on. The border uses the system
+accent or a custom color. Minimized, hidden and cloaked windows keep their
+rings hidden. Only successful draws are cached. Pin-specific WinEvents
+and a shared 500 ms timer repair dropped topmost flags and lost borders.
+Background repairs and unpinning use `SWP_NOACTIVATE`.
+
+Unpinning detaches the ring and notifies the shell. The UI thread restores
+the original layered style, flags, color key, alpha and topmost state.
+Unfinished steps keep their identity marker and retry on the shared timer.
+Release tries every window. Shutdown releases the D2D factory on the UI
+thread after the rings are gone. Excluded-app lists,
 game-mode blocking, system-menu items and UIAccess for elevated windows are
 not implemented. Every window of PowerKit's own process (including the unowned
 WinUI settings window), tool windows, cloaked surfaces and the shell taskbar

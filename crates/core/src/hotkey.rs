@@ -113,7 +113,7 @@ impl Hotkey {
         parts.join("+")
     }
     /// The same chord with Alt instead of Ctrl, tried when a default Win+Ctrl chord is taken.
-    fn alt_fallback(self) -> Option<Self> {
+    pub fn alt_fallback(self) -> Option<Self> {
         if self.ctrl && !self.alt {
             Self::new(self.meta, false, true, self.shift, self.key)
         } else {

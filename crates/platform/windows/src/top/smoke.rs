@@ -16,7 +16,7 @@ pub fn smoke(app: HWND) -> io::Result<()> {
             }
         }
     }
-    forget();
+    foreground::shutdown();
     if toggle_from(app, null_mut()).is_ok() {
         let _ = release();
         return Err(io::Error::other("Aday yokken AlwaysTop açılmamalı"));
@@ -58,10 +58,17 @@ pub fn smoke(app: HWND) -> io::Result<()> {
     if fixture.hwnd.is_null() {
         return Err(io::Error::last_os_error());
     }
-    if pin_window(fixture.hwnd, app)? != Pin::on("AlwaysTop fixture") || !is_topmost(fixture.hwnd) {
+    pin_window(fixture.hwnd, app)?;
+    if session() != Pin::on("AlwaysTop fixture") || !is_topmost(fixture.hwnd) {
         return Err(io::Error::other("AlwaysTop sabitleme uygulanmadı"));
     }
-    if !step_window_opacity(fixture.hwnd, -OPACITY_STEP) || !is_layered(fixture.hwnd) {
+    let rows = pinned_windows();
+    let [row] = rows.as_slice() else {
+        return Err(io::Error::other("AlwaysTop penceresi listede yok"));
+    };
+    act(PinAction::DecreaseOpacity(row.id))?;
+    if pinned_windows().first().and_then(|row| row.opacity) != Some(90) || !is_layered(fixture.hwnd)
+    {
         return Err(io::Error::other("AlwaysTop saydamlık uygulanmadı"));
     }
     let mut alpha = 0u8;
@@ -70,7 +77,7 @@ pub fn smoke(app: HWND) -> io::Result<()> {
     {
         return Err(io::Error::other("AlwaysTop saydamlık uygulanmadı"));
     }
-    unpin_window(fixture.hwnd)?;
+    act(PinAction::Unpin(row.id))?;
     if session().active() || is_topmost(fixture.hwnd) || is_layered(fixture.hwnd) {
         return Err(io::Error::other("AlwaysTop sabitleme geri alınmadı"));
     }
@@ -133,7 +140,7 @@ pub fn smoke(app: HWND) -> io::Result<()> {
     ring_lifecycle(app, &fixture.class, instance)
 }
 /// Ring follows hide, show and cloak; a child's destroy keeps the pin; a destroyed
-/// target is unpinned by the ring timer path. Uses a visible tool window far off
+/// target is unpinned by the shared timer. Uses a visible tool window far off
 /// screen, so nothing appears on the desktop or taskbar.
 fn ring_lifecycle(
     app: HWND,
@@ -199,35 +206,35 @@ fn ring_lifecycle(
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
     }
-    on_event(EVENT_OBJECT_HIDE, hwnd, app);
+    on_event(EVENT_OBJECT_HIDE, hwnd);
     if ring_visible(hwnd) {
         return fail("Gizlenen pencerenin AlwaysTop çerçevesi kaldı");
     }
     unsafe {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-    on_event(EVENT_OBJECT_SHOW, hwnd, app);
+    on_event(EVENT_OBJECT_SHOW, hwnd);
     if !ring_visible(hwnd) {
         return fail("Yeniden gösterilen pencerenin AlwaysTop çerçevesi dönmedi");
     }
     if border_of(hwnd) != border {
         return fail("Gizleme ve gösterme AlwaysTop çerçevesini yeniden oluşturdu");
     }
-    on_event(EVENT_SYSTEM_MINIMIZESTART, hwnd, app);
+    on_event(EVENT_SYSTEM_MINIMIZESTART, hwnd);
     if ring_visible(hwnd) || border_of(hwnd) != border {
         return fail("Simge durumuna küçültülen pencerenin AlwaysTop çerçevesi kaldı");
     }
-    on_event(EVENT_SYSTEM_MINIMIZEEND, hwnd, app);
+    on_event(EVENT_SYSTEM_MINIMIZEEND, hwnd);
     if !ring_visible(hwnd) || border_of(hwnd) != border {
         return fail("Geri yüklenen pencerenin AlwaysTop çerçevesi dönmedi");
     }
     if set_cloak(hwnd, true) {
-        on_event(EVENT_OBJECT_CLOAKED, hwnd, app);
+        on_event(EVENT_OBJECT_CLOAKED, hwnd);
         if ring_visible(hwnd) {
             return fail("Gizlenmiş (cloaked) pencerenin AlwaysTop çerçevesi kaldı");
         }
         set_cloak(hwnd, false);
-        on_event(EVENT_OBJECT_UNCLOAKED, hwnd, app);
+        on_event(EVENT_OBJECT_UNCLOAKED, hwnd);
         if !ring_visible(hwnd) {
             return fail("Cloak kalkınca AlwaysTop çerçevesi dönmedi");
         }
@@ -253,18 +260,71 @@ fn ring_lifecycle(
     if child.is_null() {
         return Err(io::Error::last_os_error());
     }
-    on_event(EVENT_OBJECT_DESTROY, child, app);
+    on_event(EVENT_OBJECT_DESTROY, child);
     unsafe {
         DestroyWindow(child);
     }
     if !tracked(hwnd) {
         return fail("Alt pencerenin kapanması AlwaysTop sabitlemesini kaldırdı");
     }
+    // SAFETY: these are our own off-screen windows on the smoke thread.
+    // Simulate an independently lost ring and a dropped topmost flag.
+    if unsafe { DestroyWindow(border) } == 0 || !border_of(hwnd).is_null() {
+        return fail("AlwaysTop çerçevesi ayrı olarak kapatılamadı");
+    }
+    set_topmost(hwnd, false)?;
+    on_timer();
+    let border = border_of(hwnd);
+    if !ring_visible(hwnd) || !is_topmost(hwnd) {
+        return fail("AlwaysTop zamanlayıcısı çerçeveyi veya sabitlemeyi geri getirmedi");
+    }
+    // SAFETY: the live fixture and its ring both belong to this test thread.
+    if unsafe { GetWindow(border, GW_HWNDPREV) } != hwnd {
+        return fail("AlwaysTop çerçevesi pencerenin hemen arkasında değil");
+    }
+    // Use in-memory preferences only. With borders off even a timer repair
+    // must leave the window pinned without recreating its HWND or drawer.
+    let mut prefs = Preferences {
+        frame_enabled: false,
+        sound: false,
+        ..Default::default()
+    };
+    apply_prefs(&prefs)?;
+    set_topmost(hwnd, false)?;
+    on_timer();
+    if live(border)
+        || !is_topmost(hwnd)
+        || with_pin(hwnd, |pin| pin.border.is_null() && pin.drawer.is_none()) != Some(true)
+    {
+        return fail("Kenarlık kapatıldığında AlwaysTop sabitlemesi veya çizim kaynakları hatalı");
+    }
+    prefs.frame_enabled = true;
+    prefs.frame_rounded = false;
+    apply_prefs(&prefs)?;
+    let border = border_of(hwnd);
+    if !ring_visible(hwnd) {
+        return fail("Düz köşeli AlwaysTop kenarlığı gösterilmedi");
+    }
+    prefs.frame_rounded = true;
+    apply_prefs(&prefs)?;
+    if border_of(hwnd) != border || !ring_visible(hwnd) {
+        return fail("Köşe ayarı değiştirildiğinde AlwaysTop kenarlığı kayboldu");
+    }
+    act(PinAction::UnpinAll)?;
+    if live(border) || is_topmost(hwnd) || !pinned_windows().is_empty() {
+        return fail("Toplu bırakma sonrasında pencere sabit kaldı");
+    }
+    pin_window(hwnd, app)?;
+    let border = border_of(hwnd);
+    if !ring_visible(hwnd) {
+        return fail("Yeniden sabitlenen pencerenin kenarlığı yok");
+    }
+    // SAFETY: destroy the owned target first to test cleanup on the next tick.
     unsafe {
         DestroyWindow(hwnd);
     }
-    // The ring's backup timer calls sync_border with the now-dead target.
-    sync_border(hwnd);
+    // Drive the shared maintenance timer with the now-dead target.
+    on_timer();
     if tracked(hwnd) || live(border) || session().active() {
         return fail("Kapanan pencerenin AlwaysTop çerçevesi kaldı");
     }

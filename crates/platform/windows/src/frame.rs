@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 use windows::{
     Win32::{
-        Foundation::{D2DERR_RECREATE_TARGET, HWND as D2D_HWND, RECT as D2D_RECT},
+        Foundation::HWND as D2D_HWND,
         Graphics::{
             Direct2D::{
                 Common::{
@@ -23,11 +23,14 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Dwm::{
-        DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND,
-        DWMWCP_ROUNDSMALL, DwmGetColorizationColor, DwmGetWindowAttribute,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+        DwmGetColorizationColor, DwmGetWindowAttribute,
     },
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
+    UI::HiDpi::GetDpiForWindow,
 };
+/// FrameDrawer keeps this many transparent pixels outside its stroke. The
+/// border HWND must reserve them in addition to the requested visible width.
+pub(crate) const OUTER_INSET: i32 = 1;
 thread_local! {
     static FACTORY: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) };
 }
@@ -61,44 +64,41 @@ impl PaintKey {
         }
     }
 }
-/// Whether a paint with `next` must reach D2D, given what the window last showed.
-fn needs_paint(last: Option<PaintKey>, next: PaintKey) -> bool {
-    last != Some(next)
+/// A failed draw may have overwritten the old pixels. Retry even if the next
+/// request has exactly the same dimensions, colour and corner radius.
+fn paint_if_changed(
+    last: Option<PaintKey>,
+    next: PaintKey,
+    draw: impl FnOnce() -> bool,
+) -> Option<PaintKey> {
+    (last == Some(next) || draw()).then_some(next)
 }
 impl FrameDrawer {
-    pub fn create(window: HWND) -> Option<Self> {
-        let mut drawer = Self {
+    pub(crate) fn new(window: HWND) -> Self {
+        Self {
             window,
             target: None,
             brush: None,
             size: D2D_SIZE_U::default(),
             painted: None,
-        };
-        if drawer.ensure_targets(pixel_size(window)?) {
-            Some(drawer)
-        } else {
-            None
         }
     }
-    pub fn paint(&mut self, frame: RECT, rgb: u32, alpha: f32, thickness: i32, radius: f32) {
-        let Some(size) = pixel_size(self.window).or_else(|| Some(rect_size(frame))) else {
-            return;
-        };
-        if !self.ensure_targets(size) {
-            return;
-        }
+    /// The caller has positioned the borderless popup, so its local rectangle
+    /// is already the physical pixel size required by the render target.
+    pub(crate) fn paint(
+        &mut self,
+        frame: RECT,
+        rgb: u32,
+        alpha: f32,
+        thickness: i32,
+        radius: f32,
+    ) -> bool {
         let key = PaintKey::new(frame, rgb, alpha, thickness, radius);
-        if !needs_paint(self.painted, key) {
-            return;
-        }
-        let color = convert_color(rgb, alpha);
-        if let Some(brush) = &self.brush {
-            unsafe {
-                brush.SetColor(&color);
-            }
-        }
-        self.render(scene(frame, color, thickness, radius));
-        self.painted = Some(key);
+        self.painted = paint_if_changed(self.painted, key, || {
+            self.ensure_targets(rect_size(frame))
+                && self.render(frame, convert_color(rgb, alpha), thickness, radius)
+        });
+        self.painted.is_some()
     }
     /// Forces the next paint to reach D2D, for a ring that was hidden and shown again.
     pub fn invalidate(&mut self) {
@@ -109,16 +109,15 @@ impl FrameDrawer {
         {
             return true;
         }
-        // Resizing or recreating the target clears what the window showed.
-        self.painted = None;
+        // SAFETY: the UI thread owns the render target and the size lives for the call.
         if let Some(target) = &self.target
             && unsafe { target.Resize(&size) }.is_ok()
         {
             self.size = size;
             return true;
         }
-        self.target = None;
         self.brush = None;
+        self.target = None;
         let Some(factory) = factory() else {
             return false;
         };
@@ -142,10 +141,12 @@ impl FrameDrawer {
         let Some(target) = target else {
             return false;
         };
-        unsafe {
+        // SAFETY: this live UI-thread target creates and owns the brush's resources.
+        let brush = unsafe {
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)
         }
-        let brush = unsafe { target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None) }.ok();
+        .ok();
         let Some(brush) = brush else {
             return false;
         };
@@ -154,51 +155,33 @@ impl FrameDrawer {
         self.size = size;
         true
     }
-    fn render(&mut self, scene: Scene) {
+    fn render(&mut self, frame: RECT, color: D2D1_COLOR_F, thickness: i32, radius: f32) -> bool {
         let (Some(target), Some(brush)) = (&self.target, &self.brush) else {
-            return;
+            return false;
         };
-        let Some(factory) = factory() else {
-            return;
+        // Do not clear the frame until we know its replacement can be drawn.
+        let Some(geometry) =
+            factory().and_then(|factory| border_geometry(&factory, frame, thickness, radius))
+        else {
+            return false;
         };
-        unsafe {
+        // SAFETY: this UI-thread drawer keeps its target, compatible brush and
+        // geometry alive through the complete BeginDraw/EndDraw pair.
+        let result = unsafe {
+            brush.SetColor(&color);
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F::default()));
+            target.FillGeometry(&geometry, brush, None);
+            target.EndDraw(None, None)
+        };
+        if result.is_err() {
+            // This also handles D2DERR_RECREATE_TARGET. Rebuild the pair on the
+            // next sync rather than reusing a potentially lost device.
+            self.brush = None;
+            self.target = None;
+            return false;
         }
-        if let Some(geometry) = border_geometry(&factory, &scene) {
-            unsafe {
-                target.FillGeometry(&geometry, brush, None);
-            }
-        }
-        match unsafe { target.EndDraw(None, None) } {
-            Err(error) if error.code() == D2DERR_RECREATE_TARGET => {
-                self.target = None;
-                self.brush = None;
-                self.size = D2D_SIZE_U::default();
-            }
-            _ => {}
-        }
-    }
-}
-#[derive(Clone, Copy)]
-struct Scene {
-    rect: Option<D2D_RECT_F>,
-    rounded: Option<D2D1_ROUNDED_RECT>,
-    thickness: i32,
-}
-fn scene(frame: RECT, _color: D2D1_COLOR_F, thickness: i32, radius: f32) -> Scene {
-    if radius != 0.0 {
-        Scene {
-            rect: None,
-            rounded: Some(convert_rounded(frame, thickness, radius)),
-            thickness,
-        }
-    } else {
-        Scene {
-            rect: Some(convert_rect(frame, thickness)),
-            rounded: None,
-            thickness,
-        }
+        true
     }
 }
 /// Releases the cached factory on the UI thread during shutdown, after every ring
@@ -210,39 +193,17 @@ pub fn release_factory() {
 }
 fn factory() -> Option<ID2D1Factory> {
     FACTORY.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = unsafe {
-                D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_MULTI_THREADED, None)
-            }
-            .ok();
+        if let Some(existing) = slot.borrow().as_ref() {
+            return Some(existing.clone());
         }
-        slot.clone()
+        // SAFETY: D2D returns an owned factory. Hold no borrow across creation
+        // because the UI thread can dispatch another window message.
+        let created =
+            unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }
+                .ok()?;
+        let mut slot = slot.borrow_mut();
+        Some(slot.get_or_insert_with(|| created.clone()).clone())
     })
-}
-fn pixel_size(hwnd: HWND) -> Option<D2D_SIZE_U> {
-    let mut rect = D2D_RECT::default();
-    if unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-            (&raw mut rect).cast(),
-            std::mem::size_of::<D2D_RECT>() as u32,
-        )
-    } == 0
-    {
-        return Some(rect_size(RECT {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        }));
-    }
-    let mut client = RECT::default();
-    if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
-        return Some(rect_size(client));
-    }
-    None
 }
 fn rect_size(rect: RECT) -> D2D_SIZE_U {
     D2D_SIZE_U {
@@ -258,92 +219,72 @@ fn convert_color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
         a: alpha,
     }
 }
-pub fn convert_rect(rect: RECT, thickness: i32) -> D2D_RECT_F {
-    let half = thickness as f32 / 2.0;
+fn inset_rect(rect: D2D_RECT_F, amount: f32) -> D2D_RECT_F {
     D2D_RECT_F {
-        left: rect.left as f32 + half + 1.0,
-        top: rect.top as f32 + half + 1.0,
-        right: rect.right as f32 - half - 1.0,
-        bottom: rect.bottom as f32 - half - 1.0,
+        left: rect.left + amount,
+        top: rect.top + amount,
+        right: rect.right - amount,
+        bottom: rect.bottom - amount,
     }
 }
-pub fn convert_rounded(rect: RECT, thickness: i32, radius: f32) -> D2D1_ROUNDED_RECT {
-    D2D1_ROUNDED_RECT {
-        rect: convert_rect(rect, thickness),
-        radiusX: radius,
-        radiusY: radius,
+pub fn convert_rect(rect: RECT, thickness: i32) -> D2D_RECT_F {
+    inset_rect(
+        D2D_RECT_F {
+            left: rect.left as f32,
+            top: rect.top as f32,
+            right: rect.right as f32,
+            bottom: rect.bottom as f32,
+        },
+        thickness as f32 / 2.0 + OUTER_INSET as f32,
+    )
+}
+fn rectangle_geometry(
+    factory: &ID2D1Factory,
+    rect: D2D_RECT_F,
+    radius: f32,
+) -> Option<ID2D1Geometry> {
+    // SAFETY: the factory is held on the UI thread and copies the local
+    // rectangle during creation. The returned geometry owns its COM reference.
+    unsafe {
+        if radius > 0.0 {
+            factory
+                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                })
+                .ok()?
+                .cast()
+                .ok()
+        } else {
+            factory.CreateRectangleGeometry(&rect).ok()?.cast().ok()
+        }
     }
 }
-fn border_geometry(factory: &ID2D1Factory, scene: &Scene) -> Option<ID2D1Geometry> {
-    let half = scene.thickness as f32 / 2.0;
-    let (outer, inner) = if let Some(border) = scene.rounded {
-        let outer_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: border.rect.left - half,
-                top: border.rect.top - half,
-                right: border.rect.right + half,
-                bottom: border.rect.bottom + half,
-            },
-            radiusX: border.radiusX + half,
-            radiusY: border.radiusY + half,
-        };
-        let inner_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: border.rect.left + half,
-                top: border.rect.top + half,
-                right: border.rect.right - half,
-                bottom: border.rect.bottom - half,
-            },
-            radiusX: (border.radiusX - half).max(0.0),
-            radiusY: (border.radiusY - half).max(0.0),
-        };
-        let outer = unsafe { factory.CreateRoundedRectangleGeometry(&outer_rect) }
-            .ok()?
-            .cast::<ID2D1Geometry>()
-            .ok()?;
-        if inner_rect.rect.left >= inner_rect.rect.right
-            || inner_rect.rect.top >= inner_rect.rect.bottom
-        {
-            return Some(outer);
-        }
-        let inner = unsafe { factory.CreateRoundedRectangleGeometry(&inner_rect) }
-            .ok()?
-            .cast::<ID2D1Geometry>()
-            .ok()?;
-        (outer, inner)
-    } else {
-        let border = scene.rect?;
-        let outer_rect = D2D_RECT_F {
-            left: border.left - half,
-            top: border.top - half,
-            right: border.right + half,
-            bottom: border.bottom + half,
-        };
-        let inner_rect = D2D_RECT_F {
-            left: border.left + half,
-            top: border.top + half,
-            right: border.right - half,
-            bottom: border.bottom - half,
-        };
-        let outer = unsafe { factory.CreateRectangleGeometry(&outer_rect) }
-            .ok()?
-            .cast::<ID2D1Geometry>()
-            .ok()?;
-        if inner_rect.left >= inner_rect.right || inner_rect.top >= inner_rect.bottom {
-            return Some(outer);
-        }
-        let inner = unsafe { factory.CreateRectangleGeometry(&inner_rect) }
-            .ok()?
-            .cast::<ID2D1Geometry>()
-            .ok()?;
-        (outer, inner)
-    };
+fn border_geometry(
+    factory: &ID2D1Factory,
+    frame: RECT,
+    thickness: i32,
+    radius: f32,
+) -> Option<ID2D1Geometry> {
+    let center = convert_rect(frame, thickness);
+    let half = thickness as f32 / 2.0;
+    let outer_radius = if radius > 0.0 { radius + half } else { 0.0 };
+    let outer = rectangle_geometry(factory, inset_rect(center, -half), outer_radius)?;
+    let inner = inset_rect(center, half);
+    if inner.left >= inner.right || inner.top >= inner.bottom {
+        return Some(outer);
+    }
+    let inner = rectangle_geometry(factory, inner, (radius - half).max(0.0))?;
+    // SAFETY: both geometries belong to this factory and remain live for the
+    // call. The returned group holds its own references to them.
     unsafe { factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(outer), Some(inner)]) }
         .ok()?
         .cast()
         .ok()
 }
 pub fn scale_factor(hwnd: HWND) -> f32 {
+    // SAFETY: this handle-only query returns zero for a stale window.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let dpi = if dpi == 0 { 96 } else { dpi };
     dpi as f32 / 96.0
@@ -355,8 +296,9 @@ pub fn corners_radius(preference: i32) -> i32 {
         _ => 0,
     }
 }
-pub fn corner_radius(hwnd: HWND) -> f32 {
+pub(crate) fn corner_radius(hwnd: HWND, scale: f32) -> f32 {
     let mut preference = -1i32;
+    // SAFETY: preference is a writable DWORD on this thread for the call.
     unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -365,7 +307,7 @@ pub fn corner_radius(hwnd: HWND) -> f32 {
             4,
         );
     }
-    corners_radius(preference) as f32 * scale_factor(hwnd)
+    corners_radius(preference) as f32 * scale
 }
 pub fn accent_color() -> u32 {
     if let Ok(settings) = windows::UI::ViewManagement::UISettings::new()
@@ -375,6 +317,7 @@ pub fn accent_color() -> u32 {
     }
     let mut color = 0u32;
     let mut opaque = 0i32;
+    // SAFETY: both output pointers refer to live local values of the requested size.
     if unsafe { DwmGetColorizationColor(&mut color, &mut opaque) } == 0 {
         let r = (color >> 16) & 0xff;
         let g = (color >> 8) & 0xff;
@@ -427,39 +370,41 @@ mod tests {
     #[test]
     fn first_paint_and_any_changed_input_reach_d2d() {
         let first = key(200, 1.0);
-        assert!(needs_paint(None, first));
-        assert!(needs_paint(Some(first), key(201, 1.0)), "size");
-        assert!(needs_paint(Some(first), key(200, 0.5)), "alpha");
-        let recolored = PaintKey::new(
-            RECT {
-                left: 0,
-                top: 0,
-                right: 200,
-                bottom: 50,
+        assert_eq!(paint_if_changed(None, first, || true), Some(first));
+        for next in [
+            key(201, 1.0),
+            key(200, 0.5),
+            PaintKey {
+                height: 55,
+                ..first
             },
-            0x0000_ff00,
-            1.0,
-            4,
-            8.0,
-        );
-        assert!(needs_paint(Some(first), recolored), "color");
-        let thicker = PaintKey::new(
-            RECT {
-                left: 0,
-                top: 0,
-                right: 200,
-                bottom: 50,
+            PaintKey {
+                rgb: 0x0000_ff00,
+                ..first
             },
-            0x00d4_7800,
-            1.0,
-            6,
-            8.0,
-        );
-        assert!(needs_paint(Some(first), thicker), "thickness");
+            PaintKey {
+                thickness: 6,
+                ..first
+            },
+            PaintKey {
+                radius: 4.0_f32.to_bits(),
+                ..first
+            },
+        ] {
+            assert_eq!(paint_if_changed(Some(first), next, || true), Some(next));
+        }
     }
     #[test]
-    fn identical_inputs_skip_the_repaint() {
-        let first = key(200, 1.0);
-        assert!(!needs_paint(Some(first), key(200, 1.0)));
+    fn failed_draw_retries_the_same_frame_then_skips_repeats() {
+        let old = key(200, 1.0);
+        let next = key(200, 0.5);
+        let failed = paint_if_changed(Some(old), next, || false);
+        assert_eq!(failed, None);
+        let retried = paint_if_changed(failed, next, || true);
+        assert_eq!(retried, Some(next));
+        assert_eq!(
+            paint_if_changed(retried, next, || panic!("unexpected repaint")),
+            retried
+        );
     }
 }

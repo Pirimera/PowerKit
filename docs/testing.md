@@ -102,20 +102,45 @@ window. They are not a substitute for real sleep or installed-package testing.
 
 ### AlwaysTop
 
-- AlwaysTop is a submenu whose root label names the pinned window; the check
-  pins the last focused eligible window, not the top z-order Explorer window.
-  Pinning a second window must leave the first pinned.
-  The AlwaysTop page can assign activation and opacity hotkeys and set frame
-  color, opacity and thickness. Defaults are Win+Ctrl+T and Win+Ctrl++ /
-  Win+Ctrl+- (or the fallback shown in the menu). The shortcut pins the
-  foreground window and draws the configured frame immediately behind it,
-  matching PowerToys.
-  File Explorer must stay
-  above other apps with that frame; the pin is reapplied if the shell drops
-  topmost. Unpin with the same check or shortcut, by closing that window, or
-  by exiting PowerKit. A new launch must start unpinned. Win+Ctrl++ / Win+Ctrl+-
-  must change only the pinned window's opacity and restore it on unpin. The
-  Ses çal check should play or silence the pin and opacity cues and persist.
+- Pin File Explorer with Win+Ctrl+T, focus an unpinned Notepad window and
+  open the tray. The submenu should name Explorer, with **Keep window on
+  top** unchecked and both opacity commands disabled. Use the check to pin
+  Notepad. Both windows should stay pinned. Focus each in turn and verify
+  that tray opacity changes affect only the last focused window.
+- Open **Pinned windows** from the AlwaysTop tray submenu. Check the icons
+  and titles. Change a title and check the list follows. Minimize one
+  window, then use **Show** on that row. Verify that the intended window
+  comes forward. Change each row's opacity independently. Unpin one,
+  pin it again and try **Unpin all** from both the list and tray. Windows
+  should stay open and regain their previous opacity and topmost state.
+- With two pins, turn **Show border** off. The rings and their settings
+  should disappear while the pins and opacity controls still work. Add a
+  third pin, restore the borders and toggle **Rounded corners**. Verify
+  the saved appearance after restarting with no pins, then pin a window.
+- Keep the Always Top page visible and close one of two pinned windows.
+  Confirm the page and tray tooltip change from a count to the remaining
+  title, then clear the pin status when the last window closes. No settings
+  edit or reopening of the page should be needed.
+- Change the border color, opacity and thickness. Try 1, 4 and 32 px while
+  moving a window between displays at different scales. The frame should
+  stay immediately behind the window, hide on minimize and return on
+  restore. Switch between Explorer and another topmost window. Check that
+  Explorer keeps its pin and the app you switch to keeps focus.
+- Check Win+Ctrl+- and Win+Ctrl++ from 100% down to 20% and back. Verify
+  the direction of the tray and settings labels in all three languages.
+  Toggle **Play sound** and check pin, unpin and opacity cues, including
+  after a restart. A step at either limit should be silent.
+- With another app holding Win+Ctrl+T, verify the Win+Alt+T fallback.
+  Pin a window and lower its opacity to 80%.
+  Assign Win+Alt+T to **Increase opacity**. The pin card should name
+  that command. Focus the window and confirm Win+Alt+T raises it to 90%.
+  Release Win+Ctrl+T and restart PowerKit. Check that both shortcuts work.
+- Use a disposable window already set to stay on top or partly transparent.
+  Pin it, change its opacity and unpin it. Check that the original settings
+  return. Repeat by switching AlwaysTop off on Home and by exiting PowerKit.
+  On a test window that temporarily refuses restoration, check that the
+  border disappears, the error appears once and restoration finishes after
+  the refusal ends. A new launch must start without pins.
 
 ### ScreenRuler
 

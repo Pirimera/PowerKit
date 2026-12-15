@@ -25,6 +25,7 @@ pub enum Command {
     Extend,
     ToggleDisplay,
     TogglePin,
+    UnpinAll,
     ToggleSound,
     OpacityUp,
     OpacityDown,
@@ -68,6 +69,8 @@ const BIND: Option<Command> = Some(Command::BindProcess);
 const EXTEND: Option<Command> = Some(Command::Extend);
 const DISPLAY: Option<Command> = Some(Command::ToggleDisplay);
 const PIN: Option<Command> = Some(Command::TogglePin);
+const PIN_LIST: Option<Command> = Some(Command::OpenPage(Tool::AlwaysTop));
+const UNPIN_ALL: Option<Command> = Some(Command::UnpinAll);
 const SOUND: Option<Command> = Some(Command::ToggleSound);
 const OPACITY_UP: Option<Command> = Some(Command::OpacityUp);
 const OPACITY_DOWN: Option<Command> = Some(Command::OpacityDown);
@@ -226,7 +229,12 @@ fn always_on_entries(menu: &AlwaysOnMenu<'_>, t: &Strings) -> Vec<Entry> {
     entries
 }
 pub struct AlwaysTopMenu<'a> {
+    /// Summary of every pin, for the submenu label.
     pub pin: &'a Pin,
+    /// The remembered target is eligible for the pin command.
+    pub can_pin: bool,
+    /// The remembered target itself is pinned.
+    pub target_pinned: bool,
     pub sound: bool,
 }
 #[derive(Clone, Copy)]
@@ -404,16 +412,25 @@ fn tool_entry(tool: TrayTool, menus: &Menus<'_>, t: &Strings) -> Entry {
         .with_hint(keys.always_on),
         TrayTool::AlwaysTop => {
             let always_top = &menus.always_top;
-            let pinned = always_top.pin.active();
+            let pinned = always_top.target_pinned;
             submenu(
                 always_top_root_label(always_top.pin, t),
                 vec![
-                    item(PIN, t.tray_pin, Mark::Check(pinned), true).with_hint(keys.pin),
+                    item(PIN, t.tray_pin, Mark::Check(pinned), always_top.can_pin)
+                        .with_hint(keys.pin),
                     item(SOUND, t.sound, Mark::Check(always_top.sound), true),
                     Entry::Separator,
                     item(OPACITY_UP, t.hotkey_op_up, Mark::None, pinned).with_hint(keys.opacity_up),
                     item(OPACITY_DOWN, t.hotkey_op_down, Mark::None, pinned)
                         .with_hint(keys.opacity_down),
+                    Entry::Separator,
+                    item(PIN_LIST, t.pinned_windows, Mark::None, true),
+                    item(
+                        UNPIN_ALL,
+                        t.pin_remove_all,
+                        Mark::None,
+                        always_top.pin.active(),
+                    ),
                 ],
             )
         }
@@ -454,6 +471,12 @@ pub fn entries(menus: Menus<'_>) -> Vec<Entry> {
 mod tests {
     use super::*;
     use powerkit_core::always_on::IntervalOrigin;
+    const NO_PINS: AlwaysTopMenu<'static> = AlwaysTopMenu {
+        pin: &Pin::Off,
+        can_pin: true,
+        target_pinned: false,
+        sound: true,
+    };
     fn root_commands(entries: &[Entry]) -> Vec<Option<Command>> {
         entries
             .iter()
@@ -513,10 +536,7 @@ mod tests {
                 interval_minutes: 195,
                 status,
             },
-            always_top: AlwaysTopMenu {
-                pin: &Pin::Off,
-                sound: true,
-            },
+            always_top: NO_PINS,
             ruler: ScreenRulerMenu { active: false },
             power_store: PowerStoreMenu {
                 updates: None,
@@ -530,7 +550,7 @@ mod tests {
             lang: UiLanguage::Turkish,
         })
     }
-    fn always_top_menu(pin: &Pin, hotkey: Option<&str>, sound: bool) -> Vec<Entry> {
+    fn always_top_menu(always_top: AlwaysTopMenu<'_>, hotkey: Option<&str>) -> Vec<Entry> {
         entries(Menus {
             always_on: AlwaysOnMenu {
                 view: AlwaysOnView::default(),
@@ -538,7 +558,7 @@ mod tests {
                 interval_minutes: 60,
                 status: "",
             },
-            always_top: AlwaysTopMenu { pin, sound },
+            always_top,
             ruler: ScreenRulerMenu { active: false },
             power_store: PowerStoreMenu {
                 updates: None,
@@ -624,10 +644,7 @@ mod tests {
                 interval_minutes: 60,
                 status: "AlwaysOn",
             },
-            always_top: AlwaysTopMenu {
-                pin: &Pin::Off,
-                sound: true,
-            },
+            always_top: NO_PINS,
             ruler,
             power_store: PowerStoreMenu {
                 updates: None,
@@ -727,10 +744,7 @@ mod tests {
                 interval_minutes: 60,
                 status: "AlwaysOn",
             },
-            always_top: AlwaysTopMenu {
-                pin: &Pin::Off,
-                sound: true,
-            },
+            always_top: NO_PINS,
             ruler: ScreenRulerMenu { active: false },
             power_store: PowerStoreMenu {
                 updates: None,
@@ -879,7 +893,7 @@ mod tests {
             media_renamer_entry(RenamerStatus::Applying, t),
             Entry::Submenu { label, .. } if label == "Media Renamer"
         ));
-        let always_top = always_top_menu(&Pin::Off, None, true);
+        let always_top = always_top_menu(NO_PINS, None);
         assert!(matches!(
             &always_top[4],
             Entry::Submenu { label, .. } if label == "Media Renamer (2)"
@@ -887,8 +901,16 @@ mod tests {
     }
     #[test]
     fn always_top_uses_status_label_and_pin_check() {
-        let off = always_top_menu(&Pin::Off, Some("Win+Ctrl+T"), true);
-        let on = always_top_menu(&Pin::on("Notepad"), None, false);
+        let off = always_top_menu(NO_PINS, Some("Win+Ctrl+T"));
+        let on = always_top_menu(
+            AlwaysTopMenu {
+                pin: &Pin::on("Notepad"),
+                can_pin: true,
+                target_pinned: true,
+                sound: false,
+            },
+            None,
+        );
         let t = UiLanguage::Turkish.strings();
         assert!(matches!(
             always_top(&off),
@@ -905,6 +927,9 @@ mod tests {
                         Entry::Separator,
                         Entry::Item { command: OPACITY_UP, enabled: false, .. },
                         Entry::Item { command: OPACITY_DOWN, enabled: false, .. },
+                        Entry::Separator,
+                        Entry::Item { command: PIN_LIST, enabled: true, .. },
+                        Entry::Item { command: UNPIN_ALL, enabled: false, .. },
                     ]
                         // The key moved from the label into the hover hint.
                         if label == "Pencereyi üstte tut" && hint == "Win+Ctrl+T"
@@ -925,9 +950,42 @@ mod tests {
                         Entry::Separator,
                         Entry::Item { command: OPACITY_UP, enabled: true, .. },
                         Entry::Item { command: OPACITY_DOWN, enabled: true, .. },
+                        Entry::Separator,
+                        Entry::Item { command: PIN_LIST, enabled: true, .. },
+                        Entry::Item { command: UNPIN_ALL, enabled: true, .. },
                     ]
                 )
         ));
+    }
+    #[test]
+    fn a_different_pin_allows_bulk_removal_but_never_targeted_opacity() {
+        for can_pin in [true, false] {
+            let menu = always_top_menu(
+                AlwaysTopMenu {
+                    pin: &Pin::on("Notepad"),
+                    can_pin,
+                    ..NO_PINS
+                },
+                None,
+            );
+            let Entry::Submenu { label, entries, .. } = always_top(&menu) else {
+                panic!("AlwaysTop submenu missing");
+            };
+            assert_eq!(label, "AlwaysTop açık (Notepad)");
+            assert!(matches!(
+                entries.as_slice(),
+                [
+                    Entry::Item { command: PIN, mark: Mark::Check(false), enabled, .. },
+                    Entry::Item { command: SOUND, enabled: true, .. },
+                    Entry::Separator,
+                    Entry::Item { command: OPACITY_UP, enabled: false, .. },
+                    Entry::Item { command: OPACITY_DOWN, enabled: false, .. },
+                    Entry::Separator,
+                    Entry::Item { command: PIN_LIST, enabled: true, .. },
+                    Entry::Item { command: UNPIN_ALL, enabled: true, .. },
+                ] if *enabled == can_pin
+            ));
+        }
     }
     #[test]
     fn always_on_uses_radio_group_and_display_check() {

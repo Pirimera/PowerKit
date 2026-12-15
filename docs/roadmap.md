@@ -50,10 +50,10 @@ not known; check by hand if no pull request arrives.
 
 ## Tools
 
-- **AlwaysTop** (see [design](always-top.md)): settings parity with PowerToys
-  (border and rounded-corner toggles, excluded apps, Game Mode block). The
-  title-bar system menu item and UIAccess for elevated windows stay separate
-  product decisions. Click-through and a pin list are backlog only.
+- **AlwaysTop** (see [design](always-top.md)) has a pin list and controls for
+  border visibility and corner shape. Excluded apps, Game Mode blocking and
+  click-through remain on the backlog. The title-bar system menu item and
+  UIAccess for elevated windows stay separate product decisions.
 - **ImageResizer:** multi-frame GIF and TIFF, a preset editor and AI upscaling
   are not implemented. Unpackaged builds register the classic Explorer verb
   and a per-user sparse package at runtime, which may remain after the build

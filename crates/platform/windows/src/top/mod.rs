@@ -1,25 +1,33 @@
-//! UI-thread topmost ownership. HWND values are used only while IsWindow is true.
+//! UI-thread topmost ownership. A per-pin property identifies each window lifetime.
 //! Pin lifecycle, state and public commands; the module map is in docs/always-top.md.
 //!
 //! The `powerkit_app` AlwaysTop controller decides which window a command acts
 //! on and whether it pins or unpins. This module is its Windows port
 //! ([`Desktop`]): it owns the pins, their frames and their transparency.
 mod border;
-mod eligibility;
 mod hook;
+mod icon;
+mod list;
 mod opacity;
+mod pin;
 mod smoke;
+use crate::foreground::{self, cloaked, eligible, live, own_process, owned_by, root_window};
 use border::*;
-use eligibility::*;
 use hook::*;
+pub use hook::{on_timer, poll};
+pub use list::{act, pinned_windows, refresh_list};
 pub use opacity::step_foreground_opacity;
 pub use opacity::step_tray_opacity;
 use opacity::*;
-use powerkit_app::controller::always_top::{Controller, Cue, Error, WindowId};
+use pin::*;
+use powerkit_app::controller::always_top::{Controller, Cue, Error, PinAction, PinId, WindowId};
 use powerkit_app::ports::PinnableWindows;
+use powerkit_app::view::PinnedWindow;
+#[cfg(test)]
+use powerkit_core::always_top::OPACITY_STEP;
 use powerkit_core::always_top::{
-    DEFAULT_FRAME_OPACITY, DEFAULT_FRAME_THICKNESS, MAX_OPACITY, MIN_OPACITY, OPACITY_STEP, Pin,
-    alpha_from_percent, percent_from_alpha,
+    DEFAULT_FRAME_OPACITY, DEFAULT_FRAME_THICKNESS, MAX_OPACITY, Pin, alpha_from_percent,
+    percent_from_alpha,
 };
 use powerkit_core::settings::Preferences;
 pub use smoke::smoke;
@@ -28,28 +36,25 @@ use windows_sys::Win32::{
     Foundation::{ERROR_CLASS_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::{
         Dwm::{
-            DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_CLOAKED,
-            DWMWA_EXCLUDED_FROM_PEEK, DWMWA_EXTENDED_FRAME_BOUNDS, DwmEnableBlurBehindWindow,
-            DwmGetWindowAttribute, DwmSetWindowAttribute,
+            DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_EXCLUDED_FROM_PEEK,
+            DWMWA_EXTENDED_FRAME_BOUNDS, DwmEnableBlurBehindWindow, DwmGetWindowAttribute,
+            DwmSetWindowAttribute,
         },
         Gdi::{CreateRectRgn, DeleteObject},
     },
     Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT},
-    System::{
-        LibraryLoader::GetModuleHandleW, SystemInformation::GetWindowsDirectoryW,
-        Threading::GetCurrentProcessId,
-    },
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetWindowsDirectoryW},
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent},
         WindowsAndMessaging::*,
     },
 };
-const BORDER_TIMER: usize = 123;
+pub const TIMER: usize = 123;
+pub const CHANGED: u32 = WM_APP + 17;
 const BORDER_CLASS: &str = "PowerKit.AlwaysTop.Border";
 thread_local! {
     static PIN: RefCell<PinState> = RefCell::new(PinState::default());
-    /// Decides targets and toggles. Its state is in cells, so the window-event
-    /// hook may reach it while a command is still being carried out.
+    /// Commands and callbacks may reenter on the UI thread.
     static TOP: Controller = const { Controller::new() };
 }
 fn id(hwnd: HWND) -> WindowId {
@@ -75,7 +80,11 @@ impl Desktop {
 }
 impl PinnableWindows for Desktop {
     fn foreground(&self) -> Option<WindowId> {
+        // SAFETY: reads the borrowed foreground handle on the UI thread.
         id_of(root_window(unsafe { GetForegroundWindow() }))
+    }
+    fn remembered(&self) -> Option<WindowId> {
+        id_of(foreground::remembered(self.app))
     }
     fn is_own(&self, window: WindowId) -> bool {
         let hwnd = hwnd_of(window);
@@ -84,23 +93,49 @@ impl PinnableWindows for Desktop {
     fn eligible(&self, window: WindowId) -> bool {
         eligible(hwnd_of(window), self.app)
     }
-    fn is_live(&self, window: WindowId) -> bool {
-        live(hwnd_of(window))
-    }
     fn pinned(&self) -> Vec<WindowId> {
         PIN.with(|s| s.borrow().pins.iter().map(|pin| id(pin.hwnd)).collect())
     }
+    fn pin_summary(&self) -> (usize, Option<WindowId>) {
+        PIN.with(|s| {
+            let s = s.borrow();
+            (
+                s.pins.len(),
+                match s.pins.as_slice() {
+                    [pin] => Some(id(pin.hwnd)),
+                    _ => None,
+                },
+            )
+        })
+    }
+    fn is_pinned(&self, window: WindowId) -> bool {
+        owns_pin(hwnd_of(window))
+    }
+    fn resolve_pin(&self, pin: PinId) -> Option<WindowId> {
+        list::resolve(pin).map(id)
+    }
+    fn show(&mut self, window: WindowId) -> io::Result<()> {
+        list::show(hwnd_of(window))
+    }
     fn pin(&mut self, window: WindowId) -> io::Result<()> {
-        pin_window(hwnd_of(window), self.app).map(|_| ())
+        pin_window(hwnd_of(window), self.app)
     }
     fn unpin(&mut self, window: WindowId) -> io::Result<()> {
         unpin_window(hwnd_of(window))
     }
-    fn opacity(&self, window: WindowId) -> i32 {
+    fn retry_restores(&mut self) -> io::Result<()> {
+        retry_restores()
+    }
+    fn opacity(&self, window: WindowId) -> io::Result<i32> {
         current_opacity(hwnd_of(window))
     }
     fn set_opacity(&mut self, window: WindowId, percent: i32) -> io::Result<()> {
-        apply_window_alpha(hwnd_of(window), percent)
+        let target = hwnd_of(window);
+        apply_window_alpha(target, percent)?;
+        if list::refresh_row(target) {
+            notify_change();
+        }
+        Ok(())
     }
     fn title(&self, window: WindowId) -> String {
         title(hwnd_of(window))
@@ -116,39 +151,40 @@ fn worded(error: Error) -> io::Error {
         Error::Platform(error) => error,
     }
 }
-struct Tracked {
-    hwnd: HWND,
-    restore: bool,
-    border: HWND,
-    drawer: Option<super::frame::FrameDrawer>,
-    layered: Option<LayeredRestore>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameStyle {
+    rounded: bool,
+    color: Option<u32>,
+    opacity: i32,
+    thickness: i32,
 }
 struct PinState {
     pins: Vec<Tracked>,
+    pending: Vec<Pending>,
+    dirty: bool,
+    timer: bool,
     app: HWND,
     /// Foreground/minimize, destroy..location change, and cloak hooks.
     hooks: [isize; 3],
-    frame_color: Option<u32>,
-    frame_opacity: i32,
-    frame_thickness: i32,
+    /// None disables drawing without changing the pins or their opacity.
+    frame: Option<FrameStyle>,
     holding: bool,
-}
-#[derive(Clone, Copy)]
-struct LayeredRestore {
-    had_layered: bool,
-    alpha: u8,
-    color_key: u32,
-    used_color_key: bool,
 }
 impl Default for PinState {
     fn default() -> Self {
         Self {
             pins: Vec::new(),
+            pending: Vec::new(),
+            dirty: false,
+            timer: false,
             app: null_mut(),
             hooks: [0; 3],
-            frame_color: None,
-            frame_opacity: DEFAULT_FRAME_OPACITY,
-            frame_thickness: DEFAULT_FRAME_THICKNESS,
+            frame: Some(FrameStyle {
+                rounded: true,
+                color: None,
+                opacity: DEFAULT_FRAME_OPACITY,
+                thickness: DEFAULT_FRAME_THICKNESS,
+            }),
             holding: false,
         }
     }
@@ -158,46 +194,73 @@ impl Default for PinState {
 pub struct PinGuard(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Drop for PinGuard {
     fn drop(&mut self) {
-        shutdown();
+        let _ = shutdown();
     }
 }
 pub fn session() -> Pin {
     TOP.with(|top| top.status(&Desktop::current()))
 }
-pub fn apply_prefs(prefs: &Preferences) {
-    PIN.with(|s| {
-        let mut s = s.borrow_mut();
-        s.frame_color = prefs.frame_color.map(super::color::colorref);
-        s.frame_opacity = prefs.frame_opacity;
-        s.frame_thickness = prefs.frame_thickness;
-    });
+pub fn apply_prefs(prefs: &Preferences) -> io::Result<()> {
+    if !prefs.modules.always_top {
+        // Pending restores already have a timer. Unrelated settings edits
+        // must not repeat a refusal once the active pins have been detached.
+        if PIN.with(|s| s.borrow().pins.is_empty()) {
+            return Ok(());
+        }
+        return release();
+    }
     TOP.with(|top| top.set_sound(prefs.sound));
-    let app = PIN.with(|s| s.borrow().app);
-    if !app.is_null() {
+    let frame = prefs.frame_enabled.then_some(FrameStyle {
+        rounded: prefs.frame_rounded,
+        color: prefs.frame_color.map(super::color::colorref),
+        opacity: prefs.frame_opacity,
+        thickness: prefs.frame_thickness,
+    });
+    let previous = PIN.with(|s| std::mem::replace(&mut s.borrow_mut().frame, frame));
+    if previous != frame {
         refresh_frames();
     }
+    Ok(())
 }
 pub fn listen(app: HWND) {
     PIN.with(|s| s.borrow_mut().app = app);
-    install_hooks();
+    foreground::listen(app);
 }
-pub fn shutdown() {
+pub fn shutdown() -> io::Result<()> {
+    foreground::shutdown();
     uninstall();
-    let _ = release();
+    let result = release().or_else(|_| retry_restores());
     super::frame::release_factory();
+    result
 }
-/// Tracks the foreground window and returns the last eligible one (or null).
-pub fn remember_foreground(app: HWND) -> HWND {
-    resolve_target(app, unsafe { GetForegroundWindow() })
+/// The check and both opacity commands follow the same eligible root.
+pub fn tray_target() -> (bool, bool) {
+    let host = Desktop::current();
+    let target = TOP.with(|top| top.target(&host, None));
+    (
+        target.is_some(),
+        target.is_some_and(|id| host.is_pinned(id)),
+    )
 }
-pub fn offer(hwnd: HWND, app: HWND) -> bool {
-    match id_of(root_window(hwnd)) {
-        Some(root) => TOP.with(|top| top.offer(&Desktop { app }, root)),
-        None => false,
+fn notify_change() {
+    let app = PIN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.app.is_null() || s.dirty {
+            return null_mut();
+        }
+        s.dirty = true;
+        s.app
+    });
+    if !app.is_null() {
+        // SAFETY: post only a signal to the UI owner, without borrowed data.
+        // The shell poll also consumes the flag if the post fails.
+        unsafe {
+            PostMessageW(app, CHANGED, 0, 0);
+        }
     }
 }
-pub fn forget() {
-    TOP.with(Controller::forget);
+pub fn take_changed() -> bool {
+    PIN.with(|s| std::mem::take(&mut s.borrow_mut().dirty))
 }
 pub fn reconcile() -> bool {
     TOP.with(|top| top.reconcile(&mut Desktop::current()))
@@ -208,6 +271,7 @@ pub fn toggle_hotkey(app: HWND) -> io::Result<Pin> {
         .map_err(worded)
 }
 pub fn toggle(app: HWND) -> io::Result<Pin> {
+    // SAFETY: the controller checks this borrowed fallback for eligibility.
     toggle_from(app, unsafe { GetForegroundWindow() })
 }
 /// Pins or unpins the remembered window, or `candidate` when none is remembered.
@@ -226,101 +290,9 @@ fn pin_none_message() -> String {
             .unwrap_or(t.hotkey_pin),
     )
 }
-fn pin_window(target: HWND, app: HWND) -> io::Result<Pin> {
-    let target = root_window(target);
-    if !live(target) || target == app || owned_by(target, app) {
-        return Err(io::Error::other(pin_none_message()));
-    }
-    if is_pinned_window(target) {
-        return Ok(session());
-    }
-    let already = is_topmost(target);
-    if let Err(error) = set_topmost(target, true) {
-        // set_topmost marks first; a failed pin must not leave the property behind.
-        mark_pinned(target, false);
-        return Err(error);
-    }
-    PIN.with(|s| {
-        s.borrow_mut().pins.push(Tracked {
-            hwnd: target,
-            restore: !already,
-            border: null_mut(),
-            drawer: None,
-            layered: None,
-        });
-    });
-    show_border(target);
-    Ok(session())
-}
-/// Unpins the tracked window `target` (exact HWND, live or not). The pin leaves the
-/// list before anything is restored, so a failed restore never leaves a pin
-/// without its ring or timer behind.
-fn unpin_window(target: HWND) -> io::Result<()> {
-    let Some(pin) = take_pin(target) else {
-        return Ok(());
-    };
-    destroy_border(pin.border, pin.drawer);
-    if !live(target) {
-        return Ok(());
-    }
-    if let Some(original) = pin.layered {
-        restore_layered(target, original);
-    }
-    // A window that was already topmost keeps the flag but not our property.
-    mark_pinned(target, false);
-    if pin.restore {
-        set_topmost(target, false)?;
-    }
-    Ok(())
-}
-fn take_pin(target: HWND) -> Option<Tracked> {
-    PIN.with(|s| {
-        let mut s = s.borrow_mut();
-        let index = s.pins.iter().position(|pin| pin.hwnd == target)?;
-        Some(s.pins.remove(index))
-    })
-}
 /// Unpins every window, even after one fails, and reports the first failure.
-pub fn release() -> io::Result<()> {
+fn release() -> io::Result<()> {
     TOP.with(|top| top.release(&mut Desktop::current()))
-}
-fn is_topmost(hwnd: HWND) -> bool {
-    live(hwnd) && unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
-}
-fn pinned_prop() -> *const u16 {
-    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
-    NAME.get_or_init(|| super::wide("PowerKit.AlwaysTop.Pinned"))
-        .as_ptr()
-}
-fn mark_pinned(hwnd: HWND, pinned: bool) {
-    // SAFETY: property name is process-static; hwnd is a live top-level window.
-    unsafe {
-        if pinned {
-            SetPropW(hwnd, pinned_prop(), 1 as HANDLE);
-        } else {
-            RemovePropW(hwnd, pinned_prop());
-        }
-    }
-}
-fn set_topmost(hwnd: HWND, topmost: bool) -> io::Result<()> {
-    // PowerToys PinTopmostWindow / UnpinTopmostWindow: SetProp plus SetWindowPos
-    // without SWP_NOACTIVATE so Explorer keeps the topmost band.
-    mark_pinned(hwnd, topmost);
-    let insert = if topmost {
-        HWND_TOPMOST
-    } else {
-        HWND_NOTOPMOST
-    };
-    // SAFETY: hwnd is a live top-level window; call stays on the UI thread that owns the pin.
-    if unsafe { SetWindowPos(hwnd, insert, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) } == 0 {
-        Err(io::Error::other(if topmost {
-            super::ui_strings().pin_failed
-        } else {
-            super::ui_strings().unpin_failed
-        }))
-    } else {
-        Ok(())
-    }
 }
 /// Plays the Windows Media cue PowerToys uses; the controller decides whether
 /// sound is on.
@@ -352,11 +324,6 @@ fn media_wav(name: &str) -> Option<Vec<u16>> {
     let dir = String::from_utf16_lossy(&buf[..len as usize]);
     Some(super::wide(&format!("{dir}\\Media\\{name}")))
 }
-/// Whether the live root of `hwnd` is pinned (for hotkeys and moves inside a window).
-fn is_pinned_window(hwnd: HWND) -> bool {
-    let root = root_window(hwnd);
-    live(root) && tracked(root)
-}
 /// Whether exactly `hwnd` is pinned, even after it was destroyed.
 fn tracked(hwnd: HWND) -> bool {
     !hwnd.is_null() && with_pin(hwnd, |_| ()).is_some()
@@ -376,13 +343,59 @@ fn with_pin_mut<R>(hwnd: HWND, f: impl FnOnce(&mut Tracked) -> R) -> Option<R> {
             .map(f)
     })
 }
-fn uninstall() {
-    uninstall_hooks();
-    PIN.with(|s| s.borrow_mut().app = null_mut());
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Even hidden test windows share one desktop z-order. Keep related
+    // creation and topmost transitions together across parallel test threads.
+    pub(super) fn desktop() -> std::sync::MutexGuard<'static, ()> {
+        static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        DESKTOP.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) struct Window(pub(super) HWND);
+
+    impl Window {
+        pub(super) fn new(extra_style: u32) -> Self {
+            let class = crate::wide("STATIC");
+            // SAFETY: the class name is live throughout creation. The test thread
+            // owns this hidden, non-activating system-class window until Drop.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | extra_style,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+
+        pub(super) fn close(&mut self) {
+            let hwnd = std::mem::replace(&mut self.0, null_mut());
+            // SAFETY: the test thread created this hidden fixture and destroys it once.
+            assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                let _ = unpin_window(self.0);
+                self.close();
+            }
+        }
+    }
+
     #[test]
     fn null_desktop_and_own_window_are_not_eligible() {
         assert!(!eligible(null_mut(), null_mut()));
@@ -393,55 +406,58 @@ mod tests {
         }
         let _guard = PinGuard::default();
         assert!(!session().active());
-        forget();
-        assert!(resolve_target(null_mut(), null_mut()).is_null());
+        assert_eq!(tray_target(), (false, false));
     }
     #[test]
     fn windows_of_this_process_are_never_eligible() {
-        let class = crate::wide("STATIC");
-        // SAFETY: a hidden system-class window created and destroyed on this test thread.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                WS_OVERLAPPED,
-                0,
-                0,
-                10,
-                10,
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(std::ptr::null()),
-                std::ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null());
+        let _desktop = desktop();
+        let mut window = Window::new(0);
+        let hwnd = window.0;
         assert!(own_process(hwnd));
         assert!(!eligible(hwnd, null_mut()));
         // The controller ignores the pin shortcut over a window the port reports
         // as PowerKit's own, and reports the desktop as not pinnable.
         let desktop = Desktop { app: null_mut() };
-        assert!(desktop.is_own(id(hwnd)) && desktop.is_live(id(hwnd)));
+        assert!(desktop.is_own(id(hwnd)) && live(hwnd));
         assert!(!desktop.eligible(id(hwnd)));
         assert_eq!(hwnd_of(id(hwnd)), hwnd);
+        window.close();
+        // SAFETY: the desktop window is borrowed for these queries only.
         unsafe {
-            DestroyWindow(hwnd);
             assert!(!own_process(GetDesktopWindow()));
             let shell = id(GetDesktopWindow());
             assert!(!desktop.is_own(shell) && !desktop.eligible(shell));
         }
         // A destroyed window is neither own nor live any more.
-        assert!(!desktop.is_own(id(hwnd)) && !desktop.is_live(id(hwnd)));
+        assert!(!desktop.is_own(id(hwnd)) && !live(hwnd));
         assert_eq!(id_of(null_mut()), None);
     }
     #[test]
-    fn resolve_does_not_invent_a_z_order_window_without_a_remembered_target() {
-        forget();
-        assert!(resolve_target(null_mut(), null_mut()).is_null());
+    fn destroy_publishes_the_change_even_when_reconcile_has_nothing_to_do() {
+        let _desktop = desktop();
+        let owner = Window::new(0);
+        let _guard = PinGuard::default();
+        let mut window = Window::new(0);
+        let target = window.0;
+        pin_window(target, owner.0).unwrap();
+        // Only use our own window for notification. No real desktop hooks.
+        PIN.with(|s| s.borrow_mut().app = owner.0);
+        window.close();
+        on_event(EVENT_OBJECT_DESTROY, target);
+        assert_eq!(session(), Pin::Off);
+        assert!(!reconcile());
+        assert!(take_changed());
+        assert!(!take_changed());
+        let mut msg = MSG::default();
+        // SAFETY: only inspect messages for the test-owned window on this thread.
+        assert_ne!(
+            unsafe { PeekMessageW(&mut msg, owner.0, CHANGED, CHANGED, PM_REMOVE) },
+            0
+        );
     }
     #[test]
     fn explorer_is_not_a_shell_surface() {
+        use crate::foreground::shell_class;
         assert!(!shell_class("CabinetWClass"));
         assert!(!shell_class("ExploreWClass"));
         assert!(!shell_class("Notepad"));

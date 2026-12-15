@@ -30,6 +30,7 @@ pub enum Command {
     Exit,
     OpenSettings,
     TogglePin,
+    UnpinAll,
     ToggleSound,
     OpacityUp,
     OpacityDown,
@@ -38,6 +39,8 @@ pub enum Command {
     CapturePinHotkey,
     CaptureOpacityUpHotkey,
     CaptureOpacityDownHotkey,
+    ToggleFrameEnabled,
+    ToggleFrameRounded,
     ToggleFrameAccent,
     FrameOpacityDown,
     FrameOpacityUp,
@@ -152,12 +155,15 @@ impl Command {
             | Self::ToggleDisplay
             | Self::OpenAlwaysOnPage => Tool::AlwaysOn,
             Self::TogglePin
+            | Self::UnpinAll
             | Self::ToggleSound
             | Self::OpacityUp
             | Self::OpacityDown
             | Self::CapturePinHotkey
             | Self::CaptureOpacityUpHotkey
             | Self::CaptureOpacityDownHotkey
+            | Self::ToggleFrameEnabled
+            | Self::ToggleFrameRounded
             | Self::ToggleFrameAccent
             | Self::FrameOpacityDown
             | Self::FrameOpacityUp
@@ -253,6 +259,8 @@ impl Command {
             Self::ToggleAcOnly => Edit::ToggleAcOnly,
             Self::BatteryFloorDown => Edit::StepBatteryFloor(-i32::from(BATTERY_FLOOR_STEP)),
             Self::BatteryFloorUp => Edit::StepBatteryFloor(i32::from(BATTERY_FLOOR_STEP)),
+            Self::ToggleFrameEnabled => Edit::ToggleFrameEnabled,
+            Self::ToggleFrameRounded => Edit::ToggleFrameRounded,
             Self::FrameOpacityDown => Edit::StepFrameOpacity(-10),
             Self::FrameOpacityUp => Edit::StepFrameOpacity(10),
             Self::FrameThicknessDown => Edit::StepFrameThickness(-1),
@@ -485,6 +493,27 @@ mod tests {
         }
         assert_eq!(Command::ResizeOpen.tool(), Some(Tool::ImageResizer));
         assert_eq!(Command::PowerMouseRing.tool(), Some(Tool::PowerMouse));
+    }
+
+    #[test]
+    fn hiding_the_border_preserves_its_appearance_settings() {
+        let mut prefs = powerkit_core::settings::Preferences {
+            frame_opacity: 80,
+            frame_thickness: 6,
+            frame_color: Some(powerkit_core::primitives::Rgb::new(1, 2, 3)),
+            ..Default::default()
+        };
+        let corners = Command::ToggleFrameRounded;
+        let visibility = Command::ToggleFrameEnabled;
+        assert_eq!(corners.tool(), Some(Tool::AlwaysTop));
+        assert_eq!(visibility.tool(), Some(Tool::AlwaysTop));
+        corners.edit().unwrap().apply(&mut prefs);
+        assert!(prefs.frame_enabled && !prefs.frame_rounded);
+        let original = prefs.clone();
+        visibility.edit().unwrap().apply(&mut prefs);
+        assert!(!prefs.frame_enabled);
+        visibility.edit().unwrap().apply(&mut prefs);
+        assert_eq!(prefs, original);
     }
 
     #[test]

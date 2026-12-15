@@ -3,19 +3,29 @@
 //!
 //! The platform owns the pins themselves (keeping a window on top, its frame,
 //! its transparency) behind [`PinnableWindows`]. This controller only decides.
-//! It keeps no pin across launches and persists nothing: it remembers the last
-//! window the user could pin, so a tray command still has a target after the
-//! tray took the focus, and whether sound cues are wanted.
-//!
-//! Window events can arrive while a command is being carried out, so the
-//! controller's state is in `Cell`s and every method takes `&self`.
+//! Tray commands use the same last eligible foreground window as AlwaysOn.
+//! The platform observes focus and retains the target while PowerKit has focus.
 use crate::ports::PinnableWindows;
-use powerkit_core::always_top::{Pin, step_opacity};
+use powerkit_core::always_top::{OPACITY_STEP, Pin, step_opacity};
 use std::{cell::Cell, fmt, io};
 
 /// An opaque top-level window handle. Only the platform gives it meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
+
+/// A single pin lifetime. Unpinning and re-pinning creates a fresh id, even
+/// when the operating system still uses the same window handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PinId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinAction {
+    Show(PinId),
+    Unpin(PinId),
+    IncreaseOpacity(PinId),
+    DecreaseOpacity(PinId),
+    UnpinAll,
+}
 
 /// A short sound that confirms a pin or opacity change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,14 +56,11 @@ impl std::error::Error for Error {}
 
 #[derive(Debug, Default)]
 pub struct Controller {
-    /// The last window the user focused that can be pinned.
-    remembered: Cell<Option<WindowId>>,
     sound: Cell<bool>,
 }
 impl Controller {
     pub const fn new() -> Self {
         Self {
-            remembered: Cell::new(None),
             sound: Cell::new(false),
         }
     }
@@ -65,22 +72,8 @@ impl Controller {
 
     /// Nothing, one window by title, or a count.
     pub fn status(&self, host: &impl PinnableWindows) -> Pin {
-        let pins = host.pinned();
-        let last = pins.last().map(|pin| host.title(*pin)).unwrap_or_default();
-        Pin::summary(pins.len(), last)
-    }
-
-    /// Remembers `window` as the pin target when it can be pinned.
-    pub fn offer(&self, host: &impl PinnableWindows, window: WindowId) -> bool {
-        if !host.eligible(window) {
-            return false;
-        }
-        self.remembered.set(Some(window));
-        true
-    }
-
-    pub fn forget(&self) {
-        self.remembered.set(None);
+        let (count, single) = host.pin_summary();
+        Pin::summary(count, single.map(|pin| host.title(pin)).unwrap_or_default())
     }
 
     /// The window a tray command acts on: the remembered one while it can
@@ -90,23 +83,21 @@ impl Controller {
         host: &impl PinnableWindows,
         candidate: Option<WindowId>,
     ) -> Option<WindowId> {
-        if let Some(remembered) = self.remembered.get().filter(|w| host.eligible(*w)) {
-            return Some(remembered);
-        }
-        candidate.filter(|window| self.offer(host, *window))
+        host.remembered()
+            .filter(|window| host.eligible(*window))
+            .or_else(|| candidate.filter(|window| host.eligible(*window)))
     }
 
     /// Drops pins whose window is gone. `true` when any was dropped.
     pub fn reconcile(&self, host: &mut impl PinnableWindows) -> bool {
-        let dead: Vec<WindowId> = host
-            .pinned()
-            .into_iter()
-            .filter(|pin| !host.is_live(*pin))
-            .collect();
-        for pin in &dead {
-            let _ = host.unpin(*pin);
+        let mut changed = false;
+        for pin in host.pinned() {
+            if !host.is_pinned(pin) {
+                let _ = host.unpin(pin);
+                changed = true;
+            }
         }
-        !dead.is_empty()
+        changed
     }
 
     /// The pin shortcut: toggles the window in front. Over a PowerKit window
@@ -139,7 +130,7 @@ impl Controller {
         let target = target
             .filter(|window| host.eligible(*window))
             .ok_or(Error::NoWindow)?;
-        if self.is_pinned(host, target) {
+        if host.is_pinned(target) {
             host.unpin(target).map_err(Error::Platform)?;
             self.play(host, Cue::PinOff);
         } else {
@@ -150,39 +141,45 @@ impl Controller {
     }
 
     /// The opacity shortcuts: steps the window in front when it is pinned.
-    pub fn step_foreground_opacity(&self, host: &mut impl PinnableWindows, delta: i32) -> bool {
+    pub fn step_foreground_opacity(
+        &self,
+        host: &mut impl PinnableWindows,
+        delta: i32,
+    ) -> io::Result<bool> {
         match host.foreground() {
             Some(front) => self.step_opacity(host, front, delta),
-            None => false,
+            None => Ok(false),
         }
     }
 
-    /// The tray opacity items: the window the tray pin item targets when it is
-    /// pinned, otherwise the most recently pinned window, so the tray agrees
-    /// with the shortcuts.
-    pub fn step_tray_opacity(&self, host: &mut impl PinnableWindows, delta: i32) -> bool {
-        match tray_opacity_target(self.remembered.get(), &host.pinned()) {
+    /// Never adjust a different pin if the target was closed or lost eligibility.
+    pub fn step_tray_opacity(
+        &self,
+        host: &mut impl PinnableWindows,
+        delta: i32,
+    ) -> io::Result<bool> {
+        match self.target(host, None) {
             Some(target) => self.step_opacity(host, target, delta),
-            None => false,
+            None => Ok(false),
         }
     }
 
-    /// Steps a pinned window's opacity. `false` when it is not pinned, already
-    /// at the limit, or could not be changed.
+    /// A missing pin and a limit are harmless. A failed read or write is an error.
     pub fn step_opacity(
         &self,
         host: &mut impl PinnableWindows,
         window: WindowId,
         delta: i32,
-    ) -> bool {
-        if !self.is_pinned(host, window) {
-            return false;
+    ) -> io::Result<bool> {
+        if !host.is_pinned(window) {
+            return Ok(false);
         }
-        let current = host.opacity(window);
+        let current = host.opacity(window)?;
         let next = step_opacity(current, delta);
-        if next == current || host.set_opacity(window, next).is_err() {
-            return false;
+        if next == current {
+            return Ok(false);
         }
+        host.set_opacity(window, next)?;
         self.play(
             host,
             if delta > 0 {
@@ -191,12 +188,48 @@ impl Controller {
                 Cue::OpacityDown
             },
         );
-        true
+        Ok(true)
+    }
+
+    /// List actions are bound to a pin lifetime. A click queued before a
+    /// window closed or was re-pinned must not act on its replacement.
+    pub fn act(&self, host: &mut impl PinnableWindows, action: PinAction) -> io::Result<()> {
+        use PinAction::*;
+        match action {
+            Show(id) => {
+                if let Some(window) = host.resolve_pin(id) {
+                    host.show(window)?;
+                }
+            }
+            Unpin(id) => {
+                if let Some(window) = host.resolve_pin(id) {
+                    host.unpin(window)?;
+                    self.play(host, Cue::PinOff);
+                }
+            }
+            IncreaseOpacity(id) | DecreaseOpacity(id) => {
+                if let Some(window) = host.resolve_pin(id) {
+                    let delta = if matches!(action, IncreaseOpacity(_)) {
+                        OPACITY_STEP
+                    } else {
+                        -OPACITY_STEP
+                    };
+                    self.step_opacity(host, window, delta)?;
+                }
+            }
+            UnpinAll => {
+                if host.pin_summary().0 != 0 {
+                    self.release(host)?;
+                    self.play(host, Cue::PinOff);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Unpins every window, even after one fails, and reports the first failure.
     pub fn release(&self, host: &mut impl PinnableWindows) -> io::Result<()> {
-        let mut first = Ok(());
+        let mut first = host.retry_restores();
         for pin in host.pinned() {
             if let Err(error) = host.unpin(pin)
                 && first.is_ok()
@@ -207,22 +240,11 @@ impl Controller {
         first
     }
 
-    fn is_pinned(&self, host: &impl PinnableWindows, window: WindowId) -> bool {
-        host.is_live(window) && host.pinned().contains(&window)
-    }
-
     fn play(&self, host: &mut impl PinnableWindows, cue: Cue) {
         if self.sound.get() {
             host.play(cue);
         }
     }
-}
-
-/// `remembered` when it is one of `pins`, else the last pin; `None` without pins.
-fn tray_opacity_target(remembered: Option<WindowId>, pins: &[WindowId]) -> Option<WindowId> {
-    remembered
-        .filter(|window| pins.contains(window))
-        .or_else(|| pins.last().copied())
 }
 
 #[cfg(test)]
@@ -245,6 +267,65 @@ mod tests {
         host.add_own(SETTINGS);
         host.add_ineligible(DESKTOP);
         host
+    }
+
+    #[test]
+    fn actions_use_the_selected_lifetime_even_after_focus_changes() {
+        let mut host = desktop();
+        let top = Controller::new();
+        host.pin(NOTEPAD).unwrap();
+        host.pin(EDITOR).unwrap();
+        host.front = Some(SETTINGS);
+        host.remembered = Some(EDITOR);
+        let selected = host.pin_ids[&NOTEPAD];
+        top.set_sound(true);
+        top.act(&mut host, PinAction::DecreaseOpacity(selected))
+            .unwrap();
+        assert_eq!(host.opacity_of(NOTEPAD), 90);
+        assert_eq!(host.opacity_of(EDITOR), 100);
+        assert_eq!(host.front, Some(SETTINGS));
+        top.act(&mut host, PinAction::Show(selected)).unwrap();
+        assert_eq!(host.front, Some(NOTEPAD));
+        top.act(&mut host, PinAction::IncreaseOpacity(selected))
+            .unwrap();
+        assert_eq!(host.opacity_of(NOTEPAD), 100);
+        top.act(&mut host, PinAction::Unpin(selected)).unwrap();
+        assert_eq!(host.pins, [EDITOR]);
+        assert_eq!(host.cues, [Cue::OpacityDown, Cue::OpacityUp, Cue::PinOff]);
+
+        host.front = Some(SETTINGS);
+        host.pin(NOTEPAD).unwrap();
+        assert_ne!(host.pin_ids[&NOTEPAD], selected);
+        for stale in [
+            PinAction::Unpin(selected),
+            PinAction::DecreaseOpacity(selected),
+            PinAction::Show(selected),
+        ] {
+            top.act(&mut host, stale).unwrap();
+        }
+        assert_eq!(host.front, Some(SETTINGS));
+        assert_eq!(host.opacity_of(NOTEPAD), 100);
+        assert_eq!(host.pins, [EDITOR, NOTEPAD]);
+        top.act(&mut host, PinAction::UnpinAll).unwrap();
+        top.act(&mut host, PinAction::UnpinAll).unwrap();
+        assert!(host.pins.is_empty());
+        assert_eq!(
+            host.cues,
+            [Cue::OpacityDown, Cue::OpacityUp, Cue::PinOff, Cue::PinOff]
+        );
+    }
+
+    #[test]
+    fn a_failed_bulk_unpin_still_releases_every_other_window_without_a_success_cue() {
+        let mut host = desktop();
+        let top = Controller::new();
+        host.pin(NOTEPAD).unwrap();
+        host.pin(EDITOR).unwrap();
+        top.set_sound(true);
+        host.fail_unpin = Some(NOTEPAD);
+        assert!(top.act(&mut host, PinAction::UnpinAll).is_err());
+        assert!(host.pins.is_empty() && host.pin_ids.is_empty() && host.cues.is_empty());
+        assert_eq!(host.pending, [NOTEPAD]);
     }
 
     #[test]
@@ -292,15 +373,14 @@ mod tests {
     fn the_tray_acts_on_the_remembered_window_not_on_what_is_in_front() {
         let mut host = desktop();
         let top = Controller::new();
-        assert!(top.offer(&host, NOTEPAD));
+        host.remembered = Some(NOTEPAD);
         // The tray menu is in front now.
         assert_eq!(
             top.toggle_from(&mut host, Some(DESKTOP)).unwrap(),
             Pin::on("Notepad")
         );
-        // An ineligible window never replaces the remembered one.
-        assert!(!top.offer(&host, SETTINGS));
-        assert!(!top.offer(&host, DESKTOP));
+        // Taking focus inside PowerKit does not change the target.
+        host.front = Some(SETTINGS);
         assert_eq!(top.target(&host, Some(EDITOR)), Some(NOTEPAD));
         assert_eq!(top.toggle_from(&mut host, Some(EDITOR)).unwrap(), Pin::Off);
     }
@@ -317,14 +397,13 @@ mod tests {
         ));
         assert!(host.pins.is_empty());
         assert_eq!(top.status(&host), Pin::Off);
-        // The candidate becomes the remembered window.
         assert_eq!(top.target(&host, Some(EDITOR)), Some(EDITOR));
+        host.remembered = Some(EDITOR);
         assert_eq!(top.target(&host, None), Some(EDITOR));
         // A remembered window that closed is not a target any more.
         host.close(EDITOR);
         assert_eq!(top.target(&host, None), None);
-        top.offer(&host, NOTEPAD);
-        top.forget();
+        host.remembered = Some(DESKTOP);
         assert_eq!(top.target(&host, None), None);
     }
 
@@ -342,7 +421,7 @@ mod tests {
         assert_eq!(host.pins, [EDITOR]);
         assert_eq!(top.status(&host), Pin::on("Editor"));
         host.close(EDITOR);
-        top.offer(&host, NOTEPAD);
+        host.remembered = Some(NOTEPAD);
         assert!(matches!(
             top.toggle_from(&mut host, None),
             Err(Error::NoWindow)
@@ -351,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_pin_or_unpin_is_reported_and_changes_nothing() {
+    fn a_failed_pin_or_restore_never_plays_a_success_cue() {
         let mut host = desktop();
         let top = Controller::new();
         top.set_sound(true);
@@ -369,7 +448,8 @@ mod tests {
             top.toggle_shortcut(&mut host),
             Err(Error::Platform(_))
         ));
-        assert_eq!(host.pins, [NOTEPAD]);
+        assert!(host.pins.is_empty());
+        assert_eq!(host.pending, [NOTEPAD]);
         assert_eq!(host.cues, [Cue::PinOn]);
     }
 
@@ -379,11 +459,20 @@ mod tests {
         let top = Controller::new();
         host.front = Some(NOTEPAD);
         top.toggle_shortcut(&mut host).unwrap();
-        assert!(top.step_foreground_opacity(&mut host, -OPACITY_STEP));
+        assert!(
+            top.step_foreground_opacity(&mut host, -OPACITY_STEP)
+                .unwrap()
+        );
         assert!(host.cues.is_empty());
         top.set_sound(true);
-        assert!(top.step_foreground_opacity(&mut host, -OPACITY_STEP));
-        assert!(top.step_foreground_opacity(&mut host, OPACITY_STEP));
+        assert!(
+            top.step_foreground_opacity(&mut host, -OPACITY_STEP)
+                .unwrap()
+        );
+        assert!(
+            top.step_foreground_opacity(&mut host, OPACITY_STEP)
+                .unwrap()
+        );
         top.toggle_shortcut(&mut host).unwrap();
         top.toggle_shortcut(&mut host).unwrap();
         assert_eq!(
@@ -399,52 +488,62 @@ mod tests {
         top.set_sound(true);
         host.front = Some(NOTEPAD);
         // Not pinned yet.
-        assert!(!top.step_foreground_opacity(&mut host, -OPACITY_STEP));
+        assert!(
+            !top.step_foreground_opacity(&mut host, -OPACITY_STEP)
+                .unwrap()
+        );
         top.toggle_shortcut(&mut host).unwrap();
         host.cues.clear();
         // Already fully opaque: no change, no cue.
-        assert!(!top.step_foreground_opacity(&mut host, OPACITY_STEP));
+        assert!(
+            !top.step_foreground_opacity(&mut host, OPACITY_STEP)
+                .unwrap()
+        );
         assert!(host.cues.is_empty());
         let mut steps = 0;
-        while top.step_foreground_opacity(&mut host, -OPACITY_STEP) {
+        while top
+            .step_foreground_opacity(&mut host, -OPACITY_STEP)
+            .unwrap()
+        {
             steps += 1;
         }
         assert_eq!(host.opacity_of(NOTEPAD), MIN_OPACITY);
         assert_eq!(steps, (MAX_OPACITY - MIN_OPACITY) / OPACITY_STEP);
-        // A failed change reports false and plays nothing.
+        // A failed change reports an error and plays nothing.
         host.cues.clear();
         host.fail = true;
-        assert!(!top.step_foreground_opacity(&mut host, OPACITY_STEP));
+        assert!(
+            top.step_foreground_opacity(&mut host, OPACITY_STEP)
+                .is_err()
+        );
         assert!(host.cues.is_empty());
         host.fail = false;
         host.front = None;
-        assert!(!top.step_foreground_opacity(&mut host, OPACITY_STEP));
+        assert!(
+            !top.step_foreground_opacity(&mut host, OPACITY_STEP)
+                .unwrap()
+        );
     }
 
     #[test]
-    fn tray_opacity_follows_the_remembered_pin_then_the_last_pin() {
-        let (a, b, other) = (WindowId(1), WindowId(2), WindowId(3));
-        assert_eq!(tray_opacity_target(Some(a), &[a, b]), Some(a));
-        assert_eq!(tray_opacity_target(Some(other), &[a, b]), Some(b));
-        assert_eq!(tray_opacity_target(None, &[a, b]), Some(b));
-        assert_eq!(tray_opacity_target(Some(a), &[]), None);
-
+    fn tray_opacity_never_falls_back_to_an_unrelated_pin() {
         let mut host = desktop();
         let top = Controller::new();
-        assert!(!top.step_tray_opacity(&mut host, -OPACITY_STEP));
         host.front = Some(NOTEPAD);
         top.toggle_shortcut(&mut host).unwrap();
+        for target in [None, Some(EDITOR), Some(DESKTOP)] {
+            host.remembered = target;
+            assert!(!top.step_tray_opacity(&mut host, -OPACITY_STEP).unwrap());
+        }
+        assert_eq!(host.opacity_of(NOTEPAD), MAX_OPACITY);
         host.front = Some(EDITOR);
         top.toggle_shortcut(&mut host).unwrap();
-        // Notepad was focused last before the tray opened.
-        top.offer(&host, NOTEPAD);
-        assert!(top.step_tray_opacity(&mut host, -OPACITY_STEP));
+        host.remembered = Some(NOTEPAD);
+        assert!(top.step_tray_opacity(&mut host, -OPACITY_STEP).unwrap());
         assert_eq!(host.opacity_of(NOTEPAD), MAX_OPACITY - OPACITY_STEP);
+        host.close(NOTEPAD);
+        assert!(!top.step_tray_opacity(&mut host, -OPACITY_STEP).unwrap());
         assert_eq!(host.opacity_of(EDITOR), MAX_OPACITY);
-        // The remembered window is not pinned: the most recent pin is stepped.
-        top.forget();
-        assert!(top.step_tray_opacity(&mut host, -OPACITY_STEP));
-        assert_eq!(host.opacity_of(EDITOR), MAX_OPACITY - OPACITY_STEP);
     }
 
     #[test]
@@ -457,10 +556,13 @@ mod tests {
         }
         host.fail_unpin = Some(NOTEPAD);
         assert!(top.release(&mut host).is_err());
-        // The window that failed is still pinned; the other was released.
-        assert_eq!(host.pins, [NOTEPAD]);
+        assert!(host.pins.is_empty());
+        assert_eq!(host.pending, [NOTEPAD]);
+        assert!(top.toggle_from(&mut host, Some(NOTEPAD)).is_err());
+        assert_eq!(host.pending, [NOTEPAD]);
         host.fail_unpin = None;
         top.release(&mut host).unwrap();
+        assert!(host.pending.is_empty());
         assert_eq!(top.status(&host), Pin::Off);
     }
 }

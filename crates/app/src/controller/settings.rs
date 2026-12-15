@@ -100,6 +100,8 @@ pub enum Edit {
     AlwaysOnWarnMinutes(u32),
     AlwaysOnExtendMinutes(u32),
     // AlwaysTop
+    ToggleFrameEnabled,
+    ToggleFrameRounded,
     /// Switch between the system accent and a fixed frame color. `accent` is
     /// the current system accent, which becomes the fixed color.
     ToggleFrameAccent {
@@ -175,6 +177,8 @@ impl Edit {
                 let floor = i32::from(prefs.always_on_battery.floor).saturating_add(delta);
                 prefs.always_on_battery.floor = clamp_battery_floor(floor);
             }
+            Self::ToggleFrameEnabled => prefs.frame_enabled = !prefs.frame_enabled,
+            Self::ToggleFrameRounded => prefs.frame_rounded = !prefs.frame_rounded,
             Self::ToggleFrameAccent { accent } => {
                 prefs.frame_color = match prefs.frame_color {
                     None => Some(accent),

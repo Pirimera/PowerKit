@@ -4,7 +4,7 @@
 //! implement it its own way. Implementations are called on the application's
 //! main thread and need not be `Send`: the keep-awake request in particular
 //! belongs to the thread that made it.
-use crate::controller::always_top::{Cue, WindowId};
+use crate::controller::always_top::{Cue, PinId, WindowId};
 use crate::controller::hotkeys::Slot;
 use crate::controller::media_renamer::{Listing, Recheck};
 use crate::controller::power_mouse::RequestError;
@@ -109,21 +109,33 @@ pub trait Hotkeys {
 pub trait PinnableWindows {
     /// The top-level window in front, if any.
     fn foreground(&self) -> Option<WindowId>;
+    /// Last eligible root observed before the menu or settings took focus.
+    fn remembered(&self) -> Option<WindowId>;
     /// Whether the window exists and belongs to PowerKit itself.
     fn is_own(&self, window: WindowId) -> bool;
     /// Whether the window exists and may be pinned. PowerKit's own windows,
     /// the desktop, shell surfaces and hidden windows may not.
     fn eligible(&self, window: WindowId) -> bool;
-    fn is_live(&self, window: WindowId) -> bool;
     /// The pinned windows in the order they were pinned. A window that closed
     /// stays listed until it is unpinned.
     fn pinned(&self) -> Vec<WindowId>;
+    /// Count and the sole window when there is exactly one. The common
+    /// status path does not need a copy of the full list.
+    fn pin_summary(&self) -> (usize, Option<WindowId>);
+    /// Whether the tracked pin still belongs to this window's lifetime.
+    fn is_pinned(&self, window: WindowId) -> bool;
+    /// The live target of a list action, if the original pin still exists.
+    fn resolve_pin(&self, id: PinId) -> Option<WindowId>;
+    /// Restore a minimized pinned window and bring it to the front.
+    fn show(&mut self, window: WindowId) -> io::Result<()>;
     fn pin(&mut self, window: WindowId) -> io::Result<()>;
-    /// Ends the pin and restores what pinning changed. Unpinning a window
-    /// that is not pinned, or that closed, succeeds.
+    /// Ends the pin before attempting restoration. A failed restore remains
+    /// retryable outside the active set. A closed or unpinned window is fine.
     fn unpin(&mut self, window: WindowId) -> io::Result<()>;
+    /// Retry all unfinished restores, keeping the first failure.
+    fn retry_restores(&mut self) -> io::Result<()>;
     /// Opacity of a window in percent.
-    fn opacity(&self, window: WindowId) -> i32;
+    fn opacity(&self, window: WindowId) -> io::Result<i32>;
     fn set_opacity(&mut self, window: WindowId, percent: i32) -> io::Result<()>;
     /// The window title; empty when it has none or closed.
     fn title(&self, window: WindowId) -> String;

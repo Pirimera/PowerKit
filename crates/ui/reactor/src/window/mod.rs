@@ -6,6 +6,7 @@
 //! ownership stay in `mod.rs`.
 //! Shared Fluent surfaces live in `super::settings_ui`; per-tool pages in `pages`.
 mod always_on;
+mod always_top;
 mod manager_icon;
 mod mouse_page;
 mod pages;
@@ -23,6 +24,7 @@ pub use powerkit_app::command::{
     Command, LANG_ORDER, MODE_ORDER, RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_MODE_ORDER,
     RULER_UNIT_ORDER, THEME_ORDER,
 };
+use powerkit_app::controller::always_top::PinAction;
 use powerkit_app::controller::media_renamer::Action as MediaRenamerAction;
 use powerkit_app::controller::power_store::{Action as PowerStoreAction, DrawerView};
 pub use powerkit_app::intent::{ExpiryPick, Intent, MouseAction as PowerMouseAction, MouseSlot};
@@ -255,6 +257,7 @@ enum Message {
     Refresh(Box<Snapshot>),
     Navigate(Page),
     Command(Command),
+    PinAction(PinAction),
     Toggle(Command, bool),
     Choose(&'static [Command], Option<usize>),
     EditFilename(String),
@@ -425,6 +428,7 @@ impl Component for Shell {
                 }
             }
             Message::Command(command) => self.app.post(command),
+            Message::PinAction(action) => self.app.send(Intent::PinAction(action)),
             Message::Toggle(command, on) => {
                 if self.toggled(command) != on {
                     self.app.post(command);
@@ -789,6 +793,8 @@ impl Shell {
             Command::ToggleSound => s.sound,
             Command::ToggleStartup => s.startup,
             Command::ToggleShowTray => s.show_tray,
+            Command::ToggleFrameEnabled => s.frame_enabled,
+            Command::ToggleFrameRounded => s.frame_rounded,
             Command::ToggleFrameAccent => s.frame_accent,
             Command::ToggleRulerContinuous => s.ruler_continuous,
             Command::ToggleRulerChannel => s.ruler_per_channel,

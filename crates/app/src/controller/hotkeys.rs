@@ -3,9 +3,9 @@
 //!
 //! A chord can be registered once system-wide, so the slots are registered in
 //! one fixed order and an earlier slot wins a chord two slots share. A slot's
-//! own built-in default falls back to its Win+Alt form when it is taken; a
-//! chord the user recorded never moves silently. A tool that is switched off
-//! holds no chord.
+//! own built-in default falls back to its Win+Alt form when it is taken.
+//! Enabled slots' saved chords take priority over automatic fallbacks.
+//! A tool that is switched off holds no chord.
 use crate::controller::settings::{Edit, Tool};
 use crate::ports::Hotkeys;
 use powerkit_core::hotkey::{self, Hotkey};
@@ -125,9 +125,11 @@ impl Registry {
         self.pause(host);
         for slot in Slot::ALL {
             if let Some(chord) = wanted[slot.index()] {
-                self.active[slot.index()] = chord
-                    .register_with_fallback(chord == slot.default_chord(), |chord| {
-                        host.register(slot, chord)
+                self.active[slot.index()] =
+                    chord.register_with_fallback(chord == slot.default_chord(), |candidate| {
+                        // Leave a later slot's saved chord free for that slot.
+                        (candidate == chord || !wanted.contains(&Some(candidate)))
+                            && host.register(slot, candidate)
                     });
             }
         }
@@ -148,6 +150,12 @@ impl Registry {
         self.active[slot.index()]
     }
 
+    fn holder(&self, chord: Hotkey) -> Option<Slot> {
+        Slot::ALL
+            .into_iter()
+            .find(|&slot| self.active(slot) == Some(chord))
+    }
+
     /// The text to show for `slot`: the registered chord, or the stored one
     /// while nothing is registered (tool off, recording in progress).
     /// `meta` is the platform's name for the meta key.
@@ -163,8 +171,10 @@ impl Registry {
 pub enum Problem {
     /// The chord just recorded belongs to `holder`; it was not stored.
     Duplicate { holder: Slot },
-    /// The stored chord is also stored for `holder`, which registered first.
+    /// Another slot registered the stored chord.
     Shared { holder: Slot },
+    /// The default is unavailable and another slot registered the fallback.
+    FallbackShared { holder: Slot },
     /// Another application holds the chord.
     Taken,
 }
@@ -185,22 +195,19 @@ pub fn problems(
     if quiet {
         return notes;
     }
-    let slots = stored(prefs);
-    for (index, &(slot, chord)) in slots.iter().enumerate() {
+    for (slot, chord) in stored(prefs) {
         let noted = notes.iter().any(|(other, _)| *other == slot);
         if !slot.tool().enabled(prefs) || registry.active(slot).is_some() || noted {
             continue;
         }
-        // Slots registered earlier win a shared chord (settings saved before
-        // recording checked for duplicates).
-        let earlier: Vec<_> = slots[..index]
-            .iter()
-            .copied()
-            .filter(|(other, _)| other.tool().enabled(prefs))
-            .collect();
-        let problem = match hotkey::holder(&earlier, slot, chord) {
-            Some(holder) => Problem::Shared { holder },
-            None => Problem::Taken,
+        let problem = if let Some(holder) = registry.holder(chord) {
+            Problem::Shared { holder }
+        } else if chord == slot.default_chord()
+            && let Some(holder) = chord.alt_fallback().and_then(|key| registry.holder(key))
+        {
+            Problem::FallbackShared { holder }
+        } else {
+            Problem::Taken
         };
         notes.push((slot, problem));
     }
@@ -300,6 +307,61 @@ mod tests {
         assert_eq!(
             problems(&prefs, &registry, None, false),
             [(Slot::Ruler, Problem::Taken)]
+        );
+    }
+
+    #[test]
+    fn a_later_saved_chord_takes_priority_over_an_active_fallback() {
+        let mut host = FakeHost::default();
+        let mut registry = Registry::new();
+        let mut prefs = Preferences::default();
+        let fallback = alt(Hotkey::pin_default());
+        host.taken_chords.push(Hotkey::pin_default());
+        registry.sync(&mut host, &prefs);
+        assert_eq!(registry.active(Slot::Pin), Some(fallback));
+
+        record(&prefs, Slot::OpacityUp, fallback)
+            .unwrap()
+            .apply(&mut prefs);
+        registry.sync(&mut host, &prefs);
+        assert_eq!(registry.active(Slot::Pin), None);
+        assert_eq!(registry.active(Slot::OpacityUp), Some(fallback));
+        assert_eq!(
+            problems(&prefs, &registry, None, false),
+            [(
+                Slot::Pin,
+                Problem::FallbackShared {
+                    holder: Slot::OpacityUp
+                }
+            )]
+        );
+
+        // When the default is free again, each slot gets its saved chord.
+        host.taken_chords.clear();
+        registry.sync(&mut host, &prefs);
+        assert_eq!(registry.active(Slot::Pin), Some(Hotkey::pin_default()));
+        assert_eq!(registry.active(Slot::OpacityUp), Some(fallback));
+        assert!(problems(&prefs, &registry, None, false).is_empty());
+    }
+
+    #[test]
+    fn only_an_active_slot_is_named_as_the_fallback_holder() {
+        let mut host = FakeHost::default();
+        let mut registry = Registry::new();
+        let mut prefs = off(Tool::ScreenRuler);
+        let fallback = alt(Hotkey::pin_default());
+        Slot::Ruler.set_chord(&mut prefs, fallback);
+        host.taken_chords.push(Hotkey::pin_default());
+        registry.sync(&mut host, &prefs);
+        assert_eq!(registry.active(Slot::Pin), Some(fallback));
+        assert!(problems(&prefs, &registry, None, false).is_empty());
+
+        Edit::ToggleTool(Tool::ScreenRuler).apply(&mut prefs);
+        host.taken_chords.push(fallback);
+        registry.sync(&mut host, &prefs);
+        assert_eq!(
+            problems(&prefs, &registry, None, false),
+            [(Slot::Pin, Problem::Taken), (Slot::Ruler, Problem::Taken)]
         );
     }
 

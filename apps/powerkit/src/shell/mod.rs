@@ -22,10 +22,12 @@ use powerkit_app::intent::Intent;
 use powerkit_app::ports::{Autostart, SettingsStore};
 use powerkit_app::view::{AlwaysOnView, tray};
 use powerkit_core::always_on::{Request, Session};
+use powerkit_core::always_top::Pin;
 use powerkit_platform_windows::{
-    Balloon, awake, clipboard, clock, color, command, events, fault, frame, hotkeys, icons,
-    instance, intents, keys, language, media_renamer, menu, menu_hint, package, power, power_mouse,
-    power_store, recovery, resize, ruler, settings_file, startup, theme, top, ui_strings, wide,
+    Balloon, awake, clipboard, clock, color, command, events, fault, foreground, frame, hotkeys,
+    icons, instance, intents, keys, language, media_renamer, menu, menu_hint, package, power,
+    power_mouse, power_store, recovery, resize, ruler, settings_file, startup, theme, top,
+    ui_strings, wide,
 };
 pub use powerkit_platform_windows::{report, report_error};
 use powerkit_ui_reactor::{resize_dialog, window, winui_host};
@@ -216,10 +218,10 @@ fn commit_capture(hwnd: HWND, edit: Edit) {
 fn apply_feature_prefs(hwnd: HWND, prefs: &powerkit_core::settings::Preferences) -> io::Result<()> {
     // Workers read the manager switches and program paths, so publish them first.
     power_store::managers().configure(&prefs.power_store);
-    if prefs.modules.always_top {
-        top::apply_prefs(prefs);
-    } else {
-        let _ = top::release();
+    if let Err(error) = top::apply_prefs(prefs) {
+        // The UI timer can retry restoration while the tool is off. Do not
+        // stop the other tools just because one window refused a change.
+        report_error(&error);
     }
     if prefs.modules.screen_ruler {
         ruler::apply_prefs(prefs);
@@ -305,10 +307,10 @@ impl Drop for Handle {
 fn always_on_view() -> AlwaysOnView {
     with_state(|s| awake::view(&s.app.prefs, s.tray_available))
 }
-fn tooltip(view: &AlwaysOnView) -> String {
+fn tooltip(view: &AlwaysOnView, pin: &Pin) -> String {
     let t = ui_strings();
     let always_on = view.session.active().then(|| view.status(t));
-    App::caption(t, always_on.as_deref(), &top::session(), ruler::active())
+    App::caption(t, always_on.as_deref(), pin, ruler::active())
 }
 fn current_resize() -> powerkit_core::image_resizer::ResizeSettings {
     with_state(|s| s.app.prefs.resize.clone())
@@ -546,7 +548,9 @@ fn answer(hwnd: HWND, ask: Ask) -> io::Result<()> {
 }
 fn update_view(hwnd: HWND, force: bool) {
     let view = always_on_view();
-    let caption = tooltip(&view);
+    let force = top::take_changed() || force;
+    let pin = top::session();
+    let caption = tooltip(&view, &pin);
     let (changed, available) = with_state_mut(|s| {
         let changed =
             force || s.last_caption != caption || s.last_always_on.as_ref() != Some(&view);
@@ -557,13 +561,12 @@ fn update_view(hwnd: HWND, force: bool) {
     if !changed {
         return;
     }
-    if available && tray(hwnd, NIM_MODIFY, force).is_err() {
+    if available && write_tray(hwnd, NIM_MODIFY, force, &caption).is_err() {
         mark_tray_unavailable(hwnd);
     }
-    window::publish(snapshot(caption, view));
+    window::publish(snapshot(caption, view, &pin));
 }
-fn snapshot(status: String, mut always_on: AlwaysOnView) -> window::Snapshot {
-    let pin = top::session();
+fn snapshot(status: String, mut always_on: AlwaysOnView, pin: &Pin) -> window::Snapshot {
     with_state(|s| {
         let prefs = &s.app.prefs;
         always_on.notifications_available = s.tray_available && prefs.show_tray;
@@ -573,7 +576,8 @@ fn snapshot(status: String, mut always_on: AlwaysOnView) -> window::Snapshot {
             status,
             ui_language: language::resolve(prefs.language),
             always_on,
-            pin: &pin,
+            pin,
+            pinned_windows: top::pinned_windows(),
             ruler_active: ruler::active(),
             hotkey_label: &|slot| hotkeys::label(slot, prefs),
             hotkey_problems: hotkeys::problems(prefs, s.app.hotkey_rejected(), quiet),
@@ -616,7 +620,12 @@ fn shutdown_tools(hwnd: HWND) {
         s.app.media_renamer.shutdown();
     });
     hotkeys::shutdown();
-    top::shutdown();
+    if let Err(error) = top::shutdown() {
+        with_state_mut(|s| {
+            s.fault
+                .get_or_insert_with(|| fault::describe(&error, ui_strings()));
+        });
+    }
     ruler::shutdown();
     power_mouse::shutdown();
 }
@@ -693,6 +702,14 @@ fn tray_icon(hwnd: HWND, refresh: bool) -> isize {
     icon
 }
 fn tray(hwnd: HWND, operation: u32, refresh_icon: bool) -> io::Result<()> {
+    let caption = if operation == NIM_DELETE {
+        String::new()
+    } else {
+        tooltip(&always_on_view(), &top::session())
+    };
+    write_tray(hwnd, operation, refresh_icon, &caption)
+}
+fn write_tray(hwnd: HWND, operation: u32, refresh_icon: bool, caption: &str) -> io::Result<()> {
     if matches!(operation, NIM_ADD | NIM_DELETE) {
         with_state_mut(|s| s.balloons = Default::default());
     }
@@ -710,12 +727,7 @@ fn tray(hwnd: HWND, operation: u32, refresh_icon: bool) -> io::Result<()> {
     } else {
         tray_icon(hwnd, refresh_icon) as _
     };
-    for (dst, src) in data
-        .szTip
-        .iter_mut()
-        .take(127)
-        .zip(tooltip(&always_on_view()).encode_utf16())
-    {
+    for (dst, src) in data.szTip.iter_mut().take(127).zip(caption.encode_utf16()) {
         *dst = src;
     }
     if unsafe { Shell_NotifyIconW(operation, &data) } == 0 {
@@ -803,8 +815,9 @@ fn apply_tray_preference(hwnd: HWND) -> io::Result<()> {
     }
 }
 fn menu(hwnd: HWND) {
-    top::remember_foreground(hwnd);
+    foreground::sample(hwnd);
     let _ = top::reconcile();
+    let (can_pin, target_pinned) = top::tray_target();
     let (display, interval_minutes, sound, lang, power_store, renamer, modules, layout) =
         with_state(|s| {
             (
@@ -842,6 +855,8 @@ fn menu(hwnd: HWND) {
             },
             always_top: tray::AlwaysTopMenu {
                 pin: &top::session(),
+                can_pin,
+                target_pinned,
                 sound,
             },
             ruler: tray::ScreenRulerMenu {
@@ -978,8 +993,14 @@ fn run_tool(hwnd: HWND, request: ToolRequest) -> io::Result<()> {
             update_view(hwnd, true);
             Ok(())
         }
+        ToolRequest::PinAction(action) => {
+            let result = top::act(action);
+            // A partial restore still detaches pins. Publish before reporting it.
+            update_view(hwnd, true);
+            result
+        }
         ToolRequest::StepOpacity(delta) => {
-            let _ = top::step_tray_opacity(delta);
+            top::step_tray_opacity(delta)?;
             Ok(())
         }
         ToolRequest::ToggleForegroundPin => {
@@ -988,7 +1009,7 @@ fn run_tool(hwnd: HWND, request: ToolRequest) -> io::Result<()> {
             Ok(())
         }
         ToolRequest::StepForegroundOpacity(delta) => {
-            let _ = top::step_foreground_opacity(delta);
+            top::step_foreground_opacity(delta)?;
             Ok(())
         }
         ToolRequest::ToggleAlwaysOn => awake::toggle(hwnd),
@@ -1059,6 +1080,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     | WM_HOTKEY
                     | intents::WAKE
                     | CALLBACK
+                    | top::CHANGED
                     | WM_TIMER
                     | events::EVENT
             )
@@ -1228,6 +1250,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 open_pending_resize(hwnd);
                 0
             }
+            top::CHANGED => {
+                if top::take_changed() {
+                    update_view(hwnd, true);
+                }
+                0
+            }
+            WM_TIMER if w == top::TIMER => {
+                top::on_timer();
+                0
+            }
             WM_TIMER if w == ruler::TIMER => {
                 ruler::on_timer();
                 0
@@ -1257,13 +1289,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let age_changed = window::current_page() == window::Page::PowerStore
                     && winui_host::settings_visible()
                     && with_state_mut(|s| s.app.power_store.advance_check_clock(clock::now_utc()));
-                top::remember_foreground(hwnd);
-                if top::reconcile() || changed {
+                foreground::sample(hwnd);
+                top::poll();
+                let pins_changed = window::current_page() == window::Page::AlwaysTop
+                    && winui_host::settings_visible()
+                    && top::refresh_list();
+                if top::take_changed() || changed || pins_changed {
                     update_view(hwnd, true);
                 } else if age_changed {
                     // Only the visible label changed. No tray write or catalogue refresh.
                     let view = always_on_view();
-                    window::publish(snapshot(tooltip(&view), view));
+                    let pin = top::session();
+                    window::publish(snapshot(tooltip(&view, &pin), view, &pin));
                 }
                 if let Some(count) = updates {
                     let t = ui_strings();

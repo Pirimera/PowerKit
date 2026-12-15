@@ -26,21 +26,20 @@ pub(super) fn restore_pin_if_dropped() {
     };
     let hwnds: Vec<HWND> = PIN.with(|s| s.borrow().pins.iter().map(|pin| pin.hwnd).collect());
     for hwnd in hwnds {
-        if live(hwnd) && !is_topmost(hwnd) {
+        if owns_pin(hwnd) && !is_topmost(hwnd) {
             let _ = set_topmost(hwnd, true);
-            glue_border_for(hwnd);
+            show_border(hwnd);
         }
     }
 }
 pub(super) fn reapply_pin(hwnd: HWND) {
-    if !is_pinned_window(hwnd) || !live(hwnd) {
+    if !owns_pin(hwnd) || is_topmost(hwnd) {
         return;
     }
     let Some(_hold) = Holding::acquire() else {
         return;
     };
     let _ = set_topmost(hwnd, true);
-    glue_border_for(hwnd);
 }
 /// Event ranges: foreground through minimize end; destroy, show, hide, focus and
 /// location change; cloak and uncloak. The cloak pair has its own hook so the
@@ -50,17 +49,82 @@ const HOOK_RANGES: [(u32, u32); 3] = [
     (EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE),
     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
 ];
-pub(super) fn install_hooks() {
-    uninstall_hooks();
-    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    // SAFETY: out-of-context hooks call back on this UI thread's message loop, where
-    // the callback only touches thread-local pin state.
-    let hooks = HOOK_RANGES.map(|(min, max)| unsafe {
-        SetWinEventHook(min, max, null_mut(), Some(on_win_event), 0, 0, flags) as isize
+/// One timer covers missing rings, dropped events and detached restores.
+/// Smoke fixtures run without a listener and can drive on_timer explicitly.
+pub(super) fn sync_watches() {
+    let (app, hooks, timer, active, pending) = PIN.with(|s| {
+        let s = s.borrow();
+        (
+            s.app,
+            s.hooks,
+            s.timer,
+            !s.pins.is_empty(),
+            !s.pending.is_empty(),
+        )
     });
-    PIN.with(|s| s.borrow_mut().hooks = hooks);
+    if app.is_null() {
+        return;
+    }
+    if !active && hooks != [0; 3] {
+        uninstall_hooks();
+    } else if active && hooks.contains(&0) {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        for (i, (min, max)) in HOOK_RANGES.into_iter().enumerate() {
+            if hooks[i] == 0 {
+                // SAFETY: delivered on the UI thread that owns the pins. A
+                // missing hook is retried on the next maintenance tick.
+                let hook = unsafe {
+                    SetWinEventHook(min, max, null_mut(), Some(on_win_event), 0, 0, flags)
+                };
+                PIN.with(|s| s.borrow_mut().hooks[i] = hook as isize);
+            }
+        }
+    }
+    if (active || pending) && !timer {
+        // SAFETY: WM_TIMER is handled on this app window's owner thread.
+        let started = unsafe { SetTimer(app, TIMER, 500, None) } != 0;
+        PIN.with(|s| s.borrow_mut().timer = started);
+    } else if !active && !pending && timer {
+        stop_timer(app);
+    }
 }
-pub(super) fn uninstall_hooks() {
+fn stop_timer(app: HWND) {
+    // SAFETY: timer and window belong to the UI thread, no callback pointer.
+    unsafe {
+        KillTimer(app, TIMER);
+    }
+    PIN.with(|s| s.borrow_mut().timer = false);
+}
+pub(super) fn uninstall() {
+    uninstall_hooks();
+    let (app, timer) = PIN.with(|s| {
+        let mut s = s.borrow_mut();
+        s.dirty = false;
+        (std::mem::replace(&mut s.app, null_mut()), s.timer)
+    });
+    if timer {
+        stop_timer(app);
+    }
+}
+pub fn on_timer() {
+    // A failed restore was already surfaced by the initiating command. Keep
+    // retrying only the outstanding steps without repeated error dialogs.
+    let _ = retry_restores();
+    let targets: Vec<_> = PIN.with(|s| s.borrow().pins.iter().map(|pin| pin.hwnd).collect());
+    for target in targets {
+        sync_border(target);
+    }
+    sync_watches();
+}
+pub fn poll() {
+    if PIN.with(|s| {
+        let s = s.borrow();
+        !s.timer && (!s.pins.is_empty() || !s.pending.is_empty())
+    }) {
+        on_timer();
+    }
+}
+fn uninstall_hooks() {
     let hooks = PIN.with(|s| std::mem::take(&mut s.borrow_mut().hooks));
     // SAFETY: hooks were installed on this thread and are unhooked once.
     for hook in hooks.into_iter().filter(|&hook| hook != 0) {
@@ -69,8 +133,8 @@ pub(super) fn uninstall_hooks() {
         }
     }
 }
-pub(super) unsafe extern "system" fn on_win_event(
-    _: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+unsafe extern "system" fn on_win_event(
+    hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
     id_object: i32,
@@ -81,42 +145,39 @@ pub(super) unsafe extern "system" fn on_win_event(
     if id_object != OBJID_WINDOW {
         return;
     }
-    let app = PIN.with(|s| s.borrow().app);
-    if app.is_null() {
-        return;
+    if !hook.is_null() && PIN.with(|s| s.borrow().hooks.contains(&(hook as isize))) {
+        on_event(event, hwnd);
     }
-    on_event(event, hwnd, app);
 }
 /// Window-event handling, separate from the hook callback so the smoke check can
 /// drive it: the hooks skip PowerKit's own process and never see its fixtures.
-pub(super) fn on_event(event: u32, hwnd: HWND, app: HWND) {
+pub(super) fn on_event(event: u32, hwnd: HWND) {
     match event {
         EVENT_SYSTEM_FOREGROUND => {
-            let _ = offer(hwnd, app);
             restore_pin_if_dropped();
             // The backup timer is slow, so a focused pinned window restacks its ring here.
             let root = root_window(hwnd);
-            if is_pinned_window(root) {
-                glue_border_for(root);
+            if owns_pin(root) {
+                show_border(root);
             }
         }
         EVENT_OBJECT_FOCUS => restore_pin_if_dropped(),
         EVENT_SYSTEM_MINIMIZESTART => {
             let target = root_window(hwnd);
-            if is_pinned_window(target) {
+            if owns_pin(target) {
                 hide_border_for(target);
             }
         }
         EVENT_SYSTEM_MINIMIZEEND => {
             let target = root_window(hwnd);
-            if is_pinned_window(target) {
+            if owns_pin(target) {
                 reapply_pin(target);
                 show_border(target);
             }
         }
         // Destroy, show, hide and cloak name the window itself. Match it exactly: by
         // now a destroyed window has no root, and a child's root is not the target.
-        EVENT_OBJECT_DESTROY if tracked(hwnd) => {
+        EVENT_OBJECT_DESTROY if tracked(hwnd) && !owns_pin(hwnd) => {
             let _ = unpin_window(hwnd);
         }
         EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
@@ -126,8 +187,8 @@ pub(super) fn on_event(event: u32, hwnd: HWND, app: HWND) {
         }
         EVENT_OBJECT_LOCATIONCHANGE | EVENT_SYSTEM_MOVESIZEEND => {
             let target = root_window(hwnd);
-            if is_pinned_window(target) {
-                glue_border_for(target);
+            if owns_pin(target) {
+                show_border(target);
             }
         }
         _ => {}
