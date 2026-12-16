@@ -62,6 +62,10 @@ pub enum Command {
     RulerUnitCm,
     RulerUnitMm,
     RulerUnitDip,
+    RulerLineFixed,
+    RulerLineAutomatic,
+    RulerLineOutline,
+    ToggleRulerCopyFeedback,
     ToggleResizeShrink,
     ToggleResizeReplace,
     ToggleResizeOrientation,
@@ -187,7 +191,11 @@ impl Command {
             | Self::RulerUnitIn
             | Self::RulerUnitCm
             | Self::RulerUnitMm
-            | Self::RulerUnitDip => Tool::ScreenRuler,
+            | Self::RulerUnitDip
+            | Self::RulerLineFixed
+            | Self::RulerLineAutomatic
+            | Self::RulerLineOutline
+            | Self::ToggleRulerCopyFeedback => Tool::ScreenRuler,
             Self::ResizeOpen
             | Self::ToggleResizeShrink
             | Self::ToggleResizeReplace
@@ -268,6 +276,7 @@ impl Command {
             Self::ToggleRulerContinuous => Edit::ToggleRulerContinuous,
             Self::ToggleRulerChannel => Edit::ToggleRulerPerChannel,
             Self::ToggleRulerFeet => Edit::ToggleRulerFeet,
+            Self::ToggleRulerCopyFeedback => Edit::ToggleRulerCopyFeedback,
             Self::RulerToleranceDown => Edit::StepRulerTolerance(-1),
             Self::RulerToleranceUp => Edit::StepRulerTolerance(1),
             Self::ToggleResizeShrink => Edit::ToggleResizeShrinkOnly,
@@ -288,6 +297,8 @@ impl Command {
                     Edit::RulerMode(mode)
                 } else if let Some(unit) = command.ruler_unit() {
                     Edit::RulerUnit(unit)
+                } else if let Some(style) = command.ruler_line_style() {
+                    Edit::RulerLineStyle(style)
                 } else if let Some(encoder) = command.resize_encoder() {
                     Edit::ResizeEncoder(encoder)
                 } else {
@@ -330,6 +341,16 @@ impl Command {
             Self::RulerUnitDip => powerkit_core::screen_ruler::Unit::Dip,
             _ => return None,
         })
+    }
+
+    pub fn ruler_line_style(self) -> Option<powerkit_core::screen_ruler::LineStyle> {
+        use powerkit_core::screen_ruler::LineStyle;
+        match self {
+            Self::RulerLineFixed => Some(LineStyle::Fixed),
+            Self::RulerLineAutomatic => Some(LineStyle::Automatic),
+            Self::RulerLineOutline => Some(LineStyle::Outline),
+            _ => None,
+        }
     }
 
     pub fn theme(self) -> Option<powerkit_core::settings::AppTheme> {
@@ -393,6 +414,11 @@ pub const RULER_UNIT_ORDER: [Command; 5] = [
     Command::RulerUnitCm,
     Command::RulerUnitMm,
     Command::RulerUnitDip,
+];
+pub const RULER_LINE_ORDER: [Command; 3] = [
+    Command::RulerLineFixed,
+    Command::RulerLineAutomatic,
+    Command::RulerLineOutline,
 ];
 pub const RESIZE_ENCODER_ORDER: [Command; 5] = [
     Command::ResizeEncoderJpeg,
@@ -496,6 +522,29 @@ mod tests {
     }
 
     #[test]
+    fn ruler_styles_and_feedback_are_independent_and_keep_the_chosen_color() {
+        use powerkit_core::screen_ruler::LineStyle;
+        let mut prefs = powerkit_core::settings::Preferences::default();
+        let original = prefs.clone();
+        for (command, style) in RULER_LINE_ORDER.into_iter().zip([
+            LineStyle::Fixed,
+            LineStyle::Automatic,
+            LineStyle::Outline,
+        ]) {
+            assert_eq!(command.tool(), Some(Tool::ScreenRuler));
+            command.edit().unwrap().apply(&mut prefs);
+            assert_eq!(prefs.ruler_line_style, style);
+            assert_eq!(prefs.ruler_color, original.ruler_color);
+            assert!(prefs.ruler_copy_feedback);
+        }
+        let toggle = Command::ToggleRulerCopyFeedback;
+        assert_eq!(toggle.tool(), Some(Tool::ScreenRuler));
+        toggle.edit().unwrap().apply(&mut prefs);
+        assert!(!prefs.ruler_copy_feedback);
+        assert_eq!(prefs.ruler_line_style, LineStyle::Outline);
+    }
+
+    #[test]
     fn hiding_the_border_preserves_its_appearance_settings() {
         let mut prefs = powerkit_core::settings::Preferences {
             frame_opacity: 80,
@@ -553,6 +602,7 @@ mod tests {
             .chain(LANG_ORDER)
             .chain(RULER_MODE_ORDER)
             .chain(RULER_UNIT_ORDER)
+            .chain(RULER_LINE_ORDER)
             .chain(RESIZE_ENCODER_ORDER)
             .chain(RESIZE_PNG_ORDER)
         {

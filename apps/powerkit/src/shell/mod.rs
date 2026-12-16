@@ -7,6 +7,8 @@
 //! crate and the UI crate meet only here. All UI and power calls run on the
 //! message-loop thread.
 mod balloons;
+#[cfg(test)]
+mod ruler_smoke;
 mod smoke;
 
 use command::{Command, EXIT, MenuId, OPEN};
@@ -30,7 +32,7 @@ use powerkit_platform_windows::{
     ui_strings, wide,
 };
 pub use powerkit_platform_windows::{report, report_error};
-use powerkit_ui_reactor::{resize_dialog, window, winui_host};
+use powerkit_ui_reactor::{resize_dialog, ruler as ruler_ui, window, winui_host};
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -62,6 +64,8 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     /// Set while a logon/tray start waits for the first settings open to load WinUI.
     static SHELL_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static RULER_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static RULER_CREATING: Cell<bool> = const { Cell::new(false) };
 }
 struct State {
     shutting_down: bool,
@@ -226,6 +230,7 @@ fn apply_feature_prefs(hwnd: HWND, prefs: &powerkit_core::settings::Preferences)
     if prefs.modules.screen_ruler {
         ruler::apply_prefs(prefs);
     } else {
+        RULER_REQUESTED.set(false);
         ruler::suspend();
     }
     if prefs.modules.always_on {
@@ -372,6 +377,35 @@ fn open_resize(
     }
     report(ui_strings().settings_unavailable);
 }
+fn open_ruler_window() -> io::Result<()> {
+    if window::open_ruler(ruler_ui::Seed {
+        model: ruler::toolbar_model(),
+        dispatch: ruler::dispatch,
+    }) {
+        RULER_CREATING.set(true);
+        Ok(())
+    } else {
+        RULER_REQUESTED.set(false);
+        Err(io::Error::other(ui_strings().settings_unavailable))
+    }
+}
+
+fn toggle_ruler(hwnd: HWND) -> io::Result<()> {
+    if RULER_CREATING.get() {
+        RULER_REQUESTED.set(!RULER_REQUESTED.get());
+        return Ok(());
+    }
+    if let Some(toolbar) = winui_host::ruler() {
+        return ruler::toggle(toolbar);
+    }
+    RULER_REQUESTED.set(!RULER_REQUESTED.get());
+    if shell_is_deferred() {
+        request_shell(hwnd);
+        return Ok(());
+    }
+    open_ruler_window()
+}
+
 fn present(hwnd: HWND) {
     if winui_host::present() {
         return;
@@ -931,7 +965,11 @@ fn on_event(hwnd: HWND, event: Event) {
             }
         }
         Event::ResizeProgress => resize_dialog::on_job(),
-        Event::Suspending => power_mouse::on_suspend(),
+        Event::Suspending => {
+            RULER_REQUESTED.set(false);
+            ruler::suspend();
+            power_mouse::on_suspend();
+        }
         Event::Resumed => {
             power_mouse::on_resume();
             if let Err(e) = awake::resume(hwnd) {
@@ -952,6 +990,10 @@ fn on_event(hwnd: HWND, event: Event) {
         | Event::SessionUnlocked
         | Event::SessionDisconnected
         | Event::SessionConnected => {
+            if matches!(event, Event::SessionLocked | Event::SessionDisconnected) {
+                RULER_REQUESTED.set(false);
+                ruler::suspend();
+            }
             let result = match event {
                 Event::SessionLocked | Event::SessionDisconnected => awake::set_locked(hwnd, true),
                 Event::SessionUnlocked => awake::set_locked(hwnd, false),
@@ -1014,7 +1056,7 @@ fn run_tool(hwnd: HWND, request: ToolRequest) -> io::Result<()> {
         }
         ToolRequest::ToggleAlwaysOn => awake::toggle(hwnd),
         ToolRequest::ToggleRuler => {
-            let result = ruler::toggle();
+            let result = toggle_ruler(hwnd);
             update_view(hwnd, true);
             result
         }
@@ -1147,6 +1189,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let icons = icons::apply_window(w as HWND, previous);
                 with_state_mut(|s| s.icons = icons);
                 winui_host::apply_shell_opacity(with_state(|s| s.app.prefs.shell_opacity));
+                if RULER_REQUESTED.get()
+                    && !RULER_CREATING.get()
+                    && let Err(error) = open_ruler_window()
+                {
+                    report_error(&error);
+                }
                 // Packaged StartupTask APIs need this UI thread; sync once the
                 // settings shell exists rather than during pre-WinUI launch.
                 if !with_state(|s| s.smoke) {
@@ -1156,6 +1204,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         with_state_mut(|s| s.app.warning = Some(warning));
                         update_view(hwnd, true);
                     }
+                }
+                0
+            }
+            winui_host::RULER_CREATED => {
+                RULER_CREATING.set(false);
+                winui_host::allow_ruler();
+                if RULER_REQUESTED.replace(false) && !with_state(|s| s.shutting_down) {
+                    if w == 0 || winui_host::ruler() != Some(w as HWND) {
+                        report(ui_strings().settings_unavailable);
+                    } else if let Err(error) = ruler::toggle(w as HWND) {
+                        report_error(&error);
+                    }
+                    update_view(hwnd, true);
+                }
+                0
+            }
+            ruler::UPDATED => {
+                if let Some(model) = ruler::take_update() {
+                    ruler_ui::refresh(model);
                 }
                 0
             }
@@ -1358,6 +1425,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 // The reactor loop ends once every WinUI window closes; posting
                 // WM_QUIT while a WinUI window is alive crashes WinUI.
                 resize_dialog::close_for_exit();
+                ruler_ui::close_for_exit();
                 if !winui_host::close_for_exit() {
                     PostQuitMessage(0);
                 }
@@ -1607,7 +1675,7 @@ pub fn run() -> io::Result<()> {
                     // User exited from the tray before opening settings.
                 } else {
                     with_state_mut(|s| s.shell_deferred = false);
-                    run_settings_shell(hwnd, false)?;
+                    run_settings_shell(hwnd, RULER_REQUESTED.get())?;
                 }
             } else {
                 if let Some(files) = resize_files {

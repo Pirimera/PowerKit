@@ -13,4 +13,5 @@ pub mod image_resizer;
 pub mod media_renamer;
 pub mod power_mouse;
 pub mod power_store;
+pub mod screen_ruler;
 pub mod settings;

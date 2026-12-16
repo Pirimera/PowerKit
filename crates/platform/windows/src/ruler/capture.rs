@@ -1,18 +1,26 @@
-//! Screen capture: per-monitor GDI surfaces, the first capture of every monitor
-//! and in-place recapture for continuous mode and tool changes.
-use super::*;
+//! Monitor discovery is independent of capture. Opening the toolbar alone
+//! requires neither a screenshot nor a full-screen bitmap.
+use super::surface::Dib;
+use crate::fault::Fault;
+use std::{
+    io,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{LPARAM, RECT},
+    Graphics::Gdi::{
+        BitBlt, CAPTUREBLT, CreateDCW, DeleteDC, EnumDisplayMonitors, GdiFlush, GetDC,
+        GetDeviceCaps, GetMonitorInfoW, HDC, HMONITOR, HORZRES, HORZSIZE, MONITORINFOEXW,
+        ReleaseDC, SRCCOPY,
+    },
+    UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        WindowsAndMessaging::MONITORINFOF_PRIMARY,
+    },
+};
 
-/// `SRCCOPY | CAPTUREBLT`: include layered windows the user sees; the ruler's own
-/// windows are kept out by `WDA_EXCLUDEFROMCAPTURE`.
-const CAPTURE: u32 = SRCCOPY | 0x4000_0000;
-
-thread_local! {
-    /// Filled by `enum_monitor` during one `capture` call on this UI thread.
-    static SHOTS: RefCell<Vec<Shot>> = const { RefCell::new(Vec::new()) };
-}
-
-/// One monitor as captured when a session opens.
-pub(super) struct Shot {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Display {
     pub(super) origin_x: i32,
     pub(super) origin_y: i32,
     pub(super) width: i32,
@@ -20,124 +28,121 @@ pub(super) struct Shot {
     pub(super) dpi: f32,
     pub(super) px_to_mm: f32,
     pub(super) primary: bool,
-    pub(super) pixels: Vec<u32>,
-    pub(super) surface: Dib,
 }
 
-/// A 32-bit top-down DIB section selected into its own memory DC. Owned by one
-/// monitor and used only on the UI thread that created it.
-pub(super) struct Dib {
-    pub(super) dc: HDC,
-    bitmap: HBITMAP,
-    previous: HGDIOBJ,
-    pub(super) bits: *mut u32,
-    pub(super) width: i32,
-    pub(super) height: i32,
-    /// Label font and the DPI it was made for. Owned by this surface, never left
-    /// selected into `dc`, and deleted in `release`.
-    pub(super) font: Cell<(HFONT, i32)>,
-}
-impl Dib {
-    pub(super) fn new(width: i32, height: i32) -> io::Result<Self> {
-        unsafe {
-            let screen = GetDC(null_mut());
-            if screen.is_null() {
-                return Err(Fault::ScreenContext.into());
-            }
-            let dc = CreateCompatibleDC(screen);
-            ReleaseDC(null_mut(), screen);
-            if dc.is_null() {
-                return Err(Fault::MeasureSurface.into());
-            }
-            let mut info = std::mem::zeroed::<BITMAPINFO>();
-            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = width;
-            info.bmiHeader.biHeight = -height;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-            let mut bits = null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if bitmap.is_null() || bits.is_null() {
-                DeleteDC(dc);
-                return Err(Fault::MeasureSurface.into());
-            }
-            let previous = SelectObject(dc, bitmap);
-            Ok(Self {
-                dc,
-                bitmap,
-                previous,
-                bits: bits.cast(),
-                width,
-                height,
-                font: Cell::new((null_mut(), 0)),
-            })
-        }
+/// An incomplete layout would allow input through to uncovered monitors.
+/// Accept the enumeration only if every listed monitor can be described.
+pub(super) fn displays() -> io::Result<Vec<Display>> {
+    let mut handles = Vec::<HMONITOR>::new();
+    // SAFETY: the synchronous callback has exclusive access to this local vec
+    // for the duration of this call on the UI thread. Null DC and clip select
+    // the entire virtual desktop.
+    let complete = unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_monitor),
+            (&raw mut handles) as LPARAM,
+        )
+    };
+    if complete == 0 || handles.is_empty() {
+        return Err(Fault::NoDisplay.into());
     }
-    pub(super) fn release(&mut self) {
-        unsafe {
-            let (font, _) = self.font.replace((null_mut(), 0));
-            if !font.is_null() {
-                DeleteObject(font);
-            }
-            if !self.dc.is_null() {
-                SelectObject(self.dc, self.previous);
-                DeleteObject(self.bitmap);
-                DeleteDC(self.dc);
-            }
-        }
-        self.dc = null_mut();
-        self.bitmap = null_mut();
-        self.bits = null_mut();
-    }
-}
-impl Drop for Dib {
-    fn drop(&mut self) {
-        self.release();
-    }
+    handles.into_iter().map(describe).collect()
 }
 
-/// Captures every monitor once, in `EnumDisplayMonitors` order.
-pub(super) fn capture() -> io::Result<Vec<Shot>> {
-    SHOTS.with(|shots| shots.borrow_mut().clear());
-    unsafe {
-        EnumDisplayMonitors(null_mut(), null(), Some(enum_monitor), 0);
-    }
-    let shots = SHOTS.with(|shots| std::mem::take(&mut *shots.borrow_mut()));
-    if shots.is_empty() {
-        Err(Fault::NoDisplay.into())
-    } else {
-        Ok(shots)
-    }
-}
 unsafe extern "system" fn enum_monitor(
     monitor: HMONITOR,
     _hdc: HDC,
-    rect: *mut RECT,
-    _data: LPARAM,
+    _rect: *mut RECT,
+    data: LPARAM,
 ) -> i32 {
-    if rect.is_null() {
-        return 1;
-    }
-    // SAFETY: EnumDisplayMonitors passes a valid monitor RECT for this call.
-    let rect = unsafe { *rect };
-    let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
-    if width < 3 || height < 3 {
-        return 1;
-    }
-    if let Some(shot) = grab(monitor, rect, width, height) {
-        SHOTS.with(|shots| shots.borrow_mut().push(shot));
-    }
+    // SAFETY: displays passes this stack address to EnumDisplayMonitors, which
+    // serially invokes us before returning. The monitor handles are borrowed.
+    let handles = unsafe { &mut *(data as *mut Vec<HMONITOR>) };
+    handles.push(monitor);
     1
 }
-/// Copies the screen rectangle at `(x, y)` into `surface`, which must already have
-/// the rectangle's size.
-fn blit_screen(surface: &Dib, x: i32, y: i32) -> bool {
+
+fn describe(monitor: HMONITOR) -> io::Result<Display> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let (mut dpi_x, mut dpi_y) = (0, 0);
+    // SAFETY: Windows validates this borrowed monitor handle. The extended
+    // structure starts with MONITORINFO and all out-parameters live through
+    // these synchronous calls on the enumerating thread.
+    unsafe {
+        if GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0
+            || GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) < 0
+            || dpi_x == 0
+        {
+            return Err(Fault::NoDisplay.into());
+        }
+    }
+    let rect = info.monitorInfo.rcMonitor;
+    let (width, height) = dimensions(rect)?;
+    Ok(Display {
+        origin_x: rect.left,
+        origin_y: rect.top,
+        width,
+        height,
+        dpi: dpi_x as f32,
+        px_to_mm: physical_scale(&info),
+        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+    })
+}
+
+fn dimensions(rect: RECT) -> io::Result<(i32, i32)> {
+    match (
+        rect.right.checked_sub(rect.left),
+        rect.bottom.checked_sub(rect.top),
+    ) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Ok((w, h)),
+        _ => Err(Fault::NoDisplay.into()),
+    }
+}
+
+/// Physical dimensions are optional. Zero requests the core's 96 DPI fallback.
+fn physical_scale(info: &MONITORINFOEXW) -> f32 {
+    let name = info.szDevice.as_ptr();
+    // SAFETY: GetMonitorInfoW gave us a NUL-terminated display name. Supply
+    // it as both driver and device so that a secondary display gets its own DC.
+    // The DC is created, queried and deleted on this same thread.
+    unsafe {
+        let device = CreateDCW(name, name, null(), null());
+        if device.is_null() {
+            return 0.0;
+        }
+        let mm = GetDeviceCaps(device, HORZSIZE as i32);
+        let px = GetDeviceCaps(device, HORZRES as i32);
+        DeleteDC(device);
+        if mm > 0 && px > 0 {
+            mm as f32 / px as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Capture straight into the reusable DIB. A failed grab leaves no stale
+/// frame for the next edge measurement to consume.
+pub(super) fn grab(display: &Display, surface: &mut Option<Dib>) -> io::Result<()> {
+    let result = Dib::ensure(surface, display.width, display.height)
+        .and_then(|dib| blit(dib, display.origin_x, display.origin_y));
+    if result.is_err() {
+        *surface = None;
+    }
+    result
+}
+
+fn blit(surface: &mut Dib, x: i32, y: i32) -> io::Result<()> {
+    // SAFETY: this thread exclusively borrows the destination DIB and holds
+    // the screen DC until its GDI batch completes. CAPTUREBLT includes other
+    // layered windows. The ruler excludes its own windows at creation.
     unsafe {
         let screen = GetDC(null_mut());
         if screen.is_null() {
-            return false;
+            return Err(Fault::ScreenContext.into());
         }
         let copied = BitBlt(
             surface.dc,
@@ -148,83 +153,53 @@ fn blit_screen(surface: &Dib, x: i32, y: i32) -> bool {
             screen,
             x,
             y,
-            CAPTURE,
+            SRCCOPY | CAPTUREBLT,
         );
+        let result = if copied == 0 {
+            Err(io::Error::last_os_error())
+        } else if GdiFlush() == 0 {
+            Err(Fault::ScreenContext.into())
+        } else {
+            Ok(())
+        };
         ReleaseDC(null_mut(), screen);
-        GdiFlush();
-        copied != 0 && !surface.bits.is_null()
+        result
     }
 }
-/// Copies a captured surface into `pixels` (reusing its allocation), dropping alpha
-/// and moving the overlay color key off real pixels so captured magenta never
-/// turns transparent.
-fn read_surface(surface: &Dib, pixels: &mut Vec<u32>) {
-    let count = (surface.width as usize) * (surface.height as usize);
-    pixels.resize(count, 0);
-    // SAFETY: `bits` addresses the DIB section's width*height 32-bit pixels. The
-    // section is owned by `surface`, lives until `release`, and GDI finished
-    // writing it (`blit_screen` flushed the batch). Only this UI thread uses it.
-    let source = unsafe { std::slice::from_raw_parts(surface.bits, count) };
-    for (pixel, &value) in pixels.iter_mut().zip(source) {
-        let value = value & 0x00FF_FFFF;
-        *pixel = if value == COLOR_KEY { KEY_SAFE } else { value };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_size_accepts_negative_origins_and_rejects_invalid_extents() {
+        let mut rect = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 880,
+        };
+        assert_eq!(dimensions(rect).unwrap(), (1920, 1080));
+        rect.bottom = rect.top;
+        assert!(dimensions(rect).is_err());
+        rect.bottom = 880;
+        rect.left = i32::MIN;
+        assert!(dimensions(rect).is_err());
     }
-}
-/// Recaptures one monitor in place, reusing its capture surface.
-pub(super) fn regrab(monitor: &mut Monitor) -> bool {
-    if monitor
-        .capture
-        .as_ref()
-        .is_none_or(|surface| surface.width != monitor.width || surface.height != monitor.height)
-    {
-        monitor.capture = Dib::new(monitor.width, monitor.height).ok();
-    }
-    let Some(surface) = monitor.capture.as_ref() else {
-        return false;
-    };
-    if !blit_screen(surface, monitor.origin_x, monitor.origin_y) {
-        return false;
-    }
-    read_surface(surface, &mut monitor.pixels);
-    true
-}
-fn grab(monitor: HMONITOR, rect: RECT, width: i32, height: i32) -> Option<Shot> {
-    unsafe {
-        let surface = Dib::new(width, height).ok()?;
-        if !blit_screen(&surface, rect.left, rect.top) {
-            return None;
-        }
-        let mut pixels = Vec::new();
-        read_surface(&surface, &mut pixels);
-        let mut info = std::mem::zeroed::<MONITORINFOEXW>();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        let known = GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0;
-        let primary = known && info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
-        let mut dpi_x = 96u32;
-        let mut dpi_y = 96u32;
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-        let mut px_to_mm = 0.0f32;
-        if known {
-            let device = CreateDCW(info.szDevice.as_ptr(), null(), null(), null());
-            if !device.is_null() {
-                let mm = GetDeviceCaps(device, HORZSIZE as i32);
-                let px = GetDeviceCaps(device, HORZRES as i32);
-                if mm > 0 && px > 0 {
-                    px_to_mm = mm as f32 / px as f32;
-                }
-                DeleteDC(device);
-            }
-        }
-        Some(Shot {
-            origin_x: rect.left,
-            origin_y: rect.top,
-            width,
-            height,
-            dpi: dpi_x.max(96) as f32,
-            px_to_mm,
-            primary,
-            pixels,
-            surface,
-        })
+
+    #[test]
+    fn failed_frame_allocation_discards_the_previous_measurement_source() {
+        let mut surface = Some(Dib::new(2, 2).unwrap());
+        let invalid = Display {
+            origin_x: 0,
+            origin_y: 0,
+            width: 0,
+            height: 2,
+            dpi: 96.0,
+            px_to_mm: 0.0,
+            primary: true,
+        };
+        assert!(grab(&invalid, &mut surface).is_err());
+        assert!(surface.is_none());
     }
 }

@@ -48,6 +48,10 @@ pub const RULER_UNIT_IN: usize = 73;
 pub const RULER_UNIT_CM: usize = 74;
 pub const RULER_UNIT_MM: usize = 75;
 pub const RULER_UNIT_DIP: usize = 76;
+pub const RULER_LINE_FIXED: usize = 77;
+pub const RULER_LINE_AUTOMATIC: usize = 78;
+pub const RULER_LINE_OUTLINE: usize = 79;
+pub const RULER_COPY_FEEDBACK: usize = 80;
 pub const RESIZE_OPEN: usize = 120;
 pub const RESIZE_SHRINK: usize = 121;
 pub const RESIZE_REPLACE: usize = 122;
@@ -162,6 +166,10 @@ impl MenuId for Command {
             Self::RulerUnitCm => RULER_UNIT_CM,
             Self::RulerUnitMm => RULER_UNIT_MM,
             Self::RulerUnitDip => RULER_UNIT_DIP,
+            Self::RulerLineFixed => RULER_LINE_FIXED,
+            Self::RulerLineAutomatic => RULER_LINE_AUTOMATIC,
+            Self::RulerLineOutline => RULER_LINE_OUTLINE,
+            Self::ToggleRulerCopyFeedback => RULER_COPY_FEEDBACK,
             Self::ToggleResizeShrink => RESIZE_SHRINK,
             Self::ToggleResizeReplace => RESIZE_REPLACE,
             Self::ToggleResizeOrientation => RESIZE_ORIENTATION,
@@ -264,6 +272,10 @@ impl MenuId for Command {
             RULER_UNIT_CM => Self::RulerUnitCm,
             RULER_UNIT_MM => Self::RulerUnitMm,
             RULER_UNIT_DIP => Self::RulerUnitDip,
+            RULER_LINE_FIXED => Self::RulerLineFixed,
+            RULER_LINE_AUTOMATIC => Self::RulerLineAutomatic,
+            RULER_LINE_OUTLINE => Self::RulerLineOutline,
+            RULER_COPY_FEEDBACK => Self::ToggleRulerCopyFeedback,
             RESIZE_SHRINK => Self::ToggleResizeShrink,
             RESIZE_REPLACE => Self::ToggleResizeReplace,
             RESIZE_ORIENTATION => Self::ToggleResizeOrientation,
@@ -342,6 +354,10 @@ mod tests {
             Command::ThemeDark,
             Command::LanguageArabic,
             Command::CaptureRulerHotkey,
+            Command::RulerLineFixed,
+            Command::RulerLineAutomatic,
+            Command::RulerLineOutline,
+            Command::ToggleRulerCopyFeedback,
             Command::AlwaysOnInterval,
             Command::AlwaysOnExpiry,
             Command::AlwaysOnBindProcess,

@@ -138,6 +138,8 @@ pub struct Preferences {
     pub ruler_continuous: bool,
     pub ruler_unit: crate::screen_ruler::Unit,
     pub ruler_color: Rgb,
+    pub ruler_line_style: crate::screen_ruler::LineStyle,
+    pub ruler_copy_feedback: bool,
     pub resize: crate::image_resizer::ResizeSettings,
     pub power_store: crate::power_store::PowerStorePreferences,
     pub rename: crate::media_renamer::Preferences,
@@ -189,6 +191,8 @@ impl Default for Preferences {
             ruler_continuous: false,
             ruler_unit: crate::screen_ruler::Unit::Pixel,
             ruler_color: crate::screen_ruler::DEFAULT_LINE_COLOR,
+            ruler_line_style: crate::screen_ruler::LineStyle::Fixed,
+            ruler_copy_feedback: true,
             resize: crate::image_resizer::ResizeSettings::default(),
             power_store: crate::power_store::PowerStorePreferences::default(),
             rename: crate::media_renamer::Preferences::default(),
@@ -316,6 +320,8 @@ fn is_known_key(key: &str) -> bool {
         "ruler_continuous",
         "ruler_unit",
         "ruler_color",
+        "ruler_line_style",
+        "ruler_copy_feedback",
         "resize_shrink",
         "resize_replace",
         "resize_ignore_orientation",
@@ -396,6 +402,8 @@ fn parse(text: &str) -> io::Result<Loaded> {
     let mut ruler_continuous = None;
     let mut ruler_unit = None;
     let mut ruler_color = None;
+    let mut ruler_line_style = None;
+    let mut ruler_copy_feedback = None;
     let mut resize_shrink = None;
     let mut resize_replace = None;
     let mut resize_ignore_orientation = None;
@@ -511,6 +519,15 @@ fn parse(text: &str) -> io::Result<Loaded> {
                 }
                 "ruler_unit" if ruler_unit.is_none() => ruler_unit = Some(parse_unit(value)?),
                 "ruler_color" if ruler_color.is_none() => ruler_color = Some(parse_rgb(value)?),
+                "ruler_line_style" if ruler_line_style.is_none() => {
+                    let index = value.parse::<i32>().map_err(|_| invalid())?;
+                    ruler_line_style = Some(
+                        crate::screen_ruler::LineStyle::from_index(index).ok_or_else(invalid)?,
+                    );
+                }
+                "ruler_copy_feedback" if ruler_copy_feedback.is_none() => {
+                    ruler_copy_feedback = Some(parse_flag(value)?)
+                }
                 "resize_shrink" if resize_shrink.is_none() => {
                     resize_shrink = Some(parse_flag(value)?)
                 }
@@ -790,6 +807,12 @@ fn parse(text: &str) -> io::Result<Loaded> {
     if let Some(ruler_color) = ruler_color {
         prefs.ruler_color = ruler_color;
     }
+    if let Some(style) = ruler_line_style {
+        prefs.ruler_line_style = style;
+    }
+    if let Some(enabled) = ruler_copy_feedback {
+        prefs.ruler_copy_feedback = enabled;
+    }
     if let Some(shrink) = resize_shrink {
         prefs.resize.shrink_only = shrink;
     }
@@ -940,7 +963,7 @@ pub fn encode(prefs: &Preferences) -> String {
     // Writing to a String cannot fail.
     let _ = write!(
         text,
-        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_enabled={}\nframe_rounded={}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\n{resize}{power_store}{rename}{mouse}{modules}",
+        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_enabled={}\nframe_rounded={}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\nruler_line_style={}\nruler_copy_feedback={}\n{resize}{power_store}{rename}{mouse}{modules}",
         prefs.display,
         prefs.interval_minutes,
         prefs.always_on_hotkey.mods_mask(),
@@ -973,7 +996,9 @@ pub fn encode(prefs: &Preferences) -> String {
         prefs.ruler_feet,
         prefs.ruler_continuous,
         prefs.ruler_unit.index(),
-        color_value(Some(prefs.ruler_color))
+        color_value(Some(prefs.ruler_color)),
+        prefs.ruler_line_style.index(),
+        prefs.ruler_copy_feedback
     );
     text
 }
@@ -988,6 +1013,31 @@ mod tests {
         }
         Ok(loaded.prefs)
     }
+    #[test]
+    fn ruler_line_style_and_copy_feedback_upgrade_and_round_trip_independently() {
+        use crate::screen_ruler::LineStyle;
+        let old = strict("version=1\nruler_color=123456").unwrap();
+        assert_eq!(old.ruler_line_style, LineStyle::Fixed);
+        assert!(old.ruler_copy_feedback);
+        for ruler_line_style in [LineStyle::Fixed, LineStyle::Automatic, LineStyle::Outline] {
+            for ruler_copy_feedback in [false, true] {
+                let prefs = Preferences {
+                    ruler_line_style,
+                    ruler_copy_feedback,
+                    ..old.clone()
+                };
+                assert_eq!(strict(&encode(&prefs)).unwrap(), prefs);
+            }
+        }
+        let bad =
+            decode("version=1\nruler_line_style=1\nruler_line_style=2\nruler_copy_feedback=x")
+                .unwrap();
+        assert_eq!(bad.dropped, 2);
+        assert_eq!(bad.prefs.ruler_line_style, LineStyle::Automatic);
+        assert!(bad.prefs.ruler_copy_feedback);
+        assert!(strict("version=1\nruler_line_style=3").is_err());
+    }
+
     #[test]
     fn border_switches_default_on_and_round_trip_independently() {
         let old = strict("version=1\nframe_color=0078D4\nframe_thickness=6").unwrap();

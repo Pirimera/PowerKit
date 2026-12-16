@@ -71,13 +71,13 @@ fn refresh(tree: &mut Tree, snapshot: &Snapshot) {
 }
 
 fn mount_store(snapshot: &Snapshot) -> Tree {
-    mount_store_with_host(snapshot, TestHost::default())
+    mount_page_with_host(Page::PowerStore, snapshot, TestHost::default())
 }
 
-fn mount_store_with_host(snapshot: &Snapshot, host: TestHost) -> Tree {
+fn mount_page_with_host(page: Page, snapshot: &Snapshot, host: TestHost) -> Tree {
     BRIDGE.with(|b| {
         *b.borrow_mut() = Bridge {
-            page: Page::PowerStore,
+            page,
             latest: snapshot.clone(),
             ..Default::default()
         }
@@ -85,9 +85,58 @@ fn mount_store_with_host(snapshot: &Snapshot, host: TestHost) -> Tree {
     let mut tree = Tree::new(RecordingRuntime::default());
     tree.mount_view(View::component::<Shell>(AppWindow(HostHandle::new(host))))
         .unwrap();
-    super::show_page(Page::PowerStore);
+    super::show_page(page);
     tree.dispatch_components(16).unwrap();
     tree
+}
+
+#[test]
+fn ruler_settings_follow_style_and_copy_feedback_in_every_language() {
+    use PropertyId::{TextBlockText, ToggleSwitchIsOn};
+    use powerkit_core::screen_ruler::LineStyle;
+
+    for lang in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+        let t = lang.strings();
+        let mut snapshot = Snapshot {
+            ui_language: lang,
+            ruler_copy_feedback: true,
+            ..Snapshot::default()
+        };
+        let mut tree = mount_page_with_host(Page::ScreenRuler, &snapshot, TestHost::default());
+        for label in [
+            t.ruler_line_style,
+            t.ruler_line_fixed,
+            t.ruler_line_automatic,
+            t.ruler_line_outline,
+            t.ruler_copy_feedback,
+            t.ruler_color,
+        ] {
+            assert!(find(&tree, TextBlockText, label).is_some(), "{label}");
+        }
+        // The only enabled ruler switch in this snapshot is copy feedback.
+        let feedback = nodes(&tree)
+            .find(|&id| {
+                tree.runtime().node(id).unwrap().property(ToggleSwitchIsOn)
+                    == Some(&PropertyValue::Bool(true))
+            })
+            .unwrap();
+        snapshot.ruler_line_style = LineStyle::Automatic;
+        snapshot.ruler_copy_feedback = false;
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, TextBlockText, t.ruler_color).is_none());
+        assert_eq!(
+            tree.runtime()
+                .node(feedback)
+                .unwrap()
+                .property(ToggleSwitchIsOn),
+            Some(&PropertyValue::Bool(false))
+        );
+        snapshot.ruler_line_style = LineStyle::Outline;
+        refresh(&mut tree, &snapshot);
+        assert!(find(&tree, TextBlockText, t.ruler_color).is_some());
+        tree.shutdown();
+        BRIDGE.with(|bridge| *bridge.borrow_mut() = Bridge::default());
+    }
 }
 
 #[test]
@@ -374,7 +423,7 @@ fn shared_catalogue_row_switches_install_target_without_replacing_the_list() {
         store.discover_count = 1;
         store.discover_packages = vec![row.clone()].into();
         let host = TestHost::default();
-        let mut tree = mount_store_with_host(&snapshot, host.clone());
+        let mut tree = mount_page_with_host(Page::PowerStore, &snapshot, host.clone());
         set_size(&mut tree, 640.0, 540.0);
         let list = nodes(&tree)
             .find(|&node| tree.runtime().source_revision(node).is_some())

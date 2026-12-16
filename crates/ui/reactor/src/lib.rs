@@ -8,6 +8,7 @@
 #![cfg(windows)]
 
 pub mod resize_dialog;
+pub mod ruler;
 mod settings_ui;
 pub mod window;
 pub mod winui_host;

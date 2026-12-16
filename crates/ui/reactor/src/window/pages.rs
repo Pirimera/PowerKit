@@ -3,8 +3,8 @@ use super::super::settings_ui;
 use super::view_helpers::{icon_button_width, sized_icon};
 use super::{
     CaptureTarget, ColorTarget, Command, LANG_ORDER, Message, Page, PageGlyph, RELEASE_NOTES_URI,
-    RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER, Shell, THEME_ORDER,
-    installed_about_facts, page_copy, tray_page,
+    RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_LINE_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER,
+    Shell, THEME_ORDER, installed_about_facts, page_copy, tray_page,
 };
 use powerkit_core::image_resizer::FallbackEncoder;
 use powerkit_core::tray_layout::TrayEdit;
@@ -137,7 +137,7 @@ impl Shell {
             t.ruler_off
         };
         let launch_status = format!("{status}\n{}", t.ruler_launch_hint);
-        vec![
+        let mut rows = vec![
             settings_ui::described_card(
                 t.ruler_title,
                 settings_ui::caption(&launch_status),
@@ -174,6 +174,11 @@ impl Shell {
                 ),
             ),
             self.toggle_card(context, Command::ToggleRulerContinuous, t.ruler_continuous),
+            self.toggle_card(
+                context,
+                Command::ToggleRulerCopyFeedback,
+                t.ruler_copy_feedback,
+            ),
             self.toggle_card(context, Command::ToggleRulerChannel, t.ruler_channel),
             self.toggle_card(context, Command::ToggleRulerFeet, t.ruler_feet),
             self.stepper_card(
@@ -185,11 +190,26 @@ impl Shell {
             ),
             settings_ui::caption(t.ruler_lead),
             settings_ui::section(t.section_appearance),
-            settings_ui::card(
+            settings_ui::wide_card(
+                t.ruler_line_style,
+                self.choices(
+                    context,
+                    &RULER_LINE_ORDER,
+                    [
+                        t.ruler_line_fixed,
+                        t.ruler_line_automatic,
+                        t.ruler_line_outline,
+                    ],
+                ),
+            ),
+        ];
+        if s.ruler_line_style != powerkit_core::screen_ruler::LineStyle::Automatic {
+            rows.push(settings_ui::card(
                 t.ruler_color,
                 self.color_button(context, ColorTarget::Ruler, s.ruler_color),
-            ),
-        ]
+            ));
+        }
+        rows
     }
 
     fn image_resizer(&self, context: &ViewContext<Self>) -> Vec<View> {

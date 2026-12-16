@@ -1,378 +1,440 @@
-//! Overlay painting: composes each monitor's frozen or color-keyed surface with
-//! marks, the live crosshair and labels, and pushes it with `UpdateLayeredWindow`.
+//! Compose monitor-local frames. Live overlays retain nonzero alpha even
+//! before the first mark so clicks cannot pass through to the desktop.
 use super::*;
+mod ink;
 
-/// Full repaint of every overlay and the toolbar, for changes that affect all of
-/// them (mode, preferences, toolbar position). Pointer and capture updates use
-/// `refresh` instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cross {
+    point: (i32, i32),
+    span: Span,
+}
+
 pub(super) fn redraw() {
-    let count = RULER.with(|ruler| {
-        let mut ruler = ruler.borrow_mut();
-        ruler.session.as_mut().map(|session| {
-            session.live = cursor_monitor(session);
-            session.monitors.len()
-        })
-    });
-    let Some(count) = count else {
+    if let Err(error) = render(true) {
+        fail(error);
+    }
+}
+
+pub(super) fn refresh() {
+    if let Err(error) = render(false) {
+        fail(error);
+    }
+}
+
+/// Coalesce motion into one pending frame. Live edge tools and automatic
+/// live ink already have a 33 ms capture tick. Avoid a second capture loop.
+pub(super) fn request_refresh() {
+    let Some(toolbar) = with_session(|s| {
+        if s.frame_pending
+            || s.rebuilding
+            || s.state.capture() == Capture::Toolbar
+            || s.state.periodic_capture()
+        {
+            return None;
+        }
+        s.frame_pending = true;
+        Some(s.toolbar)
+    })
+    .flatten() else {
         return;
     };
+    // SAFETY: this session owns the toolbar. A timer is armed at most once
+    // until the pending frame has run or the session changes mode.
+    if unsafe { SetTimer(toolbar, TIMER_PAINT, 16, None) } == 0 {
+        fail(io::Error::last_os_error());
+    }
+}
+
+pub(super) fn on_frame() {
+    let Some(toolbar) =
+        with_session(|s| std::mem::take(&mut s.frame_pending).then_some(s.toolbar)).flatten()
+    else {
+        return;
+    };
+    // SAFETY: kill only this UI thread's outstanding paint timer.
+    unsafe {
+        KillTimer(toolbar, TIMER_PAINT);
+    }
+    refresh();
+}
+
+pub(super) fn cursor(toolbar: HWND) -> Option<POINT> {
+    let mut point = POINT::default();
+    let mut rect = RECT::default();
+    // SAFETY: both out-parameters live through the calls and the toolbar is
+    // borrowed only for this synchronous query on its UI thread.
+    unsafe {
+        if GetCursorPos(&mut point) == 0
+            || (GetWindowRect(toolbar, &mut rect) != 0 && PtInRect(&rect, point) != 0)
+        {
+            return None;
+        }
+    }
+    Some(point)
+}
+
+pub(super) fn local_point(display: Display, point: POINT) -> Option<(i32, i32)> {
+    let x = point.x.checked_sub(display.origin_x)?;
+    let y = point.y.checked_sub(display.origin_y)?;
+    ((0..display.width).contains(&x) && (0..display.height).contains(&y)).then_some((x, y))
+}
+
+pub(super) fn render(all: bool) -> io::Result<()> {
+    let Some((toolbar, count, mode)) =
+        with_session(|s| (s.toolbar, s.monitors.len(), s.state.mode()))
+    else {
+        return Ok(());
+    };
+    let cursor = if mode.edges() { cursor(toolbar) } else { None };
     for index in 0..count {
-        paint_monitor(index);
-    }
-    let toolbar = session_toolbar();
-    if !toolbar.is_null() {
-        unsafe {
-            InvalidateRect(toolbar, null(), 0);
-        }
-    }
-}
-/// Repaints only the overlays a pointer, wheel or capture change can alter: the
-/// monitor under the cursor, the one that showed the crosshair last time (to clear
-/// it) and `also`, the monitor whose marks changed. Each is painted once.
-pub(super) fn refresh(also: Option<usize>) {
-    let targets = RULER.with(|ruler| {
-        let mut ruler = ruler.borrow_mut();
-        let session = ruler.session.as_mut()?;
-        let current = cursor_monitor(session);
-        let previous = std::mem::replace(&mut session.live, current);
-        Some([also, current, previous])
-    });
-    let Some(targets) = targets else {
-        return;
-    };
-    for (position, target) in targets.iter().enumerate() {
-        if let Some(index) = *target
-            && !targets[..position].contains(target)
-        {
-            paint_monitor(index);
-        }
-    }
-}
-fn paint_monitor(index: usize) {
-    let ready = RULER.with(|ruler| {
-        let mut ruler = ruler.borrow_mut();
-        let Some(session) = ruler.session.as_mut() else {
-            return false;
-        };
-        let Some(monitor) = session.monitors.get_mut(index) else {
-            return false;
-        };
-        if monitor.hwnd.is_null() {
-            return false;
-        }
-        if monitor
-            .dib
-            .as_ref()
-            .is_none_or(|dib| dib.width != monitor.width || dib.height != monitor.height)
-        {
-            if let Some(dib) = monitor.dib.as_mut() {
-                dib.release();
+        let frame = with_session(|s| {
+            if s.toolbar != toolbar || s.rebuilding {
+                return Ok(None);
             }
-            monitor.dib = Dib::new(monitor.width, monitor.height).ok();
+            let monitor = &mut s.monitors[index];
+            if monitor.hwnd.is_null() {
+                return Ok(None);
+            }
+            let point = cursor.and_then(|p| local_point(monitor.display, p));
+            prepare(monitor, &s.state, index, point, all)
+        })
+        .transpose()?
+        .flatten();
+        if let Some(frame) = frame {
+            // UpdateLayeredWindow may dispatch window messages. Keep the DIB
+            // alive on the stack and borrow the session again only afterwards.
+            frame.present()?;
+            with_session(|s| {
+                if let Some(monitor) = s.monitors.get_mut(index)
+                    && monitor.hwnd == frame.hwnd
+                {
+                    monitor.output = Some(frame.dib);
+                }
+            });
         }
-        monitor.dib.is_some()
-    });
-    if !ready {
-        return;
     }
-    RULER.with(|ruler| {
-        let ruler = ruler.borrow();
-        let Some(session) = ruler.session.as_ref() else {
-            return;
-        };
-        let Some(monitor) = session.monitors.get(index) else {
-            return;
-        };
-        let Some(dib) = monitor.dib.as_ref() else {
-            return;
-        };
-        compose(session, monitor, dib);
+    Ok(())
+}
+
+struct Frame {
+    hwnd: HWND,
+    display: Display,
+    dib: Dib,
+    live: bool,
+}
+
+fn prepare(
+    monitor: &mut Monitor,
+    state: &Controller,
+    index: usize,
+    point: Option<(i32, i32)>,
+    all: bool,
+) -> io::Result<Option<Frame>> {
+    let live = state.capture() != Capture::Frozen;
+    let marks = state.marks(index).ok_or(Fault::NoDisplay)?;
+    // Automatic ink follows the underlying pixels even if the geometry does
+    // not change. Leave unmarked monitors and toolbar-only sessions idle.
+    let sample = live
+        && state.settings().line_style == LineStyle::Automatic
+        && (point.is_some() || marks.drag.is_some() || !marks.kept.is_empty());
+    if !all
+        && !sample
+        && !monitor.dirty
+        && monitor.last_cross.map(|cross| cross.point) == point
+        && (point.is_none() || !live)
+    {
+        return Ok(None);
+    }
+    let cross = match point {
+        Some(point) => Some(Cross {
+            point,
+            span: monitor.measure(state, point)?,
+        }),
+        None => None,
+    };
+    if !all && !sample && !monitor.dirty && monitor.last_cross == cross {
+        return Ok(None);
+    }
+    if sample && cross.is_none() {
+        capture::grab(&monitor.display, &mut monitor.capture)?;
+    }
+    let display = monitor.display;
+    let all = all || monitor.output.is_none();
+    let dib = Dib::ensure(&mut monitor.output, display.width, display.height)?;
+    let frozen = if live {
+        None
+    } else {
+        Some(monitor.capture.as_ref().ok_or(Fault::MeasureSurface)?)
+    };
+    ink::Canvas {
+        dib,
+        display,
+        state,
+        damage: &mut monitor.damage,
+    }
+    .compose(frozen, marks, cross, all, monitor.capture.as_ref(), index)?;
+    monitor.dirty = false;
+    monitor.last_cross = cross;
+    Ok(Some(Frame {
+        hwnd: monitor.hwnd,
+        display,
+        live,
+        dib: monitor.output.take().ok_or(Fault::MeasureSurface)?,
+    }))
+}
+
+impl Frame {
+    fn present(&self) -> io::Result<()> {
         let origin = POINT {
-            x: monitor.origin_x,
-            y: monitor.origin_y,
+            x: self.display.origin_x,
+            y: self.display.origin_y,
         };
         let size = SIZE {
-            cx: monitor.width,
-            cy: monitor.height,
+            cx: self.display.width,
+            cy: self.display.height,
         };
-        let zero = POINT { x: 0, y: 0 };
-        unsafe {
+        let zero = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let (flags, alpha) = if self.live {
+            (ULW_ALPHA, &raw const blend)
+        } else {
+            (ULW_OPAQUE, null())
+        };
+        // SAFETY: this UI thread owns the layered window and retains the DC
+        // and all three stack structures until the synchronous update returns.
+        if unsafe {
             UpdateLayeredWindow(
-                monitor.hwnd,
+                self.hwnd,
                 null_mut(),
                 &origin,
                 &size,
-                dib.dc,
+                self.dib.dc,
                 &zero,
-                COLOR_KEY,
-                null(),
-                ULW_COLORKEY,
+                0,
+                alpha,
+                flags,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+// Premultiplied black with the smallest possible nonzero alpha. Windows
+// passes clicks through zero-alpha pixels. The surface is excluded from capture.
+const LIVE_BACKGROUND: u32 = 0x0100_0000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display() -> Display {
+        Display {
+            origin_x: -160,
+            origin_y: -20,
+            width: 160,
+            height: 100,
+            dpi: 96.0,
+            px_to_mm: 0.0,
+            primary: false,
+        }
+    }
+
+    fn controller(mode: Mode, live: bool) -> Controller {
+        let settings = Settings {
+            default_mode: mode,
+            continuous: live,
+            ..Settings::from(&Preferences::default())
+        };
+        Controller::new(settings, 1)
+    }
+
+    #[test]
+    fn a_toolbar_preview_highlights_only_the_selected_row_without_a_desktop_sample() {
+        let mut state = controller(Mode::Bounds, false);
+        state.press(0, (12, 12));
+        state.release(0, (44, 36), false, None).unwrap();
+        state.select(Mode::Bounds);
+        assert_eq!(state.mode(), Mode::None);
+        let mut monitor = Monitor::new(display());
+        state.highlight(Some(0));
+        let preview = prepare(&mut monitor, &state, 0, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(monitor.capture.is_none());
+        assert_eq!(preview.dib.pixels()[0], 0);
+        assert_ne!(preview.dib.pixels()[12 * 160 + 12], 0);
+        monitor.output = Some(preview.dib);
+        state.highlight(None);
+        let cleared = prepare(&mut monitor, &state, 0, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(cleared.dib.pixels().iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn live_bounds_never_has_zero_alpha_and_cancellation_restores_the_background() {
+        let mut state = controller(Mode::Bounds, true);
+        let mut monitor = Monitor::new(display());
+        let frame = prepare(&mut monitor, &state, 0, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(frame.live);
+        assert!(monitor.capture.is_none());
+        assert!(frame.dib.pixels().iter().all(|p| *p == LIVE_BACKGROUND));
+        monitor.output = Some(frame.dib);
+        state.press(0, (10, 10));
+        state.drag_to(0, (30, 30));
+        monitor.dirty = true;
+        let frame = prepare(&mut monitor, &state, 0, None, false)
+            .unwrap()
+            .unwrap();
+        let pixels = frame.dib.pixels();
+        assert!(pixels.iter().all(|p| p >> 24 != 0));
+        assert_eq!(pixels[10 * 160 + 10], 0xffff4500);
+        monitor.output = Some(frame.dib);
+        assert!(state.cancel_press());
+        monitor.dirty = true;
+        let cleared = prepare(&mut monitor, &state, 0, None, false)
+            .unwrap()
+            .unwrap();
+        assert!(cleared.dib.pixels().iter().all(|p| *p == LIVE_BACKGROUND));
+        assert!(monitor.damage.is_empty());
+    }
+
+    #[test]
+    fn frozen_pixels_preserve_magenta_and_measure_at_the_actual_edge() {
+        let state = controller(Mode::Horizontal, false);
+        let mut monitor = Monitor::new(display());
+        let mut source = Dib::new(160, 100).unwrap();
+        source.pixels_mut().fill(0x00ff00fe);
+        source.pixels_mut()[0] = 0x00ff00ff;
+        monitor.capture = Some(source);
+        let frame = prepare(&mut monitor, &state, 0, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(!frame.live);
+        assert_eq!(&frame.dib.pixels()[..2], &[0x00ff00ff, 0x00ff00fe]);
+        let mut state = state;
+        state.wheel(-2);
+        assert_eq!(monitor.measure(&state, (0, 0)).unwrap().width_px(), 1.);
+        assert!(monitor.measure(&state, (-1, 0)).is_err());
+        monitor.capture = None;
+        assert!(monitor.measure(&state, (0, 0)).is_err());
+    }
+
+    #[test]
+    fn a_stationary_cross_is_skipped_and_departure_clears_it_once() {
+        let state = controller(Mode::Spacing, false);
+        let mut monitor = Monitor::new(display());
+        monitor.capture = Some(Dib::new(160, 100).unwrap());
+        let point = local_point(monitor.display, POINT { x: -150, y: -10 });
+        assert_eq!(point, Some((10, 10)));
+        let frame = prepare(&mut monitor, &state, 0, point, false)
+            .unwrap()
+            .unwrap();
+        monitor.output = Some(frame.dib);
+        assert!(
+            prepare(&mut monitor, &state, 0, point, false)
+                .unwrap()
+                .is_none()
+        );
+        let away = local_point(monitor.display, POINT { x: 0, y: 40 });
+        assert_eq!(away, None);
+        let cleared = prepare(&mut monitor, &state, 0, away, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cleared.dib.pixels(),
+            monitor.capture.as_ref().unwrap().pixels()
+        );
+        monitor.output = Some(cleared.dib);
+        assert!(
+            prepare(&mut monitor, &state, 0, away, false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn moving_and_kept_crosses_match_a_full_repaint_including_monitor_corners() {
+        let mut state = controller(Mode::Spacing, false);
+        let mut monitor = Monitor::new(display());
+        let mut source = Dib::new(160, 100).unwrap();
+        source.pixels_mut().fill(0x0000_1234);
+        monitor.capture = Some(source);
+        state.press(0, (0, 0));
+        state
+            .release(0, (0, 0), true, Some(Span::bounds(0, 0, 159, 99)))
+            .unwrap();
+        for point in [(159, 99), (0, 99), (80, 50), (159, 0), (0, 0)] {
+            let frame = prepare(&mut monitor, &state, 0, Some(point), false)
+                .unwrap()
+                .unwrap();
+            let reference = prepare(&mut monitor, &state, 0, Some(point), true)
+                .unwrap()
+                .unwrap();
+            assert!(
+                frame.dib.pixels() == reference.dib.pixels(),
+                "mismatch at {point:?}"
             );
+            monitor.output = Some(frame.dib);
         }
-    });
-}
-fn compose(session: &Session, monitor: &Monitor, dib: &Dib) {
-    let count = (monitor.width as usize) * (monitor.height as usize);
-    {
-        // SAFETY: `paint_monitor` sized `dib` to this monitor, so `bits` addresses
-        // `count` pixels owned by `dib`. GdiFlush completes earlier GDI drawing on
-        // its DC before the CPU writes, and the slice ends before GDI draws again.
-        let target = unsafe {
-            GdiFlush();
-            std::slice::from_raw_parts_mut(dib.bits, count)
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop with composition enabled"]
+    fn hidden_layer_accepts_capture_exclusion_and_both_frame_kinds() {
+        // SAFETY: create a hidden, unowned layered window on this test thread.
+        // It receives synthetic pixels only. No screen capture, display,
+        // cursor, clipboard or settings change is involved.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                160,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
         };
-        if session.config.continuous {
-            target.fill(COLOR_KEY);
-        } else {
-            let copied = count.min(monitor.pixels.len());
-            target[..copied].copy_from_slice(&monitor.pixels[..copied]);
-        }
-    }
-    let cursor = cursor_on(monitor);
-    let over_toolbar = toolbar_contains_cursor();
-    if let Some(drag) = monitor.marks.drag {
-        draw_bounds(dib, session, monitor, drag.span(), Some((drag.x1, drag.y1)));
-    }
-    for kept in &monitor.marks.kept {
-        match session.mode {
-            Mode::Bounds => draw_bounds(dib, session, monitor, kept.span, None),
-            Mode::Spacing | Mode::Horizontal | Mode::Vertical => draw_cross(
-                dib,
-                session,
-                monitor,
-                kept.span,
-                kept.cursor_x,
-                kept.cursor_y,
-            ),
-            Mode::None => {}
-        }
-    }
-    if over_toolbar {
-        return;
-    }
-    let Some((x, y)) = cursor else {
-        return;
-    };
-    if session.mode.edges()
-        && let Some(span) = detect_edges(
-            &monitor.pixels,
-            monitor.width,
-            monitor.height,
-            x,
-            y,
-            session.config.per_channel,
-            session.tolerance,
-        )
-    {
-        draw_cross(dib, session, monitor, span, x, y);
-    }
-}
-fn cursor_point() -> Option<POINT> {
-    let mut point = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
-}
-fn local_point(monitor: &Monitor, point: POINT) -> Option<(i32, i32)> {
-    let x = point.x - monitor.origin_x;
-    let y = point.y - monitor.origin_y;
-    (x >= 0 && y >= 0 && x < monitor.width && y < monitor.height).then_some((x, y))
-}
-/// Cursor position in `monitor`'s pixels, when the cursor is on it.
-pub(super) fn cursor_on(monitor: &Monitor) -> Option<(i32, i32)> {
-    local_point(monitor, cursor_point()?)
-}
-/// Index of the monitor under the cursor.
-pub(super) fn cursor_monitor(session: &Session) -> Option<usize> {
-    let point = cursor_point()?;
-    session
-        .monitors
-        .iter()
-        .position(|monitor| local_point(monitor, point).is_some())
-}
-/// True while the cursor is over the toolbar; the live crosshair hides there.
-pub(super) fn toolbar_contains_cursor() -> bool {
-    let toolbar = session_toolbar();
-    if toolbar.is_null() {
-        return false;
-    }
-    let mut cursor = POINT { x: 0, y: 0 };
-    let mut rect = RECT::default();
-    unsafe {
-        GetCursorPos(&mut cursor) != 0
-            && GetWindowRect(toolbar, &mut rect) != 0
-            && PtInRect(&rect, cursor) != 0
-    }
-}
-fn draw_bounds(
-    dib: &Dib,
-    session: &Session,
-    monitor: &Monitor,
-    span: Span,
-    cursor: Option<(i32, i32)>,
-) {
-    let color = line_color(session.config.color);
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let brush = GetStockObject(NULL_BRUSH);
-        let old_pen = SelectObject(dib.dc, pen);
-        let old_brush = SelectObject(dib.dc, brush);
-        Rectangle(dib.dc, span.left, span.top, span.right + 1, span.bottom + 1);
-        SelectObject(dib.dc, old_pen);
-        SelectObject(dib.dc, old_brush);
-        DeleteObject(pen);
-    }
-    let anchor = cursor.unwrap_or(((span.left + span.right) / 2, (span.top + span.bottom) / 2));
-    draw_label(
-        dib,
-        monitor,
-        session,
-        span,
-        Mode::Bounds,
-        anchor.0,
-        anchor.1,
-    );
-}
-fn draw_cross(dib: &Dib, session: &Session, monitor: &Monitor, span: Span, x: i32, y: i32) {
-    let (horizontal, vertical) = session.mode.axes();
-    let color = line_color(session.config.color);
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color);
-        let old = SelectObject(dib.dc, pen);
-        if horizontal {
-            line(dib.dc, span.left, y, span.right, y);
-            if session.config.feet {
-                foot(dib.dc, span.left, y, false);
-                foot(dib.dc, span.right, y, false);
+        assert!(!hwnd.is_null());
+        let run = || -> io::Result<()> {
+            // SAFETY: the window is live on its creating thread.
+            if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+                return Err(io::Error::last_os_error());
             }
-        }
-        if vertical {
-            line(dib.dc, x, span.top, x, span.bottom);
-            if session.config.feet {
-                foot(dib.dc, x, span.top, true);
-                foot(dib.dc, x, span.bottom, true);
+            let mut monitor = Monitor::new(display());
+            monitor.hwnd = hwnd;
+            for live in [false, true, false] {
+                let state = controller(Mode::Bounds, live);
+                if !live {
+                    monitor.capture = Some(Dib::new(160, 100)?);
+                }
+                let frame = prepare(&mut monitor, &state, 0, None, true)?.unwrap();
+                frame.present()?;
+                monitor.output = Some(frame.dib);
             }
+            Ok(())
+        };
+        let result = run();
+        // SAFETY: release the test window on this thread even on failure.
+        unsafe {
+            DestroyWindow(hwnd);
         }
-        SelectObject(dib.dc, old);
-        DeleteObject(pen);
-    }
-    draw_label(dib, monitor, session, span, session.mode, x, y);
-}
-fn line(dc: HDC, x0: i32, y0: i32, x1: i32, y1: i32) {
-    unsafe {
-        MoveToEx(dc, x0, y0, null_mut());
-        LineTo(dc, x1 + (x1 - x0).signum(), y1 + (y1 - y0).signum());
-    }
-}
-fn foot(dc: HDC, x: i32, y: i32, horizontal: bool) {
-    if horizontal {
-        line(dc, x - FEET_HALF, y, x + FEET_HALF, y);
-    } else {
-        line(dc, x, y - FEET_HALF, x, y + FEET_HALF);
-    }
-}
-/// The configured line color, nudged off the color key so it never turns transparent.
-fn line_color(color: u32) -> u32 {
-    if color == COLOR_KEY { KEY_SAFE } else { color }
-}
-fn draw_label(
-    dib: &Dib,
-    monitor: &Monitor,
-    session: &Session,
-    span: Span,
-    mode: Mode,
-    x: i32,
-    y: i32,
-) {
-    let text = overlay_label(
-        span,
-        mode,
-        session.config.unit,
-        monitor.px_to_mm,
-        monitor.dpi,
-    );
-    let mut paint = wide(&text);
-    let dpi = monitor.dpi as i32;
-    let font = label_font(dib, dpi);
-    if font.is_null() {
-        return;
-    }
-    unsafe {
-        let previous = SelectObject(dib.dc, font);
-        let mut bounds = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        DrawTextW(
-            dib.dc,
-            paint.as_mut_ptr(),
-            -1,
-            &mut bounds,
-            DT_CALCRECT | DT_NOPREFIX,
-        );
-        let pad = (6 * dpi / 96).max(4);
-        let width = bounds.right - bounds.left + pad * 2;
-        let height = bounds.bottom - bounds.top + pad * 2;
-        let mut left = if x < monitor.width / 2 {
-            x + 16
-        } else {
-            x - width - 16
-        };
-        let mut top = if y < monitor.height / 2 {
-            y + 16
-        } else {
-            y - height - 16
-        };
-        left = left.clamp(4, (monitor.width - width - 4).max(4));
-        top = top.clamp(4, (monitor.height - height - 4).max(4));
-        let background = CreateSolidBrush(0x001E_1E1E);
-        let rect = RECT {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        };
-        FillRect(dib.dc, &rect, background);
-        DeleteObject(background);
-        SetBkMode(dib.dc, TRANSPARENT as i32);
-        SetTextColor(dib.dc, 0x00FF_FFFF);
-        let mut text_rect = RECT {
-            left: left + pad,
-            top: top + pad,
-            right: left + width - pad,
-            bottom: top + height - pad,
-        };
-        DrawTextW(dib.dc, paint.as_mut_ptr(), -1, &mut text_rect, DT_NOPREFIX);
-        SelectObject(dib.dc, previous);
-    }
-}
-/// Label font for `dpi`, created once per surface instead of once per label.
-fn label_font(dib: &Dib, dpi: i32) -> HFONT {
-    let (cached, cached_dpi) = dib.font.get();
-    if !cached.is_null() && cached_dpi == dpi {
-        return cached;
-    }
-    unsafe {
-        if !cached.is_null() {
-            DeleteObject(cached);
-        }
-        let font = CreateFontW(
-            -(14 * dpi / 96),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            DEFAULT_PITCH as u32,
-            wide("Segoe UI").as_ptr(),
-        );
-        dib.font.set((font, dpi));
-        font
+        result.unwrap();
     }
 }

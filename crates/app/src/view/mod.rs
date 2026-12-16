@@ -5,6 +5,7 @@
 //! after each change. A workspace's own view model (PowerStore, MediaRenamer)
 //! is built by its session from state only the session sees, so it sits
 //! beside that session under `controller` and is carried here by value.
+pub mod ruler;
 pub mod tray;
 
 use crate::command::{Command, MODE_ORDER};
@@ -160,6 +161,8 @@ pub struct Snapshot {
     pub ruler_feet: bool,
     pub ruler_tolerance: u8,
     pub ruler_color: Rgb,
+    pub ruler_line_style: powerkit_core::screen_ruler::LineStyle,
+    pub ruler_copy_feedback: bool,
     pub resize: ResizeSettings,
     pub startup: bool,
     pub theme: powerkit_core::settings::AppTheme,

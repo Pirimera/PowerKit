@@ -1017,6 +1017,8 @@ impl App {
             ruler_feet: prefs.ruler_feet,
             ruler_tolerance: prefs.ruler_tolerance,
             ruler_color: prefs.ruler_color,
+            ruler_line_style: prefs.ruler_line_style,
+            ruler_copy_feedback: prefs.ruler_copy_feedback,
             resize: prefs.resize.clone(),
             startup: prefs.startup,
             theme: prefs.theme,
@@ -1792,6 +1794,11 @@ mod tests {
         assert_eq!(view.mode, Some(0));
         assert_eq!(view.pin_hotkey, "Pin");
         assert_eq!(view.ruler_hotkey, "Ruler");
+        assert_eq!(
+            view.ruler_line_style,
+            powerkit_core::screen_ruler::LineStyle::Fixed
+        );
+        assert!(view.ruler_copy_feedback);
         assert_eq!(view.hint, t.strings().hint_tray);
         assert_eq!(view.version, "1.2.3");
         assert_eq!(view.meta_key, "Meta");

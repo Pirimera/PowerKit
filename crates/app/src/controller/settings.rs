@@ -14,7 +14,7 @@ use powerkit_core::hotkey::Hotkey;
 use powerkit_core::image_resizer::{FallbackEncoder, PngInterlace, ResizeSettings};
 use powerkit_core::power_mouse::{self, hidpp::WheelMode};
 use powerkit_core::primitives::Rgb;
-use powerkit_core::screen_ruler::{Mode as RulerMode, Unit as RulerUnit};
+use powerkit_core::screen_ruler::{LineStyle, Mode as RulerMode, Unit as RulerUnit};
 use powerkit_core::settings::{
     AppLanguage, AppTheme, MAX_ALWAYS_ON_WARN_MINUTES, Preferences, clamp_shell_opacity,
     valid_always_on_presets,
@@ -114,10 +114,12 @@ pub enum Edit {
     ToggleRulerContinuous,
     ToggleRulerPerChannel,
     ToggleRulerFeet,
+    ToggleRulerCopyFeedback,
     StepRulerTolerance(i32),
     RulerColor(Rgb),
     RulerMode(RulerMode),
     RulerUnit(RulerUnit),
+    RulerLineStyle(LineStyle),
     // ImageResizer
     ToggleResizeShrinkOnly,
     ToggleResizeReplace,
@@ -197,6 +199,7 @@ impl Edit {
             Self::ToggleRulerContinuous => prefs.ruler_continuous = !prefs.ruler_continuous,
             Self::ToggleRulerPerChannel => prefs.ruler_per_channel = !prefs.ruler_per_channel,
             Self::ToggleRulerFeet => prefs.ruler_feet = !prefs.ruler_feet,
+            Self::ToggleRulerCopyFeedback => prefs.ruler_copy_feedback = !prefs.ruler_copy_feedback,
             Self::StepRulerTolerance(delta) => {
                 let tolerance = i32::from(prefs.ruler_tolerance).saturating_add(delta);
                 prefs.ruler_tolerance = tolerance.clamp(0, i32::from(u8::MAX)) as u8;
@@ -204,6 +207,7 @@ impl Edit {
             Self::RulerColor(color) => prefs.ruler_color = color,
             Self::RulerMode(mode) => prefs.ruler_mode = mode,
             Self::RulerUnit(unit) => prefs.ruler_unit = unit,
+            Self::RulerLineStyle(style) => prefs.ruler_line_style = style,
             Self::ToggleResizeShrinkOnly => prefs.resize.shrink_only = !prefs.resize.shrink_only,
             Self::ToggleResizeReplace => prefs.resize.replace = !prefs.resize.replace,
             Self::ToggleResizeIgnoreOrientation => {
@@ -501,6 +505,7 @@ mod tests {
             (Edit::ToggleRulerContinuous, |p| p.ruler_continuous),
             (Edit::ToggleRulerPerChannel, |p| p.ruler_per_channel),
             (Edit::ToggleRulerFeet, |p| p.ruler_feet),
+            (Edit::ToggleRulerCopyFeedback, |p| p.ruler_copy_feedback),
             (Edit::ToggleResizeShrinkOnly, |p| p.resize.shrink_only),
             (Edit::ToggleResizeReplace, |p| p.resize.replace),
             (Edit::ToggleResizeIgnoreOrientation, |p| {

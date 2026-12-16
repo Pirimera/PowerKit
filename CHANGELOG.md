@@ -5,6 +5,28 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- ScreenRuler restores the compact toolbar's rounded corners. The bar follows
+  the pointer while you drag the dotted grip and stops when you release it.
+  The grip tooltip stays hidden during the drag.
+  Right-click the toolbar or press Ctrl+L for the session list. Notices and
+  the list open above the bar when space below is limited.
+- Spacing tools now detect faint, consistent edges between nearby colors.
+  A thin theme border separates PowerKit's main pane from its navigation
+  rail and title bar even when acrylic colors round to the same shade.
+- ScreenRuler releases pointer confinement on focus loss and ends measurement
+  on lock, disconnect or suspend. A clipboard retry cannot close a new drag.
+- ScreenRuler's WinUI toolbar now lists measurements from the current session.
+  Highlight, copy or remove a result, or copy and clear the whole list.
+- Use the arrow keys and Enter to measure by keyboard. The toolbar shows
+  wheel adjustments to pixel tolerance. Ctrl+0 restores the saved value.
+- ScreenRuler adds automatic contrast and outlined lines, plus an optional
+  confirmation after a successful copy.
+- ScreenRuler measures outermost pixels and the final point of a drag.
+  Clearing a tool gives the desktop back. Live measurements keep clicks
+  on the ruler, and a busy clipboard lets you retry the same measurement.
+- ScreenRuler uses less memory, waits for a tool before capturing the screen
+  and handles high-resolution wheels. Displayed and copied units use the
+  same precision.
 - Always Top now lists pinned windows with their titles, available app icons
   and opacity controls. Show or unpin a single window from the list. The tray
   submenu opens the list and also lets you unpin all windows at once.

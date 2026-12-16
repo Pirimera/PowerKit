@@ -33,6 +33,8 @@ pub const CAPTURED_KEY: u32 = WM_APP + 5;
 pub const DIALOG_CREATED: u32 = WM_APP + 6;
 /// Posted after `DIALOG_CREATED` so activation runs once the window is mapped.
 pub const DIALOG_PRESENT: u32 = WM_APP + 7;
+/// The WinUI toolbar can now be placed and shown by the measurement session.
+pub const RULER_CREATED: u32 = WM_APP + 19;
 pub const MOD_WIN: isize = 1;
 pub const MOD_CTRL: isize = 2;
 pub const MOD_ALT: isize = 4;
@@ -40,18 +42,22 @@ pub const MOD_SHIFT: isize = 8;
 const WINUI_CLASS: &str = "WinUIDesktopWin32WindowClass";
 const SETTINGS_SUBCLASS_ID: usize = 1;
 const DIALOG_SUBCLASS_ID: usize = 2;
+const RULER_SUBCLASS_ID: usize = 3;
 
 /// Which top-level WinUI window the next create should claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRole {
     Settings,
     Dialog,
+    Ruler,
 }
 
 thread_local! {
     static APP: Cell<HWND> = const { Cell::new(null_mut()) };
     static SETTINGS: Cell<HWND> = const { Cell::new(null_mut()) };
     static DIALOG: Cell<HWND> = const { Cell::new(null_mut()) };
+    static RULER: Cell<HWND> = const { Cell::new(null_mut()) };
+    static RULER_READY: Cell<bool> = const { Cell::new(false) };
     // FIFO: Component::create can announce a dialog before the settings HWND exists.
     static PENDING: RefCell<VecDeque<WindowRole>> = const { RefCell::new(VecDeque::new()) };
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
@@ -112,6 +118,25 @@ pub fn settings() -> Option<HWND> {
 pub fn dialog() -> Option<HWND> {
     let hwnd = DIALOG.get();
     (!hwnd.is_null()).then_some(hwnd)
+}
+/// The WinUI toolbar is reused while PowerKit is running.
+pub fn ruler() -> Option<HWND> {
+    let hwnd = RULER.get();
+    (!hwnd.is_null()).then_some(hwnd)
+}
+pub fn allow_ruler() {
+    RULER_READY.set(true);
+}
+pub(crate) fn ruler_creation_failed() {
+    PENDING.with(|pending| {
+        pending
+            .borrow_mut()
+            .retain(|role| *role != WindowRole::Ruler)
+    });
+    // SAFETY: report failure without passing a window pointer.
+    unsafe {
+        PostMessageW(APP.get(), RULER_CREATED, 0, 0);
+    }
 }
 /// Shows and activates the settings window. Returns false when there is none.
 pub fn present() -> bool {
@@ -235,6 +260,20 @@ fn claim(hwnd: HWND, role: WindowRole) -> bool {
     match role {
         WindowRole::Settings if !SETTINGS.get().is_null() => false,
         WindowRole::Dialog if !DIALOG.get().is_null() => false,
+        WindowRole::Ruler if !RULER.get().is_null() => false,
+        WindowRole::Ruler => {
+            // SAFETY: same UI thread and creation callback as Settings.
+            if unsafe { SetWindowSubclass(hwnd, Some(ruler_subclass), RULER_SUBCLASS_ID, 0) } == 0 {
+                ruler_creation_failed();
+                return false;
+            }
+            RULER.set(hwnd);
+            RULER_READY.set(false);
+            unsafe {
+                PostMessageW(APP.get(), RULER_CREATED, hwnd as WPARAM, 0);
+            }
+            true
+        }
         WindowRole::Settings => {
             // SAFETY: hwnd is the window under HCBT_CREATEWND on this thread.
             if unsafe { SetWindowSubclass(hwnd, Some(settings_subclass), SETTINGS_SUBCLASS_ID, 0) }
@@ -279,6 +318,31 @@ unsafe extern "system" fn cbt(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
         }
         CallNextHookEx(null_mut(), code, w, l)
+    }
+}
+unsafe extern "system" fn ruler_subclass(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: the WinUI thread owns this HWND through NCDESTROY. Windows
+    // supplies a writable WINDOWPOS for the duration of WINDOWPOSCHANGING.
+    unsafe {
+        match msg {
+            WM_WINDOWPOSCHANGING if !RULER_READY.get() => {
+                (*(l as *mut WINDOWPOS)).flags &= !SWP_SHOWWINDOW;
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(ruler_subclass), RULER_SUBCLASS_ID);
+                RULER.set(null_mut());
+                RULER_READY.set(false);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, w, l)
     }
 }
 unsafe extern "system" fn dialog_subclass(

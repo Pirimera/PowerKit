@@ -156,9 +156,11 @@ What a second platform or UI kit meets first:
 | crates/platform/windows/src/foreground.rs | Eligible foreground root shared by AlwaysOn and AlwaysTop |
 | crates/platform/windows/src/top/ | PowerToys-aligned pin, restore retries and border z-order (module map in always-top.md) |
 | crates/platform/windows/src/frame.rs | PowerToys FrameDrawer D2D ring for the AlwaysTop border |
-| crates/core/src/screen_ruler.rs | Pure Screen Ruler modes, edge detection, measurement text and per-monitor `Marks` (press, drag, release, right click, copied spans); the overlay only carries out their decisions |
-| crates/platform/windows/src/clipboard.rs | Plain-text clipboard writes (ScreenRuler measurements, PowerStore ids) with a short retry while another app holds the clipboard |
-| crates/platform/windows/src/ruler/ | ScreenRuler on the UI thread: `mod.rs` session lifecycle (a session keeps the current `Config` plus its own tool and tolerance), hotkey, tool choice and copied text; `capture.rs` GDI surfaces and screen capture; `paint.rs` layered overlays; `input.rs` overlay mouse and keys; `toolbar.rs` toolbar window, placement and window procedure; `bar.rs` toolbar drawing, hit test and tooltips |
+| crates/core/src/screen_ruler.rs, crates/core/src/screen_ruler/ | Modes and inclusive geometry, RGB edge walks, per-monitor marks and unit formatting for the overlay and clipboard |
+| crates/app/src/controller/screen_ruler.rs, crates/app/src/controller/screen_ruler/ | One measurement session, capture policy, temporary tolerance, keyboard decisions, per-monitor input and ordered measurements |
+| crates/app/src/view/ruler.rs, crates/ui/reactor/src/ruler.rs, crates/ui/reactor/src/ruler/ | Toolbar model, localized list actions, WinUI toolbar, scrolling results and transient feedback |
+| crates/platform/windows/src/clipboard.rs | Plain-text clipboard writes. ScreenRuler uses a single attempt per timer tick and PowerStore retries briefly in the call |
+| crates/platform/windows/src/ruler/ | Native lifecycle in `session.rs`, monitor discovery and GDI capture in `capture.rs`, owned DIBs in `surface.rs`, layered updates in `paint.rs`, ink and labels in `paint/ink.rs`, pointer and keyboard input in `input.rs` and `input/keys.rs`, clipboard recovery in `copy.rs`, toolbar host in `toolbar.rs` and session view updates in `display_list.rs` |
 | crates/core/src/image_resizer.rs | Pure Image Resizer sizes, names and batch plan |
 | crates/core/src/power_store.rs | Pure PowerStore package model, update filters, queue and export extras |
 | crates/core/src/json.rs | Bounded-depth JSON reader and string encoder shared by PowerStore parsers, export/import and the icon database |
@@ -222,8 +224,8 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   lead, extension length and battery policy (not a
   running session, an expiry target, a bound process or the last mode), AlwaysTop
   sound, activation/opacity hotkeys and frame color/opacity/thickness, and
-  ScreenRuler activation, default mode, capture, edge detection, units and line
-  color, Image Resizer presets, custom size, filename, encoder and quality
+  ScreenRuler activation, default mode, capture, edge detection, units, line
+  style, color and copy confirmation, Image Resizer presets, custom size, filename, encoder and quality
   options, PowerStore update-check interval, update notification,
   table display preferences, ignored/skipped packages and per-package install options, and MediaRenamer
   default template, subfolder, modified-date fallback and lowercase-extension
@@ -299,7 +301,8 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   entry point in a hidden Win32 app window. Preference writes, power
   requests and hotkeys stay there. After the settings shell starts, the reactor
   loop replaces the Win32 message loop on the same UI thread; a tray/logon start
-  may run a plain Win32 pump first until settings open.
+  may run a plain Win32 pump until a tool needs a WinUI window. Starting
+  ScreenRuler from this pump keeps the settings shell hidden.
   Closing the window hides it while the tray is available. To exit, the app
   window cleans up in `WM_DESTROY`, then closes the WinUI window, which ends the
   reactor loop; never post `WM_QUIT` while that window is alive. Product builds
@@ -431,47 +434,81 @@ app mode untouched so system colors stay readable.
 
 ScreenRuler follows the PowerToys Screen Ruler contract. The default activation
 chord is Win+Ctrl+Shift+M, with a Win+Alt+Shift+M fallback when that default is
-already taken. Opening shows a 240 by 50 DIP toolbar centered on the primary work area,
-12 DIP from the top. The bar matches PowerToys (Bounds, Spacing, Horizontal
-and Vertical icon toggles, a separator and a close glyph, with hover, the
-accent checked state and localized tooltips) and adds a 16 DIP move grip of
-six dots at the left edge, the only part that drags the bar. Pressing the grip
-(full bar height up to half the following gap) hands the press to the system
-move loop with `WM_NCLBUTTONDOWN`/`HTCAPTION`; the grip stays client area, so
-it has a hover fill, a move cursor and a "Move" tooltip. When the drag ends
-the bar is pulled fully into the nearest work area and that position is reused
-by later sessions until PowerKit exits; it is not persisted. Crossing to a
-monitor with another DPI resizes the bar on `WM_DPICHANGED` and moves the
-tooltip areas. Overlays created after opening are put back below the bar.
-Choosing a tool recaptures every monitor first, so the frozen image shows the
-screen at that moment rather than when the bar opened. A display change
-(`WM_DISPLAYCHANGE`, posted to the app as `ruler::DISPLAY_CHANGED`) rebuilds the
-session with the same tool and drops marks. A failure inside a ruler window
-procedure, such as an overlay that cannot be created, ends the session and is
-reported by the app on `ruler::ENDED`, after the topmost overlays are gone;
-`ENDED` also refreshes the tray status whenever a session ends on its own. A
-Windows theme, high contrast or accent change repaints the open bar. The default mode is none until a
-tool is chosen (Ctrl+1 through Ctrl+4). Choosing the active tool again clears it. Bounds is a
-drag rectangle. The spacing tools walk each axis from the cursor until a pixel
-is no longer close to the starting pixel: per channel means every channel is
-within tolerance, otherwise the sum of channel differences is. Inclusive edges
-make a 5×5 region report 5. Primary click copies the measurement and, unless
-Shift is held, closes a spacing tool; Shift keeps the mark. Bounds stays open,
-and Shift keeps the rectangle. Escape closes; in Bounds it also copies. Right
-click cancels a drag, clears kept bounds, or closes. The wheel changes tolerance
-by 15 for that session only. The label always includes pixels; an optional inch,
-centimetre, millimetre or DIP value is shown beside it. Clipboard text uses only
-the selected unit and omits the px suffix. The default line color is #FF4500.
-Single-shot capture is the default; continuous capture refreshes the bitmap on
-the UI thread every 33 ms, only while an edge tool is active and only for the
-monitor under the cursor, reusing that monitor's capture surface (a click
-recaptures it first). Pointer, wheel and capture updates repaint only the
-monitor under the cursor, the monitor that last showed the crosshair and the
-monitor whose marks changed; mode, preference and toolbar-position changes
-repaint every overlay. Copied text converts each monitor's spans with that
-monitor's own DPI and physical size. Capture is GDI BitBlt with the overlay excluded from capture, not
-Windows.Graphics.Capture. Physical millimetres come from the display device caps
-when Windows reports them. A measurement is not persisted.
+already taken. A separate WinUI window hosts the 240 by 50 DIP toolbar.
+It opens centered on the primary work area, 12 DIP from the top. Its native
+buttons use localized tooltips and automation names. The WinUI grip captures
+the pointer and passes the initial client offset in DIPs to the host. A
+UI-thread timer tracks the screen pointer only while the primary button
+remains down. Release, lost capture, cancellation and deactivation stop
+the timer. A right click or Ctrl+L toggles the list. The tool row stays
+anchored when the optional list and feedback strip expand above or below it.
+The host defers layout changes until the drag ends. PowerKit remembers
+the drag position only until exit. The reactor owns and reuses the window.
+The platform borrows its handle and keeps it above the Win32 overlays.
+The shell passes actions to the session and forwards coalesced
+`ruler::UPDATED` messages back to the component on the same UI thread.
+The default mode is None. Opening just the bar enumerates monitors without
+capturing them. Ctrl+1 through Ctrl+4 or the buttons choose a tool. Repeating
+the active choice releases the overlays and bitmaps while keeping the bar.
+Display layout changes and overlay DPI changes post one pending
+`ruler::DISPLAY_CHANGED`. A rebuild keeps the tool and session tolerance,
+drops monitor-local marks and rows and obtains fresh display data. Moving only the
+bar between monitors preserves marks. Windows theme, high contrast and
+accent changes repaint the bar. The application handles `ruler::ENDED` to
+update status and report any failure after the topmost windows are gone.
+
+Bounds captures the pointer during a drag and uses the button-up position.
+A tool change, lost capture, focus loss or cancellation releases confinement.
+Lock, session disconnect and suspend drop all ruler windows and samples
+except the reusable hidden WinUI host. Edge tools
+walk only the selected axes, starting at the actual cursor pixel, including
+the outermost rows and columns. Tolerance applies per RGB channel or to the
+sum of channel differences from the starting pixel. Both ends count.
+For weaker transitions the detector checks adjacent colors along the scan
+and requires support from two nearby parallel lines. Flat regions and narrow
+dividers qualify. Smooth ramps and isolated pixels keep the original tolerance.
+Above the default of 30 this extra test becomes less sensitive and at 60
+only the starting pixel comparison remains. PowerKit draws a one-DIP theme
+stroke along the main pane's top and leading edges so acrylic rounding
+cannot erase the boundary on an otherwise uniform background.
+Wheel deltas accumulate to 15 tolerance units per notch. Ctrl+0 and edits to
+the saved tolerance replace the session value. Other preference edits preserve
+it. A session-local message hook handles the toolbar's XAML children.
+Arrow keys move one physical pixel or ten with Ctrl. Enter starts or finishes
+Bounds and samples spacing. Shift keeps the result. Escape cancels a keyboard
+rectangle before it can close the session. Tab preserves button navigation.
+
+A primary release copies the result. A spacing tool closes after a successful
+copy unless Shift is held. Bounds stays open. Shift keeps a mark. Escape
+closes and also copies in Bounds. Right click cancels a drag, clears kept
+bounds or closes. A busy clipboard gets short retries on the toolbar timer.
+The user can retry the same text or cancel and continue measuring. The label
+always includes pixels. The clipboard uses only the selected unit, omitting
+the px suffix. Both use exact integer pixels and six significant digits for
+conversions. Each monitor supplies its own DPI and physical size. Missing
+physical dimensions use an approximate 96 pixels per inch. No measurement
+is persisted. A session list keeps stable row IDs, monitor indices, original
+tools and spans in acquisition order. Only current Shift marks participate
+in automatic copies. Copy all formats the entire list using each display's
+conversion. Hovering highlights the original geometry, using a temporary
+click-through layer when no tool is active. Copy confirmation is optional
+and follows a successful write. The toolbar may briefly show only the
+confirmation after measurement ends. Both notices use a 1.2 second timer.
+
+Frozen tools capture each display on selection into a reusable top-down DIB.
+Edge detection reads this bitmap directly. An opaque output surface preserves
+all RGB values. Live Bounds normally needs only the output surface. Live edge
+tools refresh the monitor under the pointer every 33 ms and sample again on
+release. Fixed ink defaults to #FF4500. Outlined ink adds a contrasting
+one-pixel border. Automatic contrast chooses black or white per source pixel
+and refreshes live monitors with visible marks even at a stationary cursor.
+The UI thread uses GDI BitBlt with the toolbar and overlays excluded from
+capture. A failed capture cannot be used for measurement. Live overlays use
+a background alpha of 1/255 so that even unmarked areas receive mouse input.
+Frozen pointer updates and live Bounds drags with fixed or outlined ink
+share a pending 16 ms paint timer.
+Unchanged crosses with fixed or outlined ink are skipped. A moving mark restores its previous strips
+and label before drawing. UpdateLayeredWindow still presents the whole surface.
 
 Image Resizer follows the PowerToys resize contract: Small 854×480, Medium
 1366×768, Large 1920×1080 and Phone 320×568, plus a custom size. Fit, Fill and

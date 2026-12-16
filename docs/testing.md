@@ -144,30 +144,80 @@ window. They are not a substitute for real sleep or installed-package testing.
 
 ### ScreenRuler
 
-- ScreenRuler opens from Win+Ctrl+Shift+M or its tray command. The toolbar is the
-  compact PowerToys icon bar with a dotted move grip at its left edge. Only the
-  grip moves it (move cursor, hover fill and a Move tooltip); pressing a gap
-  between buttons must not move it. Open the ruler from the settings page,
-  switch to another app, then choose a tool: the frozen image must show that
-  app, not the PowerKit window. With the ruler open, connecting or removing a
-  monitor (or changing resolution) must reopen it with the same tool on the new
-  layout, and switching Windows light/dark or high contrast must recolor the
-  bar at once; closing the ruler from its own close button must update the tray
-  status. A drop
-  past a screen edge or under the taskbar snaps back inside the work area,
-  dragging onto a monitor with another scale keeps the bar's DIP size and
-  tooltips, choosing a tool after opening with no mode keeps the bar visible,
-  and the next session opens where the bar was left. With a DIP or physical
-  extra unit, Escape in Bounds on a scaled (for example 150%) monitor must copy
-  the same values the labels show; with continuous capture the crosshair must
-  follow changing content and leave no stale cross on the monitor the cursor
-  left. Ctrl+1 through
-  Ctrl+4 select bounds, spacing, horizontal and vertical; choosing the active tool
-  again clears it. A primary click copies
-  the measurement; Shift keeps it; Escape closes. The wheel changes tolerance by
-  15 for that session. Confirm the settings page shortcut, default mode,
-  continuous capture, per-channel detection, tolerance, extra units, feet and
-  line color, then launch again with no measurement still open.
+- On an interactive ARM64 Windows desktop with Windows App Runtime 2.4+ run
+  `cargo test --locked --target aarch64-pc-windows-msvc -p powerkit --bin powerkit shell::ruler_smoke::winui_ruler_toolbar -- --exact --ignored --test-threads=1 --nocapture`.
+  The isolated host checks a real secondary WinUI window with hidden settings,
+  the DWM corner preference, a synthetic wheel message and temporary notice,
+  list expansion, one synthetic row, Escape and reuse. It never takes a
+  screenshot or writes to the clipboard. Visually check all four corners
+  against a contrasting background as Windows can override the preference.
+- On an idle interactive desktop with standard mouse buttons, run separately
+  `cargo test --locked --target aarch64-pc-windows-msvc -p powerkit --bin powerkit shell::ruler_smoke::drag::winui_ruler_drag -- --exact --ignored --test-threads=1 --nocapture`.
+  This opt-in test briefly moves the system pointer and sends mouse input.
+  It checks that the test grip is under the pointer before each press, reads
+  the real window bounds twice while dragging, checks the position after
+  release and a quick click, and verifies that a right click opens the
+  list without moving the grip. It then restores the pointer.
+- In a separate process, run
+  `cargo test --locked --target aarch64-pc-windows-msvc -p powerkit --bin powerkit shell::ruler_smoke::shell_edges::winui_shell_edges -- --exact --ignored --test-threads=1 --nocapture`.
+  Leave the synthetic Home window unobstructed. The diagnostic checks the
+  owner of every sampled point and reads two narrow strips of composited
+  pixels at the navigation rail and title bar. It checks both directions
+  against the visible boundary at default tolerance and saves no images.
+- Run the hidden-window check on a Windows desktop with composition enabled
+  using `cargo test --locked --target aarch64-pc-windows-msvc -p powerkit-platform-windows ruler::paint::tests::hidden_layer -- --ignored`.
+  It submits synthetic frames without capturing the desktop or sending input.
+- Start with no tool, press Ctrl+1 twice and verify normal desktop input
+  resumes with the bar open. Hold Ctrl+2 and check for a single selection.
+  In continuous Bounds drag over a disposable click counter and verify that
+  its count stays unchanged. Check the visible cross cursor before pressing.
+  Change tools during a drag, then check that the pointer can leave the monitor.
+- Measure a single stripe along each display edge, including pure magenta.
+  Verify that a fast drag includes its release pixel. Change display scaling
+  with the toolbar alone and during measurement. Check for stale pixels when
+  crossing monitors, hovering over the bar or cancelling a drag.
+- With a high-resolution wheel compare four deltas of 30 with one of 120.
+  Changing a different setting should preserve the adjusted tolerance. Use a
+  test clipboard owner to hold the clipboard, then check Retry copies the
+  original text after moving the pointer and Cancel keeps the session open.
+- Launch from Win+Ctrl+Shift+M and the tray after a background start. Settings
+  should stay hidden. Check light, dark and high contrast. Check tooltips,
+  Narrator names, checked state and Tab order in English, Turkish and Arabic.
+  Hover over the dotted grip until its tooltip opens. Press and drag, then
+  pause while holding the button. The tooltip should stay hidden throughout
+  the drag. The bar should follow immediately and stop on release. Move away
+  and hover again to see the tip. Try a quick click without movement,
+  then move the mouse. The bar should stay still. Check the mirrored grip in
+  Arabic. Right-click the toolbar or press Ctrl+L to toggle the list. At the
+  bottom of a display, check the grip position while notices appear and
+  disappear and while the list opens upwards. Try dragging between
+  monitors with different scaling and dropping under the taskbar. The whole bar
+  should fit the work area and reopen at the last drag position. Close from the
+  toolbar and verify the tray and settings status.
+- From settings start with no tool, switch apps and choose a tool. The frozen
+  image should match the newly visible app. Change display layout and verify
+  the selected mode and tolerance survive while stale rows and marks clear.
+  Ctrl+1 through Ctrl+4 select Bounds, Spacing, Horizontal and Vertical.
+  Check one-pixel arrow steps and ten-pixel Ctrl steps at 150% scale. Enter
+  starts Bounds and the next Enter copies. Escape during a keyboard rectangle
+  cancels it. Test Shift+Enter and Shift+release on each tool. Confirm an
+  ordinary spacing click closes after copying. Escape in Bounds must copy
+  the kept dimensions, including additional units at the correct scale.
+- Check faint edges on a light and a dark surface. At tolerance 30 a consistent
+  step between flat surfaces should stop a line, while isolated noise and
+  smooth gradients should not. Check lock, suspend and disconnect during
+  measurement. Switch apps during a drag and verify the pointer is free.
+- Measure duplicate rectangles on different monitors, then switch tools.
+  Check that the list retains order, scrolls past five rows, highlights the
+  original location even with no tool selected and lets desktop clicks through
+  in that case. Check per-row copy and removal, Copy all and Clear all. Closing
+  and reopening must start with an empty list. Verify successful copies show
+  a short confirmation even after closing. Disable the setting and repeat.
+- Check the tolerance strip at 0 and 255, Ctrl+0 after a partial wheel step
+  and scrolling within the expanded list. Test fixed, outlined and automatic
+  ink on dark, light and changing backgrounds, including stationary marks,
+  line ends, display edges and continuous capture. Verify saved preferences
+  for mode, capture, channel detection, feet, color, style and confirmation.
 
 ### ImageResizer
 

@@ -21,8 +21,8 @@ mod view_helpers;
 
 use super::{resize_dialog, settings_ui};
 pub use powerkit_app::command::{
-    Command, LANG_ORDER, MODE_ORDER, RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_MODE_ORDER,
-    RULER_UNIT_ORDER, THEME_ORDER,
+    Command, LANG_ORDER, MODE_ORDER, RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_LINE_ORDER,
+    RULER_MODE_ORDER, RULER_UNIT_ORDER, THEME_ORDER,
 };
 use powerkit_app::controller::always_top::PinAction;
 use powerkit_app::controller::media_renamer::Action as MediaRenamerAction;
@@ -105,6 +105,12 @@ struct Bridge {
     latest: Snapshot,
     page: Page,
     hero_phase: u8,
+}
+pub fn open_ruler(seed: super::ruler::Seed) -> bool {
+    let Some(sender) = BRIDGE.with(|bridge| bridge.borrow().sender.clone()) else {
+        return false;
+    };
+    sender.send(Message::OpenRuler(Box::new(seed)))
 }
 /// Opens the WinUI Image Resizer dialog when the settings shell is running.
 /// Returns false when WinUI is unavailable (smoke test or missing runtime); there is
@@ -291,6 +297,7 @@ enum Message {
     ApplyShellOpacity(i32),
     CaptureHotkey(Command),
     OpenResize,
+    OpenRuler(Box<super::ruler::Seed>),
     IntervalHours(Option<f64>),
     IntervalMinutes(Option<f64>),
     AlwaysOnMinutes(always_on::MinutesField, Option<f64>),
@@ -597,6 +604,12 @@ impl Component for Shell {
                 self.app.send(Intent::ShellOpacity(percent));
             }
             Message::CaptureHotkey(command) => self.app.post(command),
+            Message::OpenRuler(seed) => {
+                super::winui_host::expect(super::winui_host::WindowRole::Ruler);
+                if !context.open_window(View::component::<super::ruler::Toolbar>(*seed)) {
+                    super::winui_host::ruler_creation_failed();
+                }
+            }
             Message::OpenResize => {
                 if let Some(seed) = resize_dialog::take_pending() {
                     open_resize_window(context, seed);
@@ -683,6 +696,11 @@ impl Component for Shell {
                 "bg",
                 Border::new()
                     .background(ThemeBrush::SolidBackground)
+                    // Acrylic can quantize the pane and chrome to the same
+                    // RGB value. Keep their shared edges visible without
+                    // changing the pane's layout or covering its content.
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::new(1.0, 1.0, 0.0, 0.0))
                     .opacity(settings_ui::CONTENT_PANE_EXTRA_OPACITY)
                     .corner_radius(CornerRadius::new(
                         settings_ui::CONTENT_TOP_LEFT_RADIUS,
@@ -799,6 +817,7 @@ impl Shell {
             Command::ToggleRulerContinuous => s.ruler_continuous,
             Command::ToggleRulerChannel => s.ruler_per_channel,
             Command::ToggleRulerFeet => s.ruler_feet,
+            Command::ToggleRulerCopyFeedback => s.ruler_copy_feedback,
             Command::ToggleResizeShrink => s.resize.shrink_only,
             Command::ToggleResizeReplace => s.resize.replace,
             Command::ToggleResizeOrientation => s.resize.ignore_orientation,
@@ -823,6 +842,7 @@ impl Shell {
         order.iter().position(|item| {
             item.ruler_mode() == Some(s.ruler_mode)
                 || item.ruler_unit() == Some(s.ruler_unit)
+                || item.ruler_line_style() == Some(s.ruler_line_style)
                 || item.resize_encoder() == Some(s.resize.fallback)
                 || item.resize_png() == Some(s.resize.png)
                 || item.theme() == Some(s.theme)
