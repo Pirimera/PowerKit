@@ -1,6 +1,6 @@
 # PowerKit user guide
 
-[Türkçe](tr/README.md)
+[Türkçe](tr/README.md) · [Privacy notice](../../PRIVACY.md)
 
 PowerKit is a set of small Windows 11 tools that live in one tray application.
 This guide explains how to use them. The interface is available in Turkish,

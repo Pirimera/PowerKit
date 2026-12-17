@@ -1,6 +1,6 @@
 # PowerKit kullanıcı kılavuzu
 
-[English](../README.md)
+[English](../README.md) · [Gizlilik bildirimi](../../privacy-tr.md)
 
 PowerKit, tek bir tepsi uygulamasında toplanan küçük Windows 11 araçlarıdır.
 Bu kılavuz araçların nasıl kullanıldığını anlatır. Arayüz Türkçe, İngilizce ve
