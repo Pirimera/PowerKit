@@ -1,4 +1,4 @@
-//! Collect exact locked Cargo dependency license texts for distribution.
+//! Collect distribution notices for Cargo dependencies and bundled assets.
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,9 +112,16 @@ fn main() -> ExitCode {
     });
     let mut sections = vec![
         "PowerKit third-party notices".into(),
-        format!("Cargo dependencies for {target}; includes build dependencies."),
-        "Generated from Cargo.lock and upstream license files. No source paths are included."
+        "\n=== Microsoft.WindowsPackageManager.ComInterop 1.29.380 ===\n\
+         Microsoft.Management.Deployment.winmd"
             .into(),
+        include_str!("../third_party/winget/LICENSE")
+            .trim_end()
+            .into(),
+        include_str!("../brand/package-managers/README.md")
+            .trim_end()
+            .into(),
+        format!("\nCargo dependencies for {target} (including build dependencies)"),
     ];
     for package in packages {
         let id = package["id"].as_str().unwrap_or("");

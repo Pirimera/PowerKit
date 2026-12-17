@@ -28,10 +28,14 @@ logo instead, because the Node.js logo does not identify the npm manager.
 
 ## License
 
-UniGetUI is published under the MIT License, Copyright (c) 2025 Martí Climen. The
-permission notice below applies to these copies.
+The [UniGetUI license](https://github.com/Devolutions/UniGetUI/blob/6b766e194a1197d4a3db2649c2c7b73d5b57aa50/LICENSE)
+applies to the copies from that project.
 
 ```text
+MIT License
+
+Copyright (c) 2025 Martí Climent
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
