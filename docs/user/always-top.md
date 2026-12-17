@@ -14,9 +14,10 @@ windows can be pinned at once.
 | Tray menu | **Keep window on top** pins or unpins the last eligible window you used. A check means that window is pinned |
 | Always Top page | **Pin or unpin** does the same |
 
-By default, a pinned window gets a colored border. The page and tray menu
-show its title, or the count if several windows are pinned. When you close
-a pinned window, the page and the tray icon's tooltip update automatically.
+By default, a colored border sits flush against the pinned window.
+The page and tray menu show its title, or the count if several windows are
+pinned. When you close a pinned window, the page and the tray icon's tooltip
+update automatically.
 
 Pinning a second window leaves the first pinned. Turning off AlwaysTop on
 Home or exiting PowerKit releases all pins.

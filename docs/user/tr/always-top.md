@@ -14,10 +14,10 @@ Aynı anda istediğiniz kadar pencere sabitlenebilir.
 | Tepsi menüsü | **Pencereyi üstte tut**, son kullandığınız uygun pencereyi sabitler veya bırakır. Onay işareti bu pencerenin sabit olduğunu gösterir |
 | Always Top sayfası | **Sabitle veya bırak** aynı işi yapar |
 
-Varsayılan olarak sabitlenen pencerenin çevresinde renkli bir kenarlık görünür. Always Top
-sayfası ve tepsi menüsü, tek pencere sabitse başlığını, birden fazla pencere
-sabitse sayısını gösterir. Sabit bir pencereyi kapattığınızda sayfa ve
-tepsi simgesinin araç ipucu otomatik olarak güncellenir.
+Varsayılan olarak renkli kenarlık sabitlenen pencereye bitişik görünür.
+Always Top sayfası ve tepsi menüsü, tek pencere sabitse başlığını, birden
+fazla pencere sabitse sayısını gösterir. Sabit bir pencereyi kapattığınızda
+sayfa ve tepsi simgesinin araç ipucu otomatik olarak güncellenir.
 
 İkinci bir pencereyi sabitlediğinizde ilki sabit kalır. **Ana Sayfa**
 üzerinden AlwaysTop'u kapattığınızda veya PowerKit'ten çıktığınızda tüm

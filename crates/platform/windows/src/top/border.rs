@@ -28,22 +28,11 @@ struct FramePaint {
     rgb: u32,
     alpha: f32,
     thickness: i32,
-    radius: f32,
+    corners: frame::Corners,
 }
 
 pub(super) fn scaled_frame_pad(thickness: i32, scale: f32) -> i32 {
     (thickness as f32 * scale).round().max(1.0) as i32
-}
-
-/// Keep the entire stroke outside the opaque target, even at a width of 1 px.
-fn frame_rect(bounds: RECT, thickness: i32) -> RECT {
-    let pad = thickness + frame::OUTER_INSET;
-    RECT {
-        left: bounds.left - pad,
-        top: bounds.top - pad,
-        right: bounds.right + pad,
-        bottom: bounds.bottom + pad,
-    }
 }
 
 /// Read the target bounds and DPI once, so size, stroke and corners agree
@@ -67,14 +56,13 @@ fn frame_paint(target: HWND, style: FrameStyle) -> Option<FramePaint> {
     let scale = frame::scale_factor(target);
     let thickness = scaled_frame_pad(style.thickness, scale);
     Some(FramePaint {
-        rect: frame_rect(bounds, thickness),
+        rect: frame::popup_rect(bounds, thickness),
         rgb: style.color.unwrap_or_else(ring_accent),
         alpha: style.opacity as f32 / 100.0,
         thickness,
-        radius: if style.rounded {
-            frame::corner_radius(target, scale)
-        } else {
-            0.0
+        corners: frame::Corners {
+            window_radius: frame::corner_radius(target, scale),
+            rounded: style.rounded,
         },
     })
 }
@@ -339,7 +327,13 @@ fn position_and_paint(
         right: width,
         bottom: height,
     };
-    drawer.paint(local, paint.rgb, paint.alpha, paint.thickness, paint.radius)
+    drawer.paint(
+        local,
+        paint.rgb,
+        paint.alpha,
+        paint.thickness,
+        paint.corners,
+    )
 }
 
 pub(super) fn hide_border_for(target: HWND) {
@@ -400,7 +394,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn padding_keeps_the_full_stroke_outside_opaque_windows() {
+    fn popup_is_centered_on_the_window_at_each_display_scale() {
         let bounds = RECT {
             left: -400,
             top: 100,
@@ -410,14 +404,11 @@ mod tests {
         for thickness in [1, 4, 32] {
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let stroke = scaled_frame_pad(thickness, scale);
-                let frame = frame_rect(bounds, stroke);
-                let center = frame::convert_rect(frame, stroke);
-                let half = stroke as f32 / 2.0;
-                assert_eq!(center.left + half, bounds.left as f32);
-                assert_eq!(center.top + half, bounds.top as f32);
-                assert_eq!(center.right - half, bounds.right as f32);
-                assert_eq!(center.bottom - half, bounds.bottom as f32);
-                assert_eq!(bounds.left as f32 - (center.left - half), stroke as f32);
+                let frame = frame::popup_rect(bounds, stroke);
+                assert_eq!(bounds.left - frame.left, stroke + 1);
+                assert_eq!(bounds.top - frame.top, stroke + 1);
+                assert_eq!(frame.right - bounds.right, stroke + 1);
+                assert_eq!(frame.bottom - bounds.bottom, stroke + 1);
             }
         }
     }

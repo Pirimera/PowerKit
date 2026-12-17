@@ -393,10 +393,12 @@ and list use the same bulk release operation.
 
 The optional layered Direct2D ring sits immediately behind the target. It extends
 `DWMWA_EXTENDED_FRAME_BOUNDS` by the scaled stroke width plus the one-pixel
-FrameDrawer inset. With `frame_rounded` on, it follows the DWM corner
-preference. Turning that switch off gives square corners. Disabling
-`frame_enabled` frees the ring windows and drawing resources without
-releasing pins. Both switches default to on. The border uses the system
+FrameDrawer inset. The fill extends one physical pixel under the window
+to cover the composited edge. The cutout follows the DWM corner radius
+at every stroke width. With `frame_rounded` off, only the outside of
+the border becomes square. Disabling `frame_enabled` frees the ring windows
+and drawing resources without releasing pins. Both switches default to on.
+The border uses the system
 accent or a custom color. Minimized, hidden and cloaked windows keep their
 rings hidden. Only successful draws are cached. Pin-specific WinEvents
 and a shared 500 ms timer repair dropped topmost flags and lost borders.

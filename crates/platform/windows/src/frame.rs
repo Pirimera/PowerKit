@@ -30,7 +30,16 @@ use windows_sys::Win32::{
 };
 /// FrameDrawer keeps this many transparent pixels outside its stroke. The
 /// border HWND must reserve them in addition to the requested visible width.
-pub(crate) const OUTER_INSET: i32 = 1;
+const OUTER_INSET: i32 = 1;
+/// Paint under the composited edge by one physical pixel. This is extra
+/// coverage behind the window, independent of DPI and visible stroke width.
+const WINDOW_OVERLAP: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Corners {
+    pub window_radius: f32,
+    pub rounded: bool,
+}
 thread_local! {
     static FACTORY: RefCell<Option<ID2D1Factory>> = const { RefCell::new(None) };
 }
@@ -43,24 +52,24 @@ pub struct FrameDrawer {
     painted: Option<PaintKey>,
 }
 /// Every input that changes the ring's pixels. Equal keys draw the same frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct PaintKey {
     width: i32,
     height: i32,
     rgb: u32,
     alpha: u32,
     thickness: i32,
-    radius: u32,
+    corners: Corners,
 }
 impl PaintKey {
-    fn new(frame: RECT, rgb: u32, alpha: f32, thickness: i32, radius: f32) -> Self {
+    fn new(frame: RECT, rgb: u32, alpha: f32, thickness: i32, corners: Corners) -> Self {
         Self {
             width: frame.right - frame.left,
             height: frame.bottom - frame.top,
             rgb,
             alpha: alpha.to_bits(),
             thickness,
-            radius: radius.to_bits(),
+            corners,
         }
     }
 }
@@ -91,12 +100,12 @@ impl FrameDrawer {
         rgb: u32,
         alpha: f32,
         thickness: i32,
-        radius: f32,
+        corners: Corners,
     ) -> bool {
-        let key = PaintKey::new(frame, rgb, alpha, thickness, radius);
+        let key = PaintKey::new(frame, rgb, alpha, thickness, corners);
         self.painted = paint_if_changed(self.painted, key, || {
             self.ensure_targets(rect_size(frame))
-                && self.render(frame, convert_color(rgb, alpha), thickness, radius)
+                && self.render(frame, convert_color(rgb, alpha), thickness, corners)
         });
         self.painted.is_some()
     }
@@ -155,13 +164,19 @@ impl FrameDrawer {
         self.size = size;
         true
     }
-    fn render(&mut self, frame: RECT, color: D2D1_COLOR_F, thickness: i32, radius: f32) -> bool {
+    fn render(
+        &mut self,
+        frame: RECT,
+        color: D2D1_COLOR_F,
+        thickness: i32,
+        corners: Corners,
+    ) -> bool {
         let (Some(target), Some(brush)) = (&self.target, &self.brush) else {
             return false;
         };
         // Do not clear the frame until we know its replacement can be drawn.
         let Some(geometry) =
-            factory().and_then(|factory| border_geometry(&factory, frame, thickness, radius))
+            factory().and_then(|factory| border_geometry(&factory, frame, thickness, corners))
         else {
             return false;
         };
@@ -227,7 +242,17 @@ fn inset_rect(rect: D2D_RECT_F, amount: f32) -> D2D_RECT_F {
         bottom: rect.bottom - amount,
     }
 }
-pub fn convert_rect(rect: RECT, thickness: i32) -> D2D_RECT_F {
+/// Reserve the requested width outside the window, even for a 1 px border.
+pub(crate) fn popup_rect(bounds: RECT, thickness: i32) -> RECT {
+    let pad = thickness + OUTER_INSET;
+    RECT {
+        left: bounds.left - pad,
+        top: bounds.top - pad,
+        right: bounds.right + pad,
+        bottom: bounds.bottom + pad,
+    }
+}
+fn outer_rect(rect: RECT) -> D2D_RECT_F {
     inset_rect(
         D2D_RECT_F {
             left: rect.left as f32,
@@ -235,7 +260,7 @@ pub fn convert_rect(rect: RECT, thickness: i32) -> D2D_RECT_F {
             right: rect.right as f32,
             bottom: rect.bottom as f32,
         },
-        thickness as f32 / 2.0 + OUTER_INSET as f32,
+        OUTER_INSET as f32,
     )
 }
 fn rectangle_geometry(
@@ -265,17 +290,27 @@ fn border_geometry(
     factory: &ID2D1Factory,
     frame: RECT,
     thickness: i32,
-    radius: f32,
+    corners: Corners,
 ) -> Option<ID2D1Geometry> {
-    let center = convert_rect(frame, thickness);
-    let half = thickness as f32 / 2.0;
-    let outer_radius = if radius > 0.0 { radius + half } else { 0.0 };
-    let outer = rectangle_geometry(factory, inset_rect(center, -half), outer_radius)?;
-    let inner = inset_rect(center, half);
+    let edge = outer_rect(frame);
+    let width = thickness as f32;
+    // DWM reports the window's radius. Keep both arcs concentric with it.
+    // A square exterior still needs to fill around a rounded window.
+    let outer_radius = if corners.rounded && corners.window_radius > 0.0 {
+        corners.window_radius + width
+    } else {
+        0.0
+    };
+    let outer = rectangle_geometry(factory, edge, outer_radius)?;
+    let inner = inset_rect(edge, width + WINDOW_OVERLAP);
     if inner.left >= inner.right || inner.top >= inner.bottom {
         return Some(outer);
     }
-    let inner = rectangle_geometry(factory, inner, (radius - half).max(0.0))?;
+    let inner = rectangle_geometry(
+        factory,
+        inner,
+        (corners.window_radius - WINDOW_OVERLAP).max(0.0),
+    )?;
     // SAFETY: both geometries belong to this factory and remain live for the
     // call. The returned group holds its own references to them.
     unsafe { factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(outer), Some(inner)]) }
@@ -329,21 +364,94 @@ pub fn accent_color() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn filled(geometry: &ID2D1Geometry, x: f32, y: f32) -> bool {
+        // Use the point type exposed by the existing Direct2D bindings.
+        let mut point = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE::default().point;
+        point.X = x;
+        point.Y = y;
+        // SAFETY: the test thread owns the geometry, the point is passed by
+        // value and no transform pointer is supplied.
+        unsafe { geometry.FillContainsPoint(point, None, 0.01) }
+            .unwrap()
+            .as_bool()
+    }
+
     #[test]
-    fn powertoys_inset_leaves_a_one_pixel_gap_killer() {
-        let inset = convert_rect(
-            RECT {
-                left: 0,
-                top: 0,
-                right: 200,
-                bottom: 100,
-            },
-            4,
-        );
-        assert_eq!(inset.left, 3.0);
-        assert_eq!(inset.top, 3.0);
-        assert_eq!(inset.right, 197.0);
-        assert_eq!(inset.bottom, 97.0);
+    fn ring_overlaps_the_window_by_one_pixel_without_losing_visible_width() {
+        let factory = factory().unwrap();
+        release_factory();
+        let window = RECT {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 300,
+        };
+        for stroke in [1, 4, 5, 6, 8, 32, 64] {
+            let frame = popup_rect(window, stroke);
+            for radius in [0.0, 8.0, 16.0] {
+                let corners = Corners {
+                    window_radius: radius,
+                    rounded: true,
+                };
+                let ring = border_geometry(&factory, frame, stroke, corners).unwrap();
+                for (distance, expected) in [
+                    (-(stroke as f32) - 0.5, false),
+                    (-(stroke as f32) + 0.5, true),
+                    (-0.5, true),
+                    (0.5, true),
+                    (1.5, false),
+                ] {
+                    for (x, y) in [
+                        (window.left as f32 + distance, 200.0),
+                        (window.right as f32 - distance, 200.0),
+                        (300.0, window.top as f32 + distance),
+                        (300.0, window.bottom as f32 - distance),
+                    ] {
+                        assert_eq!(
+                            filled(&ring, x, y),
+                            expected,
+                            "stroke {stroke}, radius {radius}, point ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn both_border_shapes_follow_the_window_at_the_inner_corner() {
+        let factory = factory().unwrap();
+        release_factory();
+        let window = RECT {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 300,
+        };
+        for stroke in [1, 4, 32, 64] {
+            let frame = popup_rect(window, stroke);
+            for radius in [4.0, 8.0, 10.0, 12.0, 16.0] {
+                for rounded in [true, false] {
+                    let corners = Corners {
+                        window_radius: radius,
+                        rounded,
+                    };
+                    let ring = border_geometry(&factory, frame, stroke, corners).unwrap();
+                    // Sample on the diagonal through the top-left DWM arc.
+                    let center = window.left as f32 + radius;
+                    for (distance, expected) in [(-0.5, true), (0.5, true), (1.5, false)] {
+                        let d = center - (radius - distance) * std::f32::consts::FRAC_1_SQRT_2;
+                        assert_eq!(
+                            filled(&ring, d, d),
+                            expected,
+                            "stroke {stroke}, {corners:?}, distance {distance}"
+                        );
+                    }
+                    let outer = window.left as f32 - stroke as f32 + 0.5;
+                    assert_eq!(filled(&ring, outer, outer), !rounded);
+                }
+            }
+        }
     }
     #[test]
     fn corner_preference_matches_powertoys_radii() {
@@ -364,7 +472,10 @@ mod tests {
             0x00d4_7800,
             alpha,
             4,
-            8.0,
+            Corners {
+                window_radius: 8.0,
+                rounded: true,
+            },
         )
     }
     #[test]
@@ -387,7 +498,17 @@ mod tests {
                 ..first
             },
             PaintKey {
-                radius: 4.0_f32.to_bits(),
+                corners: Corners {
+                    window_radius: 4.0,
+                    ..first.corners
+                },
+                ..first
+            },
+            PaintKey {
+                corners: Corners {
+                    rounded: false,
+                    ..first.corners
+                },
                 ..first
             },
         ] {

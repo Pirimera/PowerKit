@@ -29,6 +29,8 @@ publication; a source version is not proof of a published release.
 - ScreenRuler uses less memory, waits for a tool before capturing the screen
   and handles high-resolution wheels. Displayed and copied units use the
   same precision.
+- Fixed a gap between the Always Top border and the pinned window, including
+  around rounded corners. A one-pixel border keeps its full visible width.
 - Always Top now lists pinned windows with their titles, available app icons
   and opacity controls. Show or unpin a single window from the list. The tray
   submenu opens the list and also lets you unpin all windows at once.

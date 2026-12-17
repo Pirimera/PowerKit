@@ -123,8 +123,10 @@ window. They are not a substitute for real sleep or installed-package testing.
   title, then clear the pin status when the last window closes. No settings
   edit or reopening of the page should be needed.
 - Change the border color, opacity and thickness. Try 1, 4 and 32 px while
-  moving a window between displays at different scales. The frame should
-  stay immediately behind the window, hide on minimize and return on
+  moving a window between displays at different scales. Check for gaps along
+  all four edges and at the corners with **Rounded corners** on and off.
+  The 1 px border should remain visible. The frame should stay immediately
+  behind the window, hide on minimize and return on
   restore. Switch between Explorer and another topmost window. Check that
   Explorer keeps its pin and the app you switch to keeps focus.
 - Check Win+Ctrl+- and Win+Ctrl++ from 100% down to 20% and back. Verify
