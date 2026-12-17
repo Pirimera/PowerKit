@@ -5,6 +5,8 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+## 0.2.0
+
 - Removed Image Resizer from PowerKit, including its Explorer command and
   command-line options. Existing settings for the other tools are preserved.
 - ScreenRuler restores the compact toolbar's rounded corners. The bar follows
