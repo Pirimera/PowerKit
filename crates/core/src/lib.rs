@@ -10,7 +10,6 @@ pub mod always_on;
 pub mod always_top;
 pub mod changelog;
 pub mod hotkey;
-pub mod image_resizer;
 pub mod json;
 pub mod locale;
 pub mod media_extensions;

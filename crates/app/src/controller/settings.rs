@@ -11,7 +11,6 @@ use crate::ports::{Autostart, SettingsStore};
 use powerkit_core::always_on::{MAX_INTERVAL_MINUTES, clamp_battery_floor, clamp_interval};
 use powerkit_core::always_top::{clamp_frame_opacity, clamp_frame_thickness};
 use powerkit_core::hotkey::Hotkey;
-use powerkit_core::image_resizer::{FallbackEncoder, PngInterlace, ResizeSettings};
 use powerkit_core::power_mouse::{self, hidpp::WheelMode};
 use powerkit_core::primitives::Rgb;
 use powerkit_core::screen_ruler::{LineStyle, Mode as RulerMode, Unit as RulerUnit};
@@ -28,17 +27,15 @@ pub enum Tool {
     AlwaysOn,
     AlwaysTop,
     ScreenRuler,
-    ImageResizer,
     PowerStore,
     MediaRenamer,
     PowerMouse,
 }
 impl Tool {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::AlwaysOn,
         Self::AlwaysTop,
         Self::ScreenRuler,
-        Self::ImageResizer,
         Self::PowerStore,
         Self::MediaRenamer,
         Self::PowerMouse,
@@ -50,7 +47,6 @@ impl Tool {
             Self::AlwaysOn => modules.always_on,
             Self::AlwaysTop => modules.always_top,
             Self::ScreenRuler => modules.screen_ruler,
-            Self::ImageResizer => modules.image_resizer,
             Self::PowerStore => modules.power_store,
             Self::MediaRenamer => modules.media_renamer,
             Self::PowerMouse => prefs.mouse.enabled,
@@ -61,7 +57,6 @@ impl Tool {
             Self::AlwaysOn => &mut prefs.modules.always_on,
             Self::AlwaysTop => &mut prefs.modules.always_top,
             Self::ScreenRuler => &mut prefs.modules.screen_ruler,
-            Self::ImageResizer => &mut prefs.modules.image_resizer,
             Self::PowerStore => &mut prefs.modules.power_store,
             Self::MediaRenamer => &mut prefs.modules.media_renamer,
             Self::PowerMouse => &mut prefs.mouse.enabled,
@@ -120,21 +115,6 @@ pub enum Edit {
     RulerMode(RulerMode),
     RulerUnit(RulerUnit),
     RulerLineStyle(LineStyle),
-    // ImageResizer
-    ToggleResizeShrinkOnly,
-    ToggleResizeReplace,
-    ToggleResizeIgnoreOrientation,
-    ToggleResizeRemoveMetadata,
-    ToggleResizeKeepDate,
-    StepResizeJpegQuality(i32),
-    StepResizeTiff(i32),
-    ResizeEncoder(FallbackEncoder),
-    ResizePng(PngInterlace),
-    /// An already validated filename pattern.
-    ResizeFilename(String),
-    /// Keep the choices of the last resize for the next one: the size, the
-    /// custom size and the three switches of the resize dialog.
-    RememberResize(ResizeSettings),
     // PowerMouse
     /// A binding the trigger cannot hold leaves the preferences unchanged.
     MouseBinding {
@@ -208,26 +188,6 @@ impl Edit {
             Self::RulerMode(mode) => prefs.ruler_mode = mode,
             Self::RulerUnit(unit) => prefs.ruler_unit = unit,
             Self::RulerLineStyle(style) => prefs.ruler_line_style = style,
-            Self::ToggleResizeShrinkOnly => prefs.resize.shrink_only = !prefs.resize.shrink_only,
-            Self::ToggleResizeReplace => prefs.resize.replace = !prefs.resize.replace,
-            Self::ToggleResizeIgnoreOrientation => {
-                prefs.resize.ignore_orientation = !prefs.resize.ignore_orientation;
-            }
-            Self::ToggleResizeRemoveMetadata => {
-                prefs.resize.remove_metadata = !prefs.resize.remove_metadata;
-            }
-            Self::ToggleResizeKeepDate => prefs.resize.keep_date = !prefs.resize.keep_date,
-            Self::StepResizeJpegQuality(delta) => {
-                prefs.resize.jpeg_quality = prefs
-                    .resize
-                    .jpeg_quality
-                    .saturating_add(delta)
-                    .clamp(1, 100);
-            }
-            Self::StepResizeTiff(step) => prefs.resize.tiff = prefs.resize.tiff.next(step),
-            Self::ResizeEncoder(encoder) => prefs.resize.fallback = encoder,
-            Self::ResizePng(png) => prefs.resize.png = png,
-            Self::ResizeFilename(filename) => prefs.resize.filename = filename,
             Self::Interval(minutes) => {
                 prefs.interval_minutes = clamp_interval(i64::from(minutes));
             }
@@ -249,13 +209,6 @@ impl Edit {
                 if (1..=MAX_INTERVAL_MINUTES).contains(&minutes) {
                     prefs.always_on_extend_minutes = minutes;
                 }
-            }
-            Self::RememberResize(last) => {
-                prefs.resize.selected = last.selected;
-                prefs.resize.custom = last.custom;
-                prefs.resize.shrink_only = last.shrink_only;
-                prefs.resize.replace = last.replace;
-                prefs.resize.ignore_orientation = last.ignore_orientation;
             }
             Self::MouseBinding { trigger, binding } => {
                 prefs.mouse.set_binding(trigger, binding);
@@ -303,7 +256,6 @@ impl Edit {
                 | Self::AlwaysOnPreset(..)
                 | Self::AlwaysOnWarnMinutes(_)
                 | Self::AlwaysOnExtendMinutes(_)
-                | Self::RememberResize(_)
                 | Self::MouseBinding { .. }
                 | Self::MouseAddFunctionKey(_)
                 | Self::MouseRemoveFunctionKey(_)
@@ -462,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn the_interval_is_clamped_and_the_last_resize_keeps_the_other_settings() {
+    fn the_interval_is_clamped() {
         let mut host = FakeHost::default();
         let defaults = Preferences::default();
         let longer = committed(&mut host, &defaults, Edit::Interval(u32::MAX)).prefs;
@@ -479,15 +431,6 @@ mod tests {
             .unwrap(),
             None
         );
-        let mut last = defaults.resize.clone();
-        last.shrink_only = !last.shrink_only;
-        last.filename = "ignored".into();
-        last.jpeg_quality = 1;
-        let kept = committed(&mut host, &defaults, Edit::RememberResize(last.clone())).prefs;
-        assert_eq!(kept.resize.shrink_only, last.shrink_only);
-        // The dialog does not own the encoder settings or the filename.
-        assert_eq!(kept.resize.filename, defaults.resize.filename);
-        assert_eq!(kept.resize.jpeg_quality, defaults.resize.jpeg_quality);
     }
 
     #[test]
@@ -506,15 +449,6 @@ mod tests {
             (Edit::ToggleRulerPerChannel, |p| p.ruler_per_channel),
             (Edit::ToggleRulerFeet, |p| p.ruler_feet),
             (Edit::ToggleRulerCopyFeedback, |p| p.ruler_copy_feedback),
-            (Edit::ToggleResizeShrinkOnly, |p| p.resize.shrink_only),
-            (Edit::ToggleResizeReplace, |p| p.resize.replace),
-            (Edit::ToggleResizeIgnoreOrientation, |p| {
-                p.resize.ignore_orientation
-            }),
-            (Edit::ToggleResizeRemoveMetadata, |p| {
-                p.resize.remove_metadata
-            }),
-            (Edit::ToggleResizeKeepDate, |p| p.resize.keep_date),
         ] {
             let once = edited(edit.clone());
             assert_ne!(read(&once), read(&defaults), "{edit:?}");
@@ -531,7 +465,6 @@ mod tests {
             Tool::AlwaysOn,
             Tool::AlwaysTop,
             Tool::ScreenRuler,
-            Tool::ImageResizer,
             Tool::PowerStore,
             Tool::MediaRenamer,
             Tool::PowerMouse,
@@ -551,18 +484,6 @@ mod tests {
         assert_eq!(
             edited(Edit::StepRulerTolerance(i32::MAX)).ruler_tolerance,
             u8::MAX
-        );
-        assert_eq!(
-            edited(Edit::StepResizeJpegQuality(-1_000))
-                .resize
-                .jpeg_quality,
-            1
-        );
-        assert_eq!(
-            edited(Edit::StepResizeJpegQuality(1_000))
-                .resize
-                .jpeg_quality,
-            100
         );
         assert_eq!(
             edited(Edit::StepBatteryFloor(-1_000))

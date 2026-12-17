@@ -16,8 +16,6 @@ pub enum Event {
     MouseDevicesChanged,
     /// A MediaRenamer scan, preview or rename job has news; poll the session.
     RenamerProgress,
-    /// An Image Resizer preview or write job has news for its dialog.
-    ResizeProgress,
     /// The machine is about to sleep.
     Suspending,
     /// The machine woke up; timers and deadlines may be stale.
@@ -38,10 +36,9 @@ pub enum Event {
     ThemeChanged,
 }
 impl Event {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::MouseDevicesChanged,
         Self::RenamerProgress,
-        Self::ResizeProgress,
         Self::Suspending,
         Self::Resumed,
         Self::PowerSourceChanged,

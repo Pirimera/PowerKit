@@ -7,7 +7,6 @@
 //! kit: icons, layout and wording of a page belong to the UI.
 //!
 //! [`Snapshot`]: crate::view::Snapshot
-use crate::controller::image_resizer::Job;
 use crate::intent::Intent;
 use std::{rc::Rc, sync::Arc};
 /// What a UI asks of the platform shell that hosts it.
@@ -15,10 +14,6 @@ pub trait Host {
     /// Hands a request to the application. It runs after the UI's own event
     /// handler has returned, in the order requests were sent.
     fn send(&self, intent: Intent);
-    /// Runs an Image Resizer preview or write in the background. Progress and
-    /// the result arrive in the job's shared state; the platform tells the
-    /// dialog when to look.
-    fn start_resize(&self, job: Job);
     /// A render of a recognized mouse, if the platform has it ready. The
     /// platform fetches renders in the background and bumps
     /// `Snapshot::mouse_assets_rev` when one arrives, so this never waits.

@@ -22,8 +22,9 @@ window. They are not a substitute for real sleep or installed-package testing.
 
 - Install the signed test MSIX; verify Start menu and Installed apps entries,
   that start-with-Windows toggles the PowerKit entry in Settings > Apps >
-  Startup, and that the Windows 11 Explorer menu shows Image Resizer and
-  MediaRenamer.
+  Startup, and that the Windows 11 Explorer menu shows the MediaRenamer
+  command once on supported files and folders. Check that upgrading removes
+  the previous image resizing command.
 
 ### AlwaysOn
 
@@ -75,9 +76,9 @@ window. They are not a substitute for real sleep or installed-package testing.
   Navigation should use soft selected pills; toggles and preference rows should read as Settings cards.
 - Open the tray menu in light and dark taskbar themes, including a live switch;
   it should follow the taskbar colors, and each tool entry should show its rail
-  icon in the menu text color (at 100% and a scaled DPI). ScreenRuler and
-  ImageResizer are single root items; while measuring, ScreenRuler shows a check
-  in place of its icon. In Settings, the tray menu list should hide a tool with
+  icon in the menu text color (at 100% and a scaled DPI). ScreenRuler is a single
+  root item. While measuring, it shows a check in place of its icon.
+  In Settings, the tray menu list should hide a tool with
   its switch and reorder with the up/down buttons; reopen the menu to confirm,
   and restart PowerKit to confirm the layout was saved. The Shortcuts submenu
   must list the registered shortcuts of enabled tools with their keys, follow a
@@ -219,22 +220,15 @@ window. They are not a substitute for real sleep or installed-package testing.
   line ends, display edges and continuous capture. Verify saved preferences
   for mode, capture, channel detection, feet, color, style and confirmation.
 
-### ImageResizer
-
-- Image Resizer opens from its tray command, the Windows 11 compact Explorer
-  menu, or Show more options. Several selected images open one dialog. Changing
-  a size invalidates the preview; Resize stays disabled until every file
-  previews without error. Copy mode must not overwrite the source. Replace must
-  leave the new file in place and the previous bytes in a `.bak` that is then
-  sent to the recycle bin when that succeeds. Confirm the settings page
-  filename, JPEG quality, fallback encoder, PNG interlace, TIFF compression,
-  metadata removal and keep-date, then launch again with those
-  values still saved. With Developer Mode on, the compact command appears after
-  registration; Explorer may need a restart. If registration is rejected, the
-  classic verb still opens one dialog for the whole selection.
-
 ### MediaRenamer
 
+- Exercise the built DLL without registering it by running
+  `cargo build --locked --release --target aarch64-pc-windows-msvc -p powerkit-shell-ext`
+  followed by
+  `cargo test --locked --release --target aarch64-pc-windows-msvc -p powerkit-shell-ext command_tests::rename_command_from_built_dll -- --exact --ignored`.
+  The test sends a synthetic selection through the compact and classic
+  command interfaces to an isolated receiver. Check the real Explorer menu
+  separately. A development build can have its own per-user registration.
 - MediaRenamer: work only on copies of test media, never on originals. Add
   files, a folder (with and without subfolders) and dropped items; confirm HEIC
   plus Live Photo MOV pairs and `.xmp`/`.aae` sidecars stay one row, that RAW
@@ -243,8 +237,8 @@ window. They are not a substitute for real sleep or installed-package testing.
   get the sub-second or `_1` suffix. Rename, then Undo from History; kill
   PowerKit during a large rename and confirm the next launch shows the batch as
   interrupted with Undo for what was renamed. From Explorer, select many files
-  and a folder in both menus with unapplied rows open: one confirmation, one
-  combined preview.
+  and a folder with unapplied rows open. Expect one confirmation and one
+  combined preview. Also test the classic menu on an unpackaged build.
 
 ### PowerStore
 
@@ -311,7 +305,8 @@ window. They are not a substitute for real sleep or installed-package testing.
   does not count; a crash does) and confirm PowerKit returns within about
   ten seconds with PowerMouse working.
 - Upgrade between two installed versions; preserve display, sound, hotkey,
-  frame preferences, ScreenRuler settings and Image Resizer preferences, and start AlwaysOn, AlwaysTop and ScreenRuler off.
+  frame preferences, ScreenRuler settings and tray order. AlwaysOn, AlwaysTop
+  and ScreenRuler should start off.
 - Upgrade the installed MSIX with a newer test package while AlwaysOn runs and
   verify the session is not force-restarted.
 - Install and uninstall a local self-signed test MSIX before Store submission;
@@ -337,7 +332,6 @@ for [PowerMouse](power-mouse.md#verification-status) and
   LocalMachine\TrustedPeople. Store packages are re-signed by the Store and will
   not share identity with that test install.
 - Missing Windows App Runtime 2.4+ on unpackaged developer builds: PowerKit
-  reports the requirement and exits instead of staying tray-only; an Explorer
-  Image Resizer launch shows the same report and resizes nothing. Install the
-  runtime or use a packaged Store/test MSIX that declares the dependency.
+  reports the requirement and exits. Install the runtime or use a packaged
+  Store/test MSIX that declares the dependency.
 - Power request testing: timers, Windows sleep settings and other apps affect observations.

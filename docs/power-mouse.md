@@ -432,7 +432,7 @@ The code is `crates/ui/reactor/src/window/mouse_page.rs`.
 
 Changes apply immediately: the UI thread publishes a new binding snapshot to
 the hook thread and writes settings. PowerMouse joins the rail after
-ImageResizer. The tray lists PowerMouse as one checked item that switches it
+ScreenRuler. The tray lists PowerMouse as one checked item that switches it
 on or off, at the root like the other one-command tools. Because that item is the switch, it stays listed while PowerMouse
 is off; Settings can hide or reorder it like any tray tool (`power_mouse` in
 `tray_tools`, listed by default, last). General shows one card with status, Open and an

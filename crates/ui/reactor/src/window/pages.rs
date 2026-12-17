@@ -3,10 +3,9 @@ use super::super::settings_ui;
 use super::view_helpers::{icon_button_width, sized_icon};
 use super::{
     CaptureTarget, ColorTarget, Command, LANG_ORDER, Message, Page, PageGlyph, RELEASE_NOTES_URI,
-    RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_LINE_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER,
-    Shell, THEME_ORDER, installed_about_facts, page_copy, tray_page,
+    RULER_LINE_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER, Shell, THEME_ORDER,
+    installed_about_facts, page_copy, tray_page,
 };
-use powerkit_core::image_resizer::FallbackEncoder;
 use powerkit_core::tray_layout::TrayEdit;
 use std::time::Duration;
 use windows_reactor::*;
@@ -39,7 +38,6 @@ impl Shell {
             Page::AlwaysOn => self.always_on(context),
             Page::AlwaysTop => self.always_top(context),
             Page::ScreenRuler => self.screen_ruler(context),
-            Page::ImageResizer => self.image_resizer(context),
             Page::PowerMouse | Page::PowerStore | Page::MediaRenamer => Vec::new(),
             Page::General => Vec::new(),
             Page::Settings => self.settings(context),
@@ -212,95 +210,6 @@ impl Shell {
         rows
     }
 
-    fn image_resizer(&self, context: &ViewContext<Self>) -> Vec<View> {
-        let resize = &self.snapshot.resize;
-        let t = self.t();
-        let filename = self
-            .filename_draft
-            .clone()
-            .unwrap_or_else(|| resize.filename.clone());
-        let filename_row = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(8.0)
-            .children((
-                TextBox::new()
-                    .grid_column(0)
-                    .text(filename)
-                    .on_text_changed(context.callback(Message::EditFilename)),
-                Button::new()
-                    .grid_column(1)
-                    .is_enabled(self.filename_draft.is_some())
-                    .on_click(context.message(Message::ApplyFilename))
-                    .content(t.resize_file_apply),
-            ));
-        vec![
-            settings_ui::described_card(
-                t.resize_launch,
-                settings_ui::caption(t.resize_launch_hint),
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .on_click(context.message(Message::Command(Command::ResizeOpen)))
-                    .content(t.resize_open),
-            ),
-            settings_ui::section(t.resize_options),
-            settings_ui::caption(t.resize_options_hint),
-            self.toggle_card(context, Command::ToggleResizeShrink, t.resize_shrink),
-            self.toggle_card(context, Command::ToggleResizeReplace, t.resize_replace),
-            self.toggle_card(
-                context,
-                Command::ToggleResizeOrientation,
-                t.resize_orientation,
-            ),
-            settings_ui::section(t.resize_section_file),
-            settings_ui::wide_card(
-                t.resize_file,
-                settings_ui::stack(
-                    vec![filename_row, settings_ui::caption(t.resize_file_hint)],
-                    6.0,
-                ),
-            ),
-            self.toggle_card(context, Command::ToggleResizeKeepDate, t.resize_keep_date),
-            self.toggle_card(context, Command::ToggleResizeMetadata, t.resize_metadata),
-            settings_ui::section(t.resize_section_encoding),
-            self.stepper_card(
-                context,
-                t.resize_jpeg,
-                resize.jpeg_quality.to_string(),
-                Command::ResizeJpegDown,
-                Command::ResizeJpegUp,
-            ),
-            self.stepper_card(
-                context,
-                t.resize_tiff,
-                t.resize_tiff_label(resize.tiff).to_string(),
-                Command::ResizeTiffDown,
-                Command::ResizeTiffUp,
-            ),
-            settings_ui::wide_card(
-                t.resize_encoder,
-                self.choices(
-                    context,
-                    &RESIZE_ENCODER_ORDER,
-                    [
-                        FallbackEncoder::Jpeg.label(),
-                        FallbackEncoder::Png.label(),
-                        FallbackEncoder::Bmp.label(),
-                        FallbackEncoder::Gif.label(),
-                        FallbackEncoder::Tiff.label(),
-                    ],
-                ),
-            ),
-            settings_ui::wide_card(
-                t.resize_png,
-                self.choices(
-                    context,
-                    &RESIZE_PNG_ORDER,
-                    [t.png_default, t.png_on, t.png_off],
-                ),
-            ),
-        ]
-    }
-
     fn general(&self, context: &ViewContext<Self>) -> Vec<View> {
         let t = self.t();
         let mut about_rows = vec![
@@ -415,21 +324,20 @@ impl Shell {
     fn home_hero(&self) -> View {
         let phase = self.snapshot.hero_phase;
         let tiles = [
-            (Page::PowerStore.glyph(), 36.0, 18.0, 0usize),
-            (Page::MediaRenamer.glyph(), 120.0, 8.0, 1),
-            (Page::AlwaysOn.glyph(), 210.0, 22.0, 2),
-            (Page::AlwaysTop.glyph(), 68.0, 72.0, 3),
-            (Page::ScreenRuler.glyph(), 168.0, 64.0, 4),
-            (Page::ImageResizer.glyph(), 258.0, 78.0, 5),
-            (Page::PowerMouse.glyph(), 108.0, 118.0, 6),
-            (Page::General.selected_glyph(), 188.0, 128.0, 7),
+            (Page::PowerStore.glyph(), 36.0, 18.0, 44.0),
+            (Page::MediaRenamer.glyph(), 120.0, 8.0, 44.0),
+            (Page::AlwaysOn.glyph(), 210.0, 22.0, 44.0),
+            (Page::AlwaysTop.glyph(), 68.0, 72.0, 44.0),
+            (Page::ScreenRuler.glyph(), 168.0, 64.0, 44.0),
+            (Page::PowerMouse.glyph(), 258.0, 78.0, 44.0),
+            (Page::General.selected_glyph(), 130.0, 120.0, 56.0),
         ];
         let children: Vec<KeyedView> = tiles
             .into_iter()
-            .map(|(glyph, left, top, index)| {
+            .enumerate()
+            .map(|(index, (glyph, left, top, size))| {
                 let pulse = ((usize::from(phase).wrapping_add(index * 3)) % 6) as f64;
                 let opacity = 0.45 + (pulse / 5.0) * 0.55;
-                let size = if index == 7 { 56.0 } else { 44.0 };
                 KeyedView::new(
                     index,
                     Border::new()
@@ -462,48 +370,25 @@ impl Shell {
     }
 
     fn tool_tiles(&self, context: &ViewContext<Self>) -> View {
-        let t = self.t();
-        let tools = [
-            (
-                Page::PowerStore,
-                t.nav_power_store,
-                Command::ToggleModulePowerStore,
-            ),
-            (
-                Page::MediaRenamer,
-                t.rename.nav,
-                Command::ToggleModuleMediaRenamer,
-            ),
-            (
-                Page::AlwaysOn,
-                t.nav_always_on,
-                Command::ToggleModuleAlwaysOn,
-            ),
-            (
-                Page::AlwaysTop,
-                t.nav_always_top,
-                Command::ToggleModuleAlwaysTop,
-            ),
-            (
-                Page::ScreenRuler,
-                t.nav_screen_ruler,
-                Command::ToggleModuleScreenRuler,
-            ),
-            (
-                Page::ImageResizer,
-                t.nav_image_resizer,
-                Command::ToggleModuleImageResizer,
-            ),
-            (Page::PowerMouse, t.mouse.nav, Command::ToggleMouse),
-        ];
         let mut left = Vec::new();
         let mut right = Vec::new();
-        // A tool the platform does not offer has no tile.
-        let offered = tools
-            .into_iter()
-            .filter(|(page, ..)| self.snapshot.offers(*page));
-        for (index, (page, title, command)) in offered.enumerate() {
-            let tile = KeyedView::new(page.tag(), self.tool_tile(context, page, title, command));
+        // Keep rail order, including tools the user can turn back on.
+        let offered = super::rail_pages()
+            .filter(|page| self.snapshot.offers(*page))
+            .filter_map(|page| {
+                let command = match page {
+                    Page::General | Page::Settings => return None,
+                    Page::PowerStore => Command::ToggleModulePowerStore,
+                    Page::MediaRenamer => Command::ToggleModuleMediaRenamer,
+                    Page::AlwaysOn => Command::ToggleModuleAlwaysOn,
+                    Page::AlwaysTop => Command::ToggleModuleAlwaysTop,
+                    Page::ScreenRuler => Command::ToggleModuleScreenRuler,
+                    Page::PowerMouse => Command::ToggleMouse,
+                };
+                Some((page, command))
+            });
+        for (index, (page, command)) in offered.enumerate() {
+            let tile = KeyedView::new(page.tag(), self.tool_tile(context, page, command));
             if index % 2 == 0 {
                 left.push(tile);
             } else {
@@ -525,20 +410,14 @@ impl Shell {
             ))
     }
 
-    fn tool_tile(
-        &self,
-        context: &ViewContext<Self>,
-        page: Page,
-        title: &str,
-        command: Command,
-    ) -> View {
+    fn tool_tile(&self, context: &ViewContext<Self>, page: Page, command: Command) -> View {
         settings_ui::surface(
             StackPanel::new().spacing(12.0).children((
                 FontIcon::new()
                     .glyph(page.glyph())
                     .horizontal_alignment(HorizontalAlignment::Left),
                 TextBlock::new()
-                    .text(title)
+                    .text(page.label(self.snapshot.ui_language))
                     .font_weight(FontWeight::SEMI_BOLD)
                     .text_wrapping(TextWrapping::Wrap),
                 settings_ui::toggle_switch(

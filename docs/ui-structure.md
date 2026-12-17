@@ -8,30 +8,19 @@ contract; it is not shown to users as a category name.
 
 | Pattern | Work happens in | Persistent settings live in | Tools |
 | --- | --- | --- | --- |
-| Utility | Tray, hotkey, Explorer verb, overlay or a task window | The tool page itself | AlwaysOn, AlwaysTop, ScreenRuler, ImageResizer, PowerMouse |
+| Utility | Tray, hotkey, Explorer verb, overlay or a task window | The tool page itself | AlwaysOn, AlwaysTop, ScreenRuler, PowerMouse |
 | Workspace | The tool page (table, preview, queue) | A right-side Settings drawer | PowerStore, MediaRenamer |
 
-A tool that needs a one-off task flow (choose files, preview, run) stays a
-utility when the flow is short and launched from outside PowerKit. Its task flow
-opens in its own window (ImageResizer's resize dialog), not inside the page.
-ImageResizer's page leads with Explorer instructions; an in-page file picker is
-only a secondary fallback, never an Accent primary action. A tool whose main
-value is browsing or editing a collection is a workspace.
+A tool whose main purpose is browsing or editing a collection is a workspace.
 
 ## Where a setting goes
 
-1. It changes only the current run: put it in the task flow (resize dialog,
-   workspace command bar). Example: the size preset for this batch, a rename
-   template for this preview.
-2. It is the tool's lasting default: put it on the utility page or in the
-   workspace Settings drawer.
-3. It affects PowerKit as a whole (language, theme, acrylic tint, startup,
-   tray, PowerKit updates): put it on the Settings page at the rail foot. Never
-   put tool-specific settings there.
-
-A task window may remember its last values (ImageResizer does, like PowerToys).
-The utility page then says so beside the shared options, so users know the two
-surfaces edit the same defaults.
+1. Keep choices for the current run in the task flow, such as the rename
+   template for the current preview in the workspace command bar.
+2. Put a tool's lasting defaults on the utility page or in the workspace
+   Settings drawer.
+3. Use the Settings page at the rail foot for PowerKit-wide preferences
+   such as language, theme, acrylic tint, startup, tray and PowerKit updates.
 
 ## Utility page skeleton
 
@@ -76,7 +65,7 @@ History drawer.
 Do not label a settings surface "Manage" (Yönet): users cannot tell whether it
 manages items or preferences. Use a content noun when a drawer lists content
 rather than preferences. Buttons that open a window or picker end with an
-ellipsis ("Resimleri seç…").
+ellipsis ("Dosya ekle…").
 
 ## Navigation, home and tray
 

@@ -22,9 +22,6 @@ impl powerkit_app::ui::Host for TestHost {
             self.0.borrow_mut().push(action);
         }
     }
-    fn start_resize(&self, _: powerkit_app::controller::image_resizer::Job) {
-        unreachable!()
-    }
     fn mouse_image(&self, _: &'static str, _: MouseImageKind) -> Option<DeviceImage> {
         None
     }
@@ -88,6 +85,41 @@ fn mount_page_with_host(page: Page, snapshot: &Snapshot, host: TestHost) -> Tree
     super::show_page(page);
     tree.dispatch_components(16).unwrap();
     tree
+}
+
+#[test]
+fn home_shows_one_switch_per_offered_tool_even_when_disabled() {
+    use PropertyId::{TextBlockText, ToggleSwitchIsOn};
+    use powerkit_app::controller::settings::Tool;
+
+    let switch_count = |tree: &Tree| {
+        nodes(tree)
+            .filter(|&id| {
+                tree.runtime()
+                    .node(id)
+                    .unwrap()
+                    .property(ToggleSwitchIsOn)
+                    .is_some()
+            })
+            .count()
+    };
+    for lang in [UiLanguage::Turkish, UiLanguage::English, UiLanguage::Arabic] {
+        let mut snapshot = Snapshot {
+            ui_language: lang,
+            ..Snapshot::default()
+        };
+        snapshot.modules.screen_ruler = false;
+        let mut tree = mount_page_with_host(Page::General, &snapshot, TestHost::default());
+        let label = Page::ScreenRuler.label(lang);
+        assert_eq!(switch_count(&tree), Tool::ALL.len());
+        assert!(find(&tree, TextBlockText, label).is_some());
+        snapshot.unavailable.push(Tool::ScreenRuler);
+        refresh(&mut tree, &snapshot);
+        assert_eq!(switch_count(&tree), Tool::ALL.len() - 1);
+        assert!(find(&tree, TextBlockText, label).is_none());
+        tree.shutdown();
+        BRIDGE.with(|bridge| *bridge.borrow_mut() = Bridge::default());
+    }
 }
 
 #[test]

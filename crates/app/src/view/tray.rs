@@ -30,7 +30,6 @@ pub enum Command {
     OpacityUp,
     OpacityDown,
     ToggleMeasure,
-    ResizeImages,
     PowerStoreUpdateAll,
     PowerStoreCheckNow,
     OpenPowerStore,
@@ -75,7 +74,6 @@ const SOUND: Option<Command> = Some(Command::ToggleSound);
 const OPACITY_UP: Option<Command> = Some(Command::OpacityUp);
 const OPACITY_DOWN: Option<Command> = Some(Command::OpacityDown);
 const MEASURE: Option<Command> = Some(Command::ToggleMeasure);
-const RESIZE: Option<Command> = Some(Command::ResizeImages);
 const POWER_STORE_UPDATE_ALL: Option<Command> = Some(Command::PowerStoreUpdateAll);
 const POWER_STORE_CHECK_NOW: Option<Command> = Some(Command::PowerStoreCheckNow);
 const POWER_STORE_OPEN: Option<Command> = Some(Command::OpenPowerStore);
@@ -391,7 +389,6 @@ fn module_enabled(tool: TrayTool, modules: Modules) -> bool {
         TrayTool::AlwaysOn => modules.always_on,
         TrayTool::AlwaysTop => modules.always_top,
         TrayTool::ScreenRuler => modules.screen_ruler,
-        TrayTool::ImageResizer => modules.image_resizer,
         TrayTool::PowerStore => modules.power_store,
         TrayTool::MediaRenamer => modules.media_renamer,
         // PowerMouse has no separate Home switch: its tray entry is the
@@ -400,7 +397,7 @@ fn module_enabled(tool: TrayTool, modules: Modules) -> bool {
     }
 }
 /// A tool with several commands gets a status-bearing submenu; a tool with one
-/// command (ScreenRuler, ImageResizer) is that command, directly at the root.
+/// command (ScreenRuler, PowerMouse) is that command, directly at the root.
 /// Entries a global shortcut also triggers carry its keys as a hover hint.
 fn tool_entry(tool: TrayTool, menus: &Menus<'_>, t: &Strings) -> Entry {
     let keys = &menus.shortcuts;
@@ -442,7 +439,6 @@ fn tool_entry(tool: TrayTool, menus: &Menus<'_>, t: &Strings) -> Entry {
             };
             item(MEASURE, status, Mark::Check(menus.ruler.active), true).with_hint(keys.ruler)
         }
-        TrayTool::ImageResizer => item(RESIZE, t.tray_resize, Mark::None, true),
         TrayTool::PowerStore => power_store_entry(&menus.power_store, t),
         TrayTool::MediaRenamer => media_renamer_entry(menus.media_renamer, t),
         TrayTool::PowerMouse => item(TOGGLE_MOUSE, t.mouse.title, Mark::Check(menus.mouse), true),
@@ -611,30 +607,19 @@ mod tests {
             &off[4],
             Entry::Submenu { label, .. } if label == t.rename.nav
         ));
-        assert!(matches!(
-            &off[5],
-            Entry::Item { command: RESIZE, label, mark: Mark::None, enabled: true, .. }
-                if label == t.tray_resize
-        ));
         // PowerMouse is its own on/off switch and stays listed while off.
         assert!(matches!(
-            &off[6],
+            &off[5],
             Entry::Item { command: TOGGLE_MOUSE, label, mark: Mark::Check(false), enabled: true, .. }
                 if label == "PowerMouse"
         ));
-        assert!(matches!(off[7], Entry::Separator));
+        assert!(matches!(off[6], Entry::Separator));
         assert!(matches!(
-            &off[8],
+            &off[7],
             Entry::Item { command: OPEN, label, icon: None, .. } if label == "PowerKit’i aç"
         ));
-        assert_eq!(
-            root_commands(&off),
-            [MEASURE, RESIZE, TOGGLE_MOUSE, OPEN, EXIT]
-        );
-        assert_eq!(
-            root_commands(&timed),
-            [MEASURE, RESIZE, TOGGLE_MOUSE, OPEN, EXIT]
-        );
+        assert_eq!(root_commands(&off), [MEASURE, TOGGLE_MOUSE, OPEN, EXIT]);
+        assert_eq!(root_commands(&timed), [MEASURE, TOGGLE_MOUSE, OPEN, EXIT]);
     }
     fn laid_out(layout: TrayLayout, modules: Modules, ruler: ScreenRulerMenu) -> Vec<Entry> {
         entries(Menus {
@@ -672,19 +657,19 @@ mod tests {
         use powerkit_core::tray_layout::TrayEdit;
         let idle = ScreenRulerMenu { active: false };
         let modules = Modules::default();
-        // A fresh layout leaves out the file tools.
+        // A fresh layout leaves out MediaRenamer.
         assert_eq!(
             root_commands(&laid_out(TrayLayout::default(), modules, idle)),
             [MEASURE, TOGGLE_MOUSE, OPEN, EXIT]
         );
         let default = laid_out(all_shown(), modules, idle);
         let glyphs = root_glyphs(&default);
-        // Seven tools with distinct icons, then Open and Exit without one.
-        assert!(glyphs[..7].iter().all(Option::is_some));
-        for (index, icon) in glyphs[..7].iter().enumerate() {
+        // All tools with distinct icons, then Open and Exit without one.
+        assert!(glyphs[..TrayTool::COUNT].iter().all(Option::is_some));
+        for (index, icon) in glyphs[..TrayTool::COUNT].iter().enumerate() {
             assert!(!glyphs[..index].contains(icon), "{icon:?}");
         }
-        assert_eq!(glyphs[7..], [None, None]);
+        assert_eq!(glyphs[TrayTool::COUNT..], [None, None]);
         // Submenu children never carry icons.
         assert!(default.iter().all(|entry| match entry {
             Entry::Submenu { entries, .. } => root_glyphs(entries).iter().all(Option::is_none),
@@ -692,8 +677,8 @@ mod tests {
         }));
 
         let mut layout = all_shown();
-        for _ in 0..5 {
-            layout.apply(TrayEdit::MoveUp(TrayTool::ImageResizer));
+        for _ in 1..TrayTool::COUNT {
+            layout.apply(TrayEdit::MoveUp(TrayTool::PowerMouse));
         }
         layout.apply(TrayEdit::Toggle(TrayTool::AlwaysTop));
         let active = ScreenRulerMenu { active: true };
@@ -709,11 +694,10 @@ mod tests {
         assert!(matches!(
             custom.as_slice(),
             [
-                Entry::Item { command: RESIZE, .. },
+                Entry::Item { command: TOGGLE_MOUSE, mark: Mark::Check(false), .. },
                 Entry::Submenu { label: always_on, .. },
                 Entry::Item { command: MEASURE, label: ruler, mark: Mark::Check(true), .. },
                 Entry::Submenu { label: renamer, .. },
-                Entry::Item { command: TOGGLE_MOUSE, mark: Mark::Check(false), .. },
                 Entry::Separator,
                 Entry::Item { command: OPEN, label: open, .. },
                 Entry::Item { command: EXIT, .. },

@@ -11,7 +11,6 @@ English and Arabic; this guide uses the English names.
 | [AlwaysOn](always-on.md) | Keeps Windows awake, and optionally the display |
 | [AlwaysTop](always-top.md) | Pins windows above the others |
 | [ScreenRuler](screen-ruler.md) | Measures pixels on the screen |
-| [ImageResizer](image-resizer.md) | Resizes one or many images |
 | [MediaRenamer](media-renamer.md) | Renames photos and videos by when they were taken |
 | [PowerStore](power-store.md) | Installs, updates and removes software through your package managers |
 | [PowerMouse](power-mouse.md) | Remaps mouse buttons and adds an Actions Ring |
@@ -63,13 +62,12 @@ Click the tray icon to open the menu. Each tool has one entry:
 | Always Top | **Keep window on top**, the opacity commands and **Play sound** |
 | Screen Ruler | Starts or stops measuring |
 | Media Renamer | The state of the current preview and **Open MediaRenamer** |
-| Image Resizer | **Resize images** |
 | Power Mouse | A check mark that turns PowerMouse on or off |
 | Shortcuts | The current shortcut of each tool |
 
-Media Renamer and Image Resizer are not listed at first, because they are
-mostly started from File Explorer. Choose which entries the menu shows, and in
-what order, under **Tray menu** on the Settings page. The menu ends with
+Media Renamer is hidden from the tray by default. You can start it from
+File Explorer. Under **Tray menu** on the Settings page, choose which entries
+to show and in what order. The menu ends with
 **Open PowerKit** and **Exit PowerKit**.
 
 ## Settings
@@ -118,7 +116,6 @@ running copy carries out the request.
 | `--always-on-parent` | Keep awake while the process that launched PowerKit runs |
 | `--always-on-until 18:30` | Keep awake until the next 18:30 in local time |
 | `--always-on-until 2030-12-31T18:30` | Keep awake until a specific future local date and time |
-| `--resize <files>` | Open the ImageResizer window with those images |
 | `--rename <files or folders>` | Open them as a preview in MediaRenamer |
 
 ## Where PowerKit keeps its data
@@ -134,6 +131,11 @@ uninstall; delete it by hand for a clean start.
 | `power-store-installed.txt` | The last package list, shown first on the next start |
 | `icons`, `icon-database.json` | Downloaded package logos |
 | `mouse-assets` | Downloaded pictures of supported mice |
+
+If you used the old image resizing tool, PowerKit drops its preferences the
+next time it saves settings. The remaining tray items keep their order and
+visibility. We tested this with sample settings. We have not checked the
+Explorer menu by hand after an upgrade.
 
 PowerKit does not save running sessions: after a restart AlwaysOn is off and no
 window is pinned.

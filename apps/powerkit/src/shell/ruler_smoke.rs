@@ -5,7 +5,6 @@ mod drag;
 mod shell_edges;
 use super::*;
 use powerkit_app::{
-    controller::image_resizer::Job,
     ui::{DeviceImage, Host, HostHandle, MouseImageKind},
     view::ruler::{Action, Notice, Row, size},
 };
@@ -17,7 +16,6 @@ struct TestHost;
 
 impl Host for TestHost {
     fn send(&self, _: Intent) {}
-    fn start_resize(&self, _: Job) {}
     fn mouse_image(&self, _: &'static str, _: MouseImageKind) -> Option<DeviceImage> {
         None
     }
@@ -187,7 +185,6 @@ fn handle(app: HWND, msg: u32, w: WPARAM) -> io::Result<()> {
             if hwnd.is_null()
                 || winui_host::ruler() != Some(hwnd)
                 || winui_host::settings() == Some(hwnd)
-                || winui_host::dialog().is_some()
             {
                 return Err(io::Error::other(
                     "The secondary HWND did not get the ruler role",

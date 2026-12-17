@@ -15,12 +15,11 @@ anlatılır.
 | [AlwaysOn](../user/tr/always-on.md) | Windows'u, istenirse ekranı da uyanık tutar |
 | [AlwaysTop](../user/tr/always-top.md) | Pencereleri diğerlerinin üstünde tutar |
 | [ScreenRuler](../user/tr/screen-ruler.md) | Ekrandaki pikselleri kenar algılamayla ölçer |
-| [ImageResizer](../user/tr/image-resizer.md) | Resimleri toplu olarak yeniden boyutlandırır |
 | [MediaRenamer](../user/tr/media-renamer.md) | Fotoğraf ve videoları çekim zamanına göre, önizleme ve geri alma ile yeniden adlandırır |
 | [PowerStore](../user/tr/power-store.md) | WinGet, Scoop, Chocolatey ve geliştirici paket yöneticilerinin paketlerini tek tabloda kurar, günceller ve kaldırır |
 | [PowerMouse](../user/tr/power-mouse.md) | Her farenin düğmelerini yeniden eşler ve bir Eylem halkası ekler; Bluetooth ile bağlı MX Master 4 için ek düğmeler, pil, DPI ve tekerlek ayarları |
 
-Yedi araç da uygulanmıştır; MediaRenamer'ın fiziksel kabul testleri ve
+Altı araç kullanıma hazır. MediaRenamer'ın fiziksel kabul testleri ve
 PowerStore'un etkileşimli yükleyici denetimleri sürüyor. Arayüz Türkçe,
 İngilizce ve Arapçadır; katkıcı belgelerinin ana dili İngilizcedir.
 

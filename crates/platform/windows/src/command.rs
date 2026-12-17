@@ -17,7 +17,6 @@ pub const SOUND: usize = 21;
 pub const OPACITY_UP: usize = 22;
 pub const OPACITY_DOWN: usize = 23;
 pub const MEASURE: usize = 24;
-pub const RESIZE: usize = 25;
 pub const BIND: usize = 26;
 pub const EXTEND: usize = 27;
 pub const UNPIN_ALL: usize = 28;
@@ -52,24 +51,6 @@ pub const RULER_LINE_FIXED: usize = 77;
 pub const RULER_LINE_AUTOMATIC: usize = 78;
 pub const RULER_LINE_OUTLINE: usize = 79;
 pub const RULER_COPY_FEEDBACK: usize = 80;
-pub const RESIZE_OPEN: usize = 120;
-pub const RESIZE_SHRINK: usize = 121;
-pub const RESIZE_REPLACE: usize = 122;
-pub const RESIZE_ORIENTATION: usize = 123;
-pub const RESIZE_METADATA: usize = 124;
-pub const RESIZE_KEEP_DATE: usize = 125;
-pub const RESIZE_JPEG_DOWN: usize = 127;
-pub const RESIZE_JPEG_UP: usize = 128;
-pub const RESIZE_ENC_JPEG: usize = 133;
-pub const RESIZE_ENC_PNG: usize = 134;
-pub const RESIZE_ENC_BMP: usize = 135;
-pub const RESIZE_ENC_GIF: usize = 136;
-pub const RESIZE_ENC_TIFF: usize = 137;
-pub const RESIZE_PNG_DEFAULT: usize = 139;
-pub const RESIZE_PNG_ON: usize = 140;
-pub const RESIZE_PNG_OFF: usize = 141;
-pub const RESIZE_TIFF_DOWN: usize = 143;
-pub const RESIZE_TIFF_UP: usize = 144;
 pub const STARTUP: usize = 150;
 pub const SHOW_TRAY: usize = 151;
 pub const THEME_SYSTEM: usize = 155;
@@ -98,7 +79,6 @@ pub const POWER_MOUSE_RING: usize = 203;
 pub const TOGGLE_MODULE_ALWAYS_ON: usize = 210;
 pub const TOGGLE_MODULE_ALWAYS_TOP: usize = 211;
 pub const TOGGLE_MODULE_SCREEN_RULER: usize = 212;
-pub const TOGGLE_MODULE_IMAGE_RESIZER: usize = 213;
 pub const TOGGLE_MODULE_POWER_STORE: usize = 214;
 pub const TOGGLE_MODULE_MEDIA_RENAMER: usize = 215;
 pub const RESET_GENERAL_SETTINGS: usize = 221;
@@ -139,7 +119,6 @@ impl MenuId for Command {
             Self::OpacityUp => OPACITY_UP,
             Self::OpacityDown => OPACITY_DOWN,
             Self::ToggleMeasure => MEASURE,
-            Self::ResizeOpen => RESIZE_OPEN,
             Self::CapturePinHotkey => HOTKEY_PIN_EDIT,
             Self::CaptureOpacityUpHotkey => HOTKEY_OP_UP_EDIT,
             Self::CaptureOpacityDownHotkey => HOTKEY_OP_DOWN_EDIT,
@@ -170,23 +149,6 @@ impl MenuId for Command {
             Self::RulerLineAutomatic => RULER_LINE_AUTOMATIC,
             Self::RulerLineOutline => RULER_LINE_OUTLINE,
             Self::ToggleRulerCopyFeedback => RULER_COPY_FEEDBACK,
-            Self::ToggleResizeShrink => RESIZE_SHRINK,
-            Self::ToggleResizeReplace => RESIZE_REPLACE,
-            Self::ToggleResizeOrientation => RESIZE_ORIENTATION,
-            Self::ToggleResizeMetadata => RESIZE_METADATA,
-            Self::ToggleResizeKeepDate => RESIZE_KEEP_DATE,
-            Self::ResizeJpegDown => RESIZE_JPEG_DOWN,
-            Self::ResizeJpegUp => RESIZE_JPEG_UP,
-            Self::ResizeEncoderJpeg => RESIZE_ENC_JPEG,
-            Self::ResizeEncoderPng => RESIZE_ENC_PNG,
-            Self::ResizeEncoderBmp => RESIZE_ENC_BMP,
-            Self::ResizeEncoderGif => RESIZE_ENC_GIF,
-            Self::ResizeEncoderTiff => RESIZE_ENC_TIFF,
-            Self::ResizePngDefault => RESIZE_PNG_DEFAULT,
-            Self::ResizePngOn => RESIZE_PNG_ON,
-            Self::ResizePngOff => RESIZE_PNG_OFF,
-            Self::ResizeTiffDown => RESIZE_TIFF_DOWN,
-            Self::ResizeTiffUp => RESIZE_TIFF_UP,
             Self::ToggleStartup => STARTUP,
             Self::ToggleShowTray => SHOW_TRAY,
             Self::ThemeSystem => THEME_SYSTEM,
@@ -210,7 +172,6 @@ impl MenuId for Command {
             Self::ToggleModuleAlwaysOn => TOGGLE_MODULE_ALWAYS_ON,
             Self::ToggleModuleAlwaysTop => TOGGLE_MODULE_ALWAYS_TOP,
             Self::ToggleModuleScreenRuler => TOGGLE_MODULE_SCREEN_RULER,
-            Self::ToggleModuleImageResizer => TOGGLE_MODULE_IMAGE_RESIZER,
             Self::ToggleModulePowerStore => TOGGLE_MODULE_POWER_STORE,
             Self::ToggleModuleMediaRenamer => TOGGLE_MODULE_MEDIA_RENAMER,
             Self::ResetGeneralSettings => RESET_GENERAL_SETTINGS,
@@ -245,7 +206,6 @@ impl MenuId for Command {
             OPACITY_UP => Self::OpacityUp,
             OPACITY_DOWN => Self::OpacityDown,
             MEASURE => Self::ToggleMeasure,
-            RESIZE | RESIZE_OPEN => Self::ResizeOpen,
             HOTKEY_PIN_EDIT => Self::CapturePinHotkey,
             HOTKEY_OP_UP_EDIT => Self::CaptureOpacityUpHotkey,
             HOTKEY_OP_DOWN_EDIT => Self::CaptureOpacityDownHotkey,
@@ -276,23 +236,6 @@ impl MenuId for Command {
             RULER_LINE_AUTOMATIC => Self::RulerLineAutomatic,
             RULER_LINE_OUTLINE => Self::RulerLineOutline,
             RULER_COPY_FEEDBACK => Self::ToggleRulerCopyFeedback,
-            RESIZE_SHRINK => Self::ToggleResizeShrink,
-            RESIZE_REPLACE => Self::ToggleResizeReplace,
-            RESIZE_ORIENTATION => Self::ToggleResizeOrientation,
-            RESIZE_METADATA => Self::ToggleResizeMetadata,
-            RESIZE_KEEP_DATE => Self::ToggleResizeKeepDate,
-            RESIZE_JPEG_DOWN => Self::ResizeJpegDown,
-            RESIZE_JPEG_UP => Self::ResizeJpegUp,
-            RESIZE_ENC_JPEG => Self::ResizeEncoderJpeg,
-            RESIZE_ENC_PNG => Self::ResizeEncoderPng,
-            RESIZE_ENC_BMP => Self::ResizeEncoderBmp,
-            RESIZE_ENC_GIF => Self::ResizeEncoderGif,
-            RESIZE_ENC_TIFF => Self::ResizeEncoderTiff,
-            RESIZE_PNG_DEFAULT => Self::ResizePngDefault,
-            RESIZE_PNG_ON => Self::ResizePngOn,
-            RESIZE_PNG_OFF => Self::ResizePngOff,
-            RESIZE_TIFF_DOWN => Self::ResizeTiffDown,
-            RESIZE_TIFF_UP => Self::ResizeTiffUp,
             STARTUP => Self::ToggleStartup,
             SHOW_TRAY => Self::ToggleShowTray,
             THEME_SYSTEM => Self::ThemeSystem,
@@ -316,7 +259,6 @@ impl MenuId for Command {
             TOGGLE_MODULE_ALWAYS_ON => Self::ToggleModuleAlwaysOn,
             TOGGLE_MODULE_ALWAYS_TOP => Self::ToggleModuleAlwaysTop,
             TOGGLE_MODULE_SCREEN_RULER => Self::ToggleModuleScreenRuler,
-            TOGGLE_MODULE_IMAGE_RESIZER => Self::ToggleModuleImageResizer,
             TOGGLE_MODULE_POWER_STORE => Self::ToggleModulePowerStore,
             TOGGLE_MODULE_MEDIA_RENAMER => Self::ToggleModuleMediaRenamer,
             RESET_GENERAL_SETTINGS => Self::ResetGeneralSettings,
@@ -346,7 +288,6 @@ mod tests {
         let samples = [
             Command::AlwaysOnOff,
             Command::AlwaysOnForever,
-            Command::ResizeOpen,
             Command::TogglePin,
             Command::UnpinAll,
             Command::ToggleFrameEnabled,
@@ -379,14 +320,13 @@ mod tests {
         for command in samples {
             assert_eq!(Command::from_id(command.id()), Some(command));
         }
-        assert_eq!(Command::from_id(RESIZE), Some(Command::ResizeOpen));
         assert_eq!(Command::from_id(9), None);
     }
 
     #[test]
-    fn tray_resize_and_shell_resize_share_one_intent() {
-        assert_eq!(Command::ResizeOpen.id(), RESIZE_OPEN);
-        assert_ne!(RESIZE, RESIZE_OPEN);
-        assert_eq!(Command::from_id(RESIZE), Command::from_id(RESIZE_OPEN));
+    fn retired_command_ids_do_not_dispatch_other_actions() {
+        for id in [25, 120, 125, 127, 144, 213] {
+            assert_eq!(Command::from_id(id), None);
+        }
     }
 }

@@ -10,7 +10,6 @@ use crate::controller::hotkeys::Slot;
 use crate::controller::settings::{Edit, Tool};
 use crate::controller::{media_renamer, power_store};
 use crate::view::Page;
-use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::power_mouse::{self, hidpp::WheelMode};
 use powerkit_core::primitives::{Rgb, UtcTicks};
 use powerkit_core::tray_layout::TrayEdit;
@@ -35,16 +34,12 @@ pub enum Intent {
     AlwaysOnExtend(u32),
     /// Keep awake until the picked date and time.
     Expiry(ExpiryPick),
-    /// The Image Resizer filename pattern as typed; it is validated on arrival.
-    ResizeFilename(String),
     PowerStore(power_store::Action),
     MediaRenamer(media_renamer::Action),
     PowerMouse(MouseAction),
     Tray(TrayEdit),
     /// Bring the settings window forward on this page.
     ShowPage(Page),
-    /// Keep the choices of the resize dialog for the next resize.
-    RememberResize(ResizeSettings),
 }
 impl Intent {
     /// The tool whose Home switch must be on for the intent to run; `None`
@@ -62,7 +57,6 @@ impl Intent {
             | Self::AlwaysOnWarnMinutes(_)
             | Self::AlwaysOnExtendMinutes(_)
             | Self::AlwaysOnExtend(_) => Some(Tool::AlwaysOn),
-            Self::ResizeFilename(_) | Self::RememberResize(_) => Some(Tool::ImageResizer),
             Self::PowerStore(_) => Some(Tool::PowerStore),
             Self::MediaRenamer(_) => Some(Tool::MediaRenamer),
             Self::PowerMouse(_) => Some(Tool::PowerMouse),
@@ -159,10 +153,6 @@ mod tests {
             })
             .tool(),
             Some(Tool::AlwaysOn)
-        );
-        assert_eq!(
-            Intent::ResizeFilename(String::new()).tool(),
-            Some(Tool::ImageResizer)
         );
         assert_eq!(
             Intent::PowerMouse(MouseAction::ResetDefaults).tool(),

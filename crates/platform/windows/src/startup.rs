@@ -137,7 +137,7 @@ mod tests {
         assert!(!start_in_tray(&args(&["powerkit.exe"])));
         assert!(!start_in_tray(&args(&[
             "powerkit.exe",
-            "--resize",
+            "--rename",
             "photo--background.jpg"
         ])));
     }

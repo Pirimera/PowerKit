@@ -54,10 +54,6 @@ not known; check by hand if no pull request arrives.
   border visibility and corner shape. Excluded apps, Game Mode blocking and
   click-through remain on the backlog. The title-bar system menu item and
   UIAccess for elevated windows stay separate product decisions.
-- **ImageResizer:** multi-frame GIF and TIFF, a preset editor and AI upscaling
-  are not implemented. Unpackaged builds register the classic Explorer verb
-  and a per-user sparse package at runtime, which may remain after the build
-  is deleted; the MSIX declares its commands in the manifest instead.
 - **MediaRenamer** (see [design](media-renamer.md)): physical acceptance with
   HEIC and Live Photo pairs, camera RAW, missing codecs, OneDrive online-only
   files and Explorer multi-select. Later: caret-position token insertion,

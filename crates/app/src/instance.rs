@@ -6,77 +6,67 @@
 //! way the command line means the same thing, and [`Request::parse`] is the
 //! one place that reads it. How a request reaches the running instance is the
 //! platform's business.
-use powerkit_core::{always_on, image_resizer, media_renamer};
-use std::path::{Path, PathBuf};
-
-/// An explicit AlwaysOn option was present but did not name a valid request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidArguments;
+use crate::fault::Fault;
+use powerkit_core::{always_on, media_renamer};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Nothing specific: bring the settings window forward.
     Open,
     AlwaysOn(always_on::Request),
-    /// Open the Image Resizer dialog for these files; none asks for a picker.
-    Resize(Vec<PathBuf>),
     /// Replace the MediaRenamer workspace with these files and folders.
     Rename(Vec<PathBuf>),
 }
 impl Request {
     /// Reads a command line, with or without the leading executable path.
     ///
-    /// `--resize FILE..` and `--rename PATH..` name their paths inline;
-    /// `--resize-list FILE` and `--rename-list FILE` name a list the file
-    /// manager integration wrote for a long selection. `read_list` reads such
-    /// a list, up to the given number of paths, and disposes of it. A resize
-    /// request wins over a rename request, and either over `--always-on`.
+    /// `--rename PATH..` names paths inline. `--rename-list FILE` reads a
+    /// list, with `-` for the list inherited from Explorer. A rename request
+    /// takes precedence over `--always-on`.
     pub fn parse(
         args: &[String],
-        mut read_list: impl FnMut(&Path, usize) -> Vec<PathBuf>,
-    ) -> Result<Self, InvalidArguments> {
-        if let Some(list) = value_of(args, "--resize-list") {
-            return Ok(Self::Resize(read_list(
-                Path::new(list),
-                image_resizer::MAX_BATCH,
-            )));
+        mut read_list: impl FnMut(&Path, usize) -> io::Result<Vec<PathBuf>>,
+    ) -> Result<Self, Fault> {
+        // A stale file command must never launch a different tool.
+        if args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--resize" | "--resize-list"))
+        {
+            return Err(Fault::UnsupportedCommand);
         }
-        // Resize paths end at the next option of any kind.
-        if let Some(files) = inline_paths(args, "--resize", "-") {
-            return Ok(Self::Resize(files));
-        }
-        if args.iter().any(|arg| arg == "--rename-list") {
-            if let Some(list) = value_of(args, "--rename-list") {
-                return Ok(Self::Rename(read_list(
-                    Path::new(list),
-                    media_renamer::MAX_BATCH,
-                )));
+        if let Some(index) = args.iter().position(|arg| arg == "--rename-list") {
+            let path = args
+                .get(index + 1)
+                .filter(|value| !value.is_empty())
+                .ok_or(Fault::InvalidFileList)?;
+            let paths = read_list(Path::new(path), media_renamer::MAX_BATCH)
+                .map_err(|_| Fault::InvalidFileList)?;
+            if paths.is_empty() {
+                return Err(Fault::InvalidFileList);
             }
-        } else if let Some(paths) = inline_paths(args, "--rename", "--") {
+            return Ok(Self::Rename(paths));
+        }
+        if let Some(index) = args.iter().position(|arg| arg == "--rename") {
+            let paths = args[index + 1..]
+                .iter()
+                .take_while(|arg| !arg.starts_with("--"))
+                .filter(|arg| !arg.is_empty())
+                .map(PathBuf::from)
+                .collect();
             return Ok(Self::Rename(paths));
         }
         match always_on::Request::parse(args) {
             Some(request) => Ok(Self::AlwaysOn(request)),
-            None if args.iter().any(|arg| arg.starts_with("--always-on")) => Err(InvalidArguments),
+            None if args.iter().any(|arg| arg.starts_with("--always-on")) => {
+                Err(Fault::AlwaysOnInvalid)
+            }
             None => Ok(Self::Open),
         }
     }
-}
-fn value_of<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
-    let index = args.iter().position(|arg| arg == option)?;
-    args.get(index + 1).map(String::as_str)
-}
-/// The arguments after `option` up to the first one that starts with `stop`.
-fn inline_paths(args: &[String], option: &str, stop: &str) -> Option<Vec<PathBuf>> {
-    let index = args.iter().position(|arg| arg == option)?;
-    Some(
-        args.iter()
-            .skip(index + 1)
-            .take_while(|arg| !arg.starts_with(stop))
-            .filter(|arg| !arg.is_empty())
-            .map(PathBuf::from)
-            .collect(),
-    )
 }
 
 #[cfg(test)]
@@ -113,23 +103,24 @@ mod tests {
         ] {
             assert_eq!(
                 Request::parse(&args(items), |_, _| unreachable!()),
-                Err(InvalidArguments)
+                Err(Fault::AlwaysOnInvalid)
             );
         }
     }
 
     #[test]
-    fn resize_arguments_keep_files_and_stop_at_the_next_option() {
-        assert_eq!(
-            parse(&["--resize", "a.jpg", "b.png"]),
-            Request::Resize(paths(&["a.jpg", "b.png"]))
-        );
-        assert_eq!(
-            parse(&["--resize", "a.jpg", "--smoke-test"]),
-            Request::Resize(paths(&["a.jpg"]))
-        );
-        // No file asks for the picker.
-        assert_eq!(parse(&["--resize"]), Request::Resize(Vec::new()));
+    fn retired_file_commands_never_read_lists_or_start_another_tool() {
+        for flag in ["--resize", "--resize-list"] {
+            assert_eq!(
+                Request::parse(&args(&[flag]), |_, _| unreachable!()),
+                Err(Fault::UnsupportedCommand)
+            );
+            let stale = args(&[flag, "a.jpg", "--rename-list", "b.txt", "--always-on", "90"]);
+            assert_eq!(
+                Request::parse(&stale, |_, _| unreachable!()),
+                Err(Fault::UnsupportedCommand)
+            );
+        }
     }
 
     #[test]
@@ -147,27 +138,32 @@ mod tests {
     }
 
     #[test]
-    fn lists_are_read_with_the_limit_of_their_tool() {
-        let mut seen = Vec::new();
-        let request = Request::parse(&args(&["--resize-list", "r.txt"]), |path, limit| {
-            seen.push((path.to_path_buf(), limit));
-            paths(&["a.jpg"])
-        });
-        assert_eq!(request, Ok(Request::Resize(paths(&["a.jpg"]))));
-        let request = Request::parse(&args(&["--rename-list", "n.txt"]), |path, limit| {
-            seen.push((path.to_path_buf(), limit));
-            Vec::new()
-        });
-        assert_eq!(request, Ok(Request::Rename(Vec::new())));
+    fn file_lists_use_the_media_renamer_limit() {
+        for source in ["n.txt", "-"] {
+            let request = Request::parse(&args(&["--rename-list", source]), |path, limit| {
+                assert_eq!(path, Path::new(source));
+                assert_eq!(limit, media_renamer::MAX_BATCH);
+                Ok(paths(&["b.png"]))
+            });
+            assert_eq!(request, Ok(Request::Rename(paths(&["b.png"]))));
+        }
+    }
+
+    #[test]
+    fn missing_unreadable_or_empty_lists_cannot_become_another_request() {
         assert_eq!(
-            seen,
-            [
-                (PathBuf::from("r.txt"), image_resizer::MAX_BATCH),
-                (PathBuf::from("n.txt"), media_renamer::MAX_BATCH),
-            ]
+            Request::parse(&args(&["--rename-list"]), |_, _| unreachable!()),
+            Err(Fault::InvalidFileList)
         );
-        // A list option without its file names no request.
-        assert_eq!(parse(&["--rename-list"]), Request::Open);
+        let list = args(&["--rename-list", "selection.txt"]);
+        assert_eq!(
+            Request::parse(&list, |_, _| Err(io::ErrorKind::NotFound.into())),
+            Err(Fault::InvalidFileList)
+        );
+        assert_eq!(
+            Request::parse(&list, |_, _| Ok(Vec::new())),
+            Err(Fault::InvalidFileList)
+        );
     }
 
     #[test]
@@ -202,8 +198,8 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse(&["--always-on", "90", "--resize", "a.jpg"]),
-            Request::Resize(paths(&["a.jpg"]))
+            parse(&["--always-on", "90", "--rename", "a.jpg"]),
+            Request::Rename(paths(&["a.jpg"]))
         );
     }
 }

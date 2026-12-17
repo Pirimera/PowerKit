@@ -44,13 +44,14 @@ machine (`Get-AppxPackage Microsoft.WindowsAppRuntime.2*`).
 Unpackaged builds have no in-app updater; rebuild to pick up changes. They
 register the Run key and the Explorer verbs (classic verb plus a per-user sparse
 package) at runtime. Packaged builds skip that registration: the MSIX manifest
-declares the `PowerKitStartup` startup task and the Explorer commands.
+declares the `PowerKitStartup` startup task and the MediaRenamer commands
+for files and folders in Explorer.
 
 ### Local MSIX
 
 [`packaging/msix/AppxManifest.xml`](../packaging/msix/AppxManifest.xml) is the
 package template; `scripts/Package.ps1` fills version, architecture, publisher
-and shell CLSIDs, generates `resources.pri` with MakePri and packs with MakeAppx
+and the MediaRenamer CLSID, generates `resources.pri` with MakePri and packs with MakeAppx
 from the newest installed Windows SDK. It stages existing release binaries, so
 build `--release` first. Output goes to `dist/<version>/<arch>/`.
 

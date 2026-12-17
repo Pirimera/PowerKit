@@ -76,7 +76,7 @@ mod tests {
         assert!(!is_restart(&args(&["powerkit.exe"])));
         assert!(!is_restart(&args(&[
             "powerkit.exe",
-            "--resize",
+            "--rename",
             "--restarted.jpg"
         ])));
     }

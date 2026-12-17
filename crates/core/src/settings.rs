@@ -63,7 +63,6 @@ pub struct Modules {
     pub always_on: bool,
     pub always_top: bool,
     pub screen_ruler: bool,
-    pub image_resizer: bool,
     pub power_store: bool,
     pub media_renamer: bool,
 }
@@ -73,7 +72,6 @@ impl Default for Modules {
             always_on: true,
             always_top: true,
             screen_ruler: true,
-            image_resizer: true,
             power_store: true,
             media_renamer: true,
         }
@@ -82,11 +80,10 @@ impl Default for Modules {
 impl Modules {
     pub fn append_settings(self, out: &mut String) {
         out.push_str(&format!(
-            "module_always_on={}\nmodule_always_top={}\nmodule_screen_ruler={}\nmodule_image_resizer={}\nmodule_power_store={}\nmodule_media_renamer={}\n",
+            "module_always_on={}\nmodule_always_top={}\nmodule_screen_ruler={}\nmodule_power_store={}\nmodule_media_renamer={}\n",
             self.always_on,
             self.always_top,
             self.screen_ruler,
-            self.image_resizer,
             self.power_store,
             self.media_renamer
         ));
@@ -140,7 +137,6 @@ pub struct Preferences {
     pub ruler_color: Rgb,
     pub ruler_line_style: crate::screen_ruler::LineStyle,
     pub ruler_copy_feedback: bool,
-    pub resize: crate::image_resizer::ResizeSettings,
     pub power_store: crate::power_store::PowerStorePreferences,
     pub rename: crate::media_renamer::Preferences,
     pub mouse: crate::power_mouse::Preferences,
@@ -193,7 +189,6 @@ impl Default for Preferences {
             ruler_color: crate::screen_ruler::DEFAULT_LINE_COLOR,
             ruler_line_style: crate::screen_ruler::LineStyle::Fixed,
             ruler_copy_feedback: true,
-            resize: crate::image_resizer::ResizeSettings::default(),
             power_store: crate::power_store::PowerStorePreferences::default(),
             rename: crate::media_renamer::Preferences::default(),
             mouse: crate::power_mouse::Preferences::default(),
@@ -322,19 +317,6 @@ fn is_known_key(key: &str) -> bool {
         "ruler_color",
         "ruler_line_style",
         "ruler_copy_feedback",
-        "resize_shrink",
-        "resize_replace",
-        "resize_ignore_orientation",
-        "resize_remove_metadata",
-        "resize_jpeg",
-        "resize_png",
-        "resize_tiff",
-        "resize_keep_date",
-        "resize_encoder",
-        "resize_filename",
-        "resize_selected",
-        "resize_custom",
-        "resize_size",
         "power_store_check_minutes",
         "power_store_ignore",
         "power_store_skip",
@@ -353,7 +335,6 @@ fn is_known_key(key: &str) -> bool {
         "module_always_on",
         "module_always_top",
         "module_screen_ruler",
-        "module_image_resizer",
         "module_power_store",
         "module_media_renamer",
         "tray_tools",
@@ -404,19 +385,6 @@ fn parse(text: &str) -> io::Result<Loaded> {
     let mut ruler_color = None;
     let mut ruler_line_style = None;
     let mut ruler_copy_feedback = None;
-    let mut resize_shrink = None;
-    let mut resize_replace = None;
-    let mut resize_ignore_orientation = None;
-    let mut resize_remove_metadata = None;
-    let mut resize_jpeg = None;
-    let mut resize_png = None;
-    let mut resize_tiff = None;
-    let mut resize_keep_date = None;
-    let mut resize_encoder = None;
-    let mut resize_filename = None;
-    let mut resize_selected = None;
-    let mut resize_custom = None;
-    let mut resize_sizes = Vec::new();
     let mut power_store_check = None;
     let mut power_store_notify = None;
     let mut power_store_compact_rows = None;
@@ -433,7 +401,6 @@ fn parse(text: &str) -> io::Result<Loaded> {
     let mut module_always_on = None;
     let mut module_always_top = None;
     let mut module_screen_ruler = None;
-    let mut module_image_resizer = None;
     let mut module_power_store = None;
     let mut module_media_renamer = None;
     let mut tray = None;
@@ -528,68 +495,6 @@ fn parse(text: &str) -> io::Result<Loaded> {
                 "ruler_copy_feedback" if ruler_copy_feedback.is_none() => {
                     ruler_copy_feedback = Some(parse_flag(value)?)
                 }
-                "resize_shrink" if resize_shrink.is_none() => {
-                    resize_shrink = Some(parse_flag(value)?)
-                }
-                "resize_replace" if resize_replace.is_none() => {
-                    resize_replace = Some(parse_flag(value)?)
-                }
-                "resize_ignore_orientation" if resize_ignore_orientation.is_none() => {
-                    resize_ignore_orientation = Some(parse_flag(value)?)
-                }
-                "resize_remove_metadata" if resize_remove_metadata.is_none() => {
-                    resize_remove_metadata = Some(parse_flag(value)?)
-                }
-                "resize_jpeg" if resize_jpeg.is_none() => {
-                    let quality = value.parse::<i32>().map_err(|_| invalid())?;
-                    if !(1..=100).contains(&quality) {
-                        return Err(invalid());
-                    }
-                    resize_jpeg = Some(quality);
-                }
-                "resize_png" if resize_png.is_none() => {
-                    let index = value.parse::<i32>().map_err(|_| invalid())?;
-                    resize_png = Some(
-                        crate::image_resizer::PngInterlace::from_index(index)
-                            .ok_or_else(invalid)?,
-                    );
-                }
-                "resize_tiff" if resize_tiff.is_none() => {
-                    let index = value.parse::<i32>().map_err(|_| invalid())?;
-                    resize_tiff = Some(
-                        crate::image_resizer::TiffCompression::from_index(index)
-                            .ok_or_else(invalid)?,
-                    );
-                }
-                "resize_keep_date" if resize_keep_date.is_none() => {
-                    resize_keep_date = Some(parse_flag(value)?)
-                }
-                "resize_encoder" if resize_encoder.is_none() => {
-                    resize_encoder = Some(
-                        crate::image_resizer::FallbackEncoder::parse(value).ok_or_else(invalid)?,
-                    );
-                }
-                "resize_filename" if resize_filename.is_none() => {
-                    resize_filename = Some(
-                        crate::image_resizer::ResizeSettings::parse_filename(value)
-                            .ok_or_else(invalid)?,
-                    );
-                }
-                "resize_selected" if resize_selected.is_none() => {
-                    resize_selected = Some(value.parse::<usize>().map_err(|_| invalid())?);
-                }
-                "resize_custom" if resize_custom.is_none() => {
-                    resize_custom =
-                        Some(crate::image_resizer::Size::parse_setting(value).ok_or_else(invalid)?);
-                }
-                "resize_size" => {
-                    if resize_sizes.len() >= 16 {
-                        return Err(invalid());
-                    }
-                    resize_sizes.push(
-                        crate::image_resizer::Size::parse_setting(value).ok_or_else(invalid)?,
-                    );
-                }
                 "power_store_check_minutes" if power_store_check.is_none() => {
                     let minutes = value.parse::<u32>().map_err(|_| invalid())?;
                     if crate::power_store::clamp_check_minutes(minutes) != minutes {
@@ -667,9 +572,6 @@ fn parse(text: &str) -> io::Result<Loaded> {
                 "module_screen_ruler" if module_screen_ruler.is_none() => {
                     module_screen_ruler = Some(parse_flag(value)?)
                 }
-                "module_image_resizer" if module_image_resizer.is_none() => {
-                    module_image_resizer = Some(parse_flag(value)?)
-                }
                 "module_power_store" if module_power_store.is_none() => {
                     module_power_store = Some(parse_flag(value)?)
                 }
@@ -703,6 +605,21 @@ fn parse(text: &str) -> io::Result<Loaded> {
                     }
                     mouse.bindings.insert(trigger, binding);
                 }
+                // Retire the old module's keys on the next save, including repeated profiles.
+                "module_image_resizer"
+                | "resize_shrink"
+                | "resize_replace"
+                | "resize_ignore_orientation"
+                | "resize_remove_metadata"
+                | "resize_jpeg"
+                | "resize_png"
+                | "resize_tiff"
+                | "resize_keep_date"
+                | "resize_encoder"
+                | "resize_filename"
+                | "resize_selected"
+                | "resize_custom"
+                | "resize_size" => {}
                 key if is_known_key(key) => return Err(invalid()),
                 _ => return Ok(false),
             }
@@ -813,49 +730,6 @@ fn parse(text: &str) -> io::Result<Loaded> {
     if let Some(enabled) = ruler_copy_feedback {
         prefs.ruler_copy_feedback = enabled;
     }
-    if let Some(shrink) = resize_shrink {
-        prefs.resize.shrink_only = shrink;
-    }
-    if let Some(replace) = resize_replace {
-        prefs.resize.replace = replace;
-    }
-    if let Some(ignore) = resize_ignore_orientation {
-        prefs.resize.ignore_orientation = ignore;
-    }
-    if let Some(remove) = resize_remove_metadata {
-        prefs.resize.remove_metadata = remove;
-    }
-    if let Some(quality) = resize_jpeg {
-        prefs.resize.jpeg_quality = quality;
-    }
-    if let Some(png) = resize_png {
-        prefs.resize.png = png;
-    }
-    if let Some(tiff) = resize_tiff {
-        prefs.resize.tiff = tiff;
-    }
-    if let Some(keep) = resize_keep_date {
-        prefs.resize.keep_date = keep;
-    }
-    if let Some(encoder) = resize_encoder {
-        prefs.resize.fallback = encoder;
-    }
-    if let Some(filename) = resize_filename {
-        prefs.resize.filename = filename;
-    }
-    if !resize_sizes.is_empty() {
-        prefs.resize.sizes = resize_sizes;
-    }
-    if let Some(custom) = resize_custom {
-        prefs.resize.custom = custom;
-    }
-    if let Some(selected) = resize_selected {
-        if selected > prefs.resize.sizes.len() {
-            dropped += 1;
-        } else {
-            prefs.resize.selected = selected;
-        }
-    }
     if let Some(minutes) = power_store_check {
         power_store.check_minutes = minutes;
     }
@@ -893,9 +767,6 @@ fn parse(text: &str) -> io::Result<Loaded> {
     }
     if let Some(enabled) = module_screen_ruler {
         prefs.modules.screen_ruler = enabled;
-    }
-    if let Some(enabled) = module_image_resizer {
-        prefs.modules.image_resizer = enabled;
     }
     if let Some(enabled) = module_power_store {
         prefs.modules.power_store = enabled;
@@ -939,8 +810,6 @@ pub fn decode(text: &str) -> io::Result<Loaded> {
 /// layer owns writing it atomically.
 pub fn encode(prefs: &Preferences) -> String {
     use std::fmt::Write;
-    let mut resize = String::new();
-    prefs.resize.append_settings(&mut resize);
     let mut power_store = String::new();
     prefs.power_store.append_settings(&mut power_store);
     let mut rename = String::new();
@@ -963,7 +832,7 @@ pub fn encode(prefs: &Preferences) -> String {
     // Writing to a String cannot fail.
     let _ = write!(
         text,
-        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_enabled={}\nframe_rounded={}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\nruler_line_style={}\nruler_copy_feedback={}\n{resize}{power_store}{rename}{mouse}{modules}",
+        "version=1\ndisplay={}\nalways_on_interval={}\n{durations}always_on_hotkey={},{}\nalways_on_warn={}\nalways_on_ac_only={}\nalways_on_battery_floor={}\nsound={}\nstartup={}\ntheme={}\nlanguage={}\nshow_tray={}\nshell_opacity={}\npin={},{}\nopacity_up={},{}\nopacity_down={},{}\nframe_enabled={}\nframe_rounded={}\nframe_color={}\nframe_opacity={}\nframe_thickness={}\nruler_hotkey={},{}\nruler_mode={}\nruler_tolerance={}\nruler_per_channel={}\nruler_feet={}\nruler_continuous={}\nruler_unit={}\nruler_color={}\nruler_line_style={}\nruler_copy_feedback={}\n{power_store}{rename}{mouse}{modules}",
         prefs.display,
         prefs.interval_minutes,
         prefs.always_on_hotkey.mods_mask(),
@@ -1101,18 +970,14 @@ mod tests {
     #[test]
     fn a_bad_line_is_skipped_without_resetting_the_others() {
         let loaded = parse(
-            "version=1\ndisplay=true\ntheme=purple\nsound=false\nno-equals-sign\nlanguage=en\nlanguage=tr\nresize_selected=99\n",
+            "version=1\ndisplay=true\ntheme=purple\nsound=false\nno-equals-sign\nlanguage=en\nlanguage=tr\n",
         )
         .unwrap();
-        assert_eq!(loaded.dropped, 4);
+        assert_eq!(loaded.dropped, 3);
         assert!(loaded.prefs.display);
         assert!(!loaded.prefs.sound);
         assert_eq!(loaded.prefs.theme, AppTheme::System);
         assert_eq!(loaded.prefs.language, AppLanguage::English);
-        assert_eq!(
-            loaded.prefs.resize.selected,
-            Preferences::default().resize.selected
-        );
         // A file without the display line is still usable.
         assert_eq!(
             strict("version=1\nsound=false").unwrap(),
@@ -1121,6 +986,34 @@ mod tests {
                 ..Preferences::default()
             }
         );
+    }
+    #[test]
+    fn retired_image_settings_disappear_without_changing_other_preferences() {
+        use crate::tray_layout::TrayTool;
+        for shown in [0, 1] {
+            let loaded = parse(&format!(
+                "version=1\nsound=false\nmodule_image_resizer=true\nmodule_always_top=false\n\
+                 resize_replace=true\nresize_filename=%1-%5\nresize_size=a\nresize_size=b\n\
+                 tray_tools=always_top:0,image_resizer:{shown},media_renamer:1,power_store:0,shortcuts:0\n\
+                 future_tool=on\n"
+            )).unwrap();
+            assert_eq!(loaded.dropped, 0);
+            let prefs = &loaded.prefs;
+            assert!(!prefs.sound);
+            assert!(!prefs.modules.always_top);
+            assert_eq!(prefs.unknown, ["future_tool=on"]);
+            assert_eq!(prefs.tray.items()[0].tool, TrayTool::AlwaysTop);
+            assert_eq!(prefs.tray.items()[1].tool, TrayTool::MediaRenamer);
+            assert_eq!(prefs.tray.items()[2].tool, TrayTool::PowerStore);
+            assert!(!prefs.tray.shown(TrayTool::AlwaysTop));
+            assert!(prefs.tray.shown(TrayTool::MediaRenamer));
+            assert!(!prefs.tray.shown(TrayTool::PowerStore));
+            assert!(!prefs.tray.shortcuts());
+            let saved = encode(prefs);
+            assert!(!saved.contains("image_resizer"));
+            assert!(!saved.contains("resize_"));
+            assert_eq!(decode(&saved).unwrap(), loaded);
+        }
     }
     #[test]
     fn unknown_keys_from_a_newer_build_survive_a_save() {
@@ -1223,10 +1116,6 @@ mod tests {
         assert!(ruler.ruler_per_channel);
         assert_eq!(ruler.ruler_color, crate::screen_ruler::DEFAULT_LINE_COLOR);
         assert_eq!(ruler.ruler_hotkey, Hotkey::ruler_default());
-        let mut body = String::from("version=1\ndisplay=true\n");
-        Preferences::default().resize.append_settings(&mut body);
-        let loaded = strict(&body).unwrap();
-        assert_eq!(loaded.resize, Preferences::default().resize);
         let power_store = strict(
             "version=1\ndisplay=true\npower_store_check_minutes=60\npower_store_ignore=winget|winget|Ignored.App\npower_store_skip=winget|winget|Skipped.App|2.0.0\n",
         )
@@ -1313,17 +1202,6 @@ mod tests {
         ] {
             assert!(strict(&format!("version=1\ndisplay=true\n{bad}")).is_err());
         }
-        assert!(strict("version=1\ndisplay=true\nresize_jpeg=0").is_err());
-        assert!(strict("version=1\ndisplay=true\nresize_filename=").is_err());
-        assert!(strict("version=1\ndisplay=true\nresize_size=bad").is_err());
-        let custom = strict(
-            "version=1\ndisplay=true\nresize_shrink=true\nresize_filename=%1-%5\nresize_jpeg=80\nresize_selected=4\n",
-        )
-        .unwrap();
-        assert!(custom.resize.shrink_only);
-        assert_eq!(custom.resize.filename, "%1-%5");
-        assert_eq!(custom.resize.jpeg_quality, 80);
-        assert_eq!(custom.resize.selected, 4);
         let rename = strict(
             "version=1\ndisplay=true\nrename_template={yyyy}={MM}\nrename_recurse=true\nrename_lowercase_ext=true\n",
         )

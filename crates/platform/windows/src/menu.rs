@@ -2,7 +2,7 @@
 //! module builds them as a Win32 menu, maps each command to the `WM_COMMAND`
 //! id the app window dispatches and each icon to its Segoe Fluent glyph.
 use super::{
-    command::{Command, MenuId, RESIZE},
+    command::{Command, MenuId},
     menu_hint::{self, Hints},
     menu_icon::MenuIcons,
     theme, wide,
@@ -46,7 +46,6 @@ fn id(command: Option<TrayCommand>) -> usize {
         TrayCommand::OpacityDown => Command::OpacityDown.id(),
         TrayCommand::ToggleMeasure => Command::ToggleMeasure.id(),
         // The tray's own id: it opens the dialog like the settings page does.
-        TrayCommand::ResizeImages => RESIZE,
         TrayCommand::PowerStoreUpdateAll => Command::PowerStoreUpdateAll.id(),
         TrayCommand::PowerStoreCheckNow => Command::PowerStoreCheckNow.id(),
         TrayCommand::OpenPowerStore => Command::PowerStoreOpen.id(),
@@ -255,7 +254,6 @@ mod tests {
             (TrayCommand::OpacityUp, Command::OpacityUp),
             (TrayCommand::OpacityDown, Command::OpacityDown),
             (TrayCommand::ToggleMeasure, Command::ToggleMeasure),
-            (TrayCommand::ResizeImages, Command::ResizeOpen),
             (
                 TrayCommand::PowerStoreUpdateAll,
                 Command::PowerStoreUpdateAll,

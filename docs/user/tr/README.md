@@ -11,7 +11,6 @@ Arapçadır; bu kılavuz Türkçe arayüzdeki adları kullanır.
 | [AlwaysOn](always-on.md) | Windows'u, istenirse ekranı da uyanık tutar |
 | [AlwaysTop](always-top.md) | Pencereleri diğerlerinin üstünde tutar |
 | [ScreenRuler](screen-ruler.md) | Ekrandaki pikselleri ölçer |
-| [ImageResizer](image-resizer.md) | Bir ya da çok sayıda resmi yeniden boyutlandırır |
 | [MediaRenamer](media-renamer.md) | Fotoğraf ve videoları çekim zamanına göre yeniden adlandırır |
 | [PowerStore](power-store.md) | Paket yöneticileriniz üzerinden yazılım kurar, günceller ve kaldırır |
 | [PowerMouse](power-mouse.md) | Fare düğmelerini yeniden eşler ve bir Eylem halkası ekler |
@@ -64,12 +63,11 @@ Menüyü açmak için tepsi simgesine tıklayın. Her aracın bir girdisi vardı
 | Always Top | **Pencereyi üstte tut**, saydamlık komutları ve **Ses çal** |
 | Screen Ruler | Ölçümü başlatır ya da durdurur |
 | Media Renamer | Geçerli önizlemenin durumu ve **MediaRenamer'ı aç** |
-| Image Resizer | **Resimleri yeniden boyutlandır** |
 | Power Mouse | PowerMouse'u açıp kapatan bir onay işareti |
 | Kısayollar | Her aracın geçerli kısayolu |
 
-Media Renamer ve Image Resizer başlangıçta listelenmez, çünkü çoğunlukla Dosya
-Gezgini'nden başlatılırlar. Menünün hangi girdileri hangi sırayla göstereceğini
+Media Renamer varsayılan olarak tepsi menüsünde görünmez. Aracı Dosya
+Gezgini'nden açabilirsiniz. Menüde hangi araçların hangi sırayla görüneceğini
 Ayarlar sayfasındaki **Tepsi menüsü** bölümünden seçin. Menü **PowerKit'i aç**
 ve **PowerKit'ten çık** ile biter.
 
@@ -119,7 +117,6 @@ kendi ayarları o aracın sayfasındadır.
 | `--always-on-parent` | PowerKit'i başlatan işlem çalıştıkça uyanık tutar |
 | `--always-on-until 18:30` | Yerel saatle bir sonraki 18.30'a kadar uyanık tutar |
 | `--always-on-until 2030-12-31T18:30` | Gelecekteki belirli bir yerel tarih ve saate kadar uyanık tutar |
-| `--resize <dosyalar>` | ImageResizer penceresini o resimlerle açar |
 | `--rename <dosyalar ya da klasörler>` | Onları MediaRenamer'da önizleme olarak açar |
 
 ## PowerKit verilerini nerede tutar
@@ -135,6 +132,11 @@ sonra da kalır; temiz bir başlangıç için elle silin.
 | `power-store-installed.txt` | Sonraki açılışta ilk gösterilen son paket listesi |
 | `icons`, `icon-database.json` | İndirilen paket logoları |
 | `mouse-assets` | Desteklenen farelerin indirilen görselleri |
+
+Eski resim boyutlandırma aracını kullandıysanız PowerKit ayarları yeniden
+kaydettiğinde bu aracın tercihlerini siler. Tepsi menüsündeki diğer araçların
+sırası ve görünürlüğü korunur. Bunu örnek ayarlarla test ettik. Yükseltme
+sonrasında Dosya Gezgini menüsünü henüz elle kontrol etmedik.
 
 PowerKit çalışan oturumları kaydetmez: yeniden başlatıldıktan sonra AlwaysOn
 kapalıdır ve hiçbir pencere sabitlenmiş değildir.

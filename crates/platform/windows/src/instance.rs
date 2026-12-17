@@ -10,10 +10,11 @@ pub use powerkit_app::instance::Request;
 use powerkit_core::always_on;
 use std::{
     ffi::OsString,
-    io,
+    fs::File,
+    io::{self, Read},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -21,7 +22,10 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
+    Foundation::{
+        FILETIME, HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        SetHandleInformation, WAIT_TIMEOUT,
+    },
     System::{
         DataExchange::COPYDATASTRUCT,
         Diagnostics::ToolHelp::{
@@ -45,7 +49,7 @@ pub const DISABLED: isize = -1;
 const COPY_ID: usize = 0x504B_5231;
 const OPEN: u8 = 0;
 const AWAKE: u8 = 1;
-const RESIZE: u8 = 2;
+// Tag 2 belonged to a retired command. Keep the existing wire format.
 const RENAME: u8 = 3;
 const UNTIL: usize = 4;
 
@@ -177,15 +181,6 @@ pub fn always_on_from_message(kind: usize, value: isize) -> Option<always_on::Re
 /// little-endian `u32` for AlwaysOn (`u64` for Until only), NUL-terminated
 /// UTF-16LE paths otherwise. Existing request payloads retain their sizes.
 pub fn encode(request: &Request) -> Vec<u8> {
-    let paths = |tag: u8, paths: &[PathBuf]| {
-        let mut bytes = vec![tag];
-        for path in paths {
-            for unit in path.as_os_str().encode_wide().chain(Some(0)) {
-                bytes.extend(unit.to_le_bytes());
-            }
-        }
-        bytes
-    };
     match request {
         Request::Open => vec![OPEN],
         Request::AlwaysOn(request) => {
@@ -198,29 +193,20 @@ pub fn encode(request: &Request) -> Vec<u8> {
             }
             bytes
         }
-        Request::Resize(files) => paths(RESIZE, files),
-        Request::Rename(files) => paths(RENAME, files),
+        Request::Rename(files) => {
+            let mut bytes = vec![RENAME];
+            for path in files {
+                for unit in path.as_os_str().encode_wide().chain(Some(0)) {
+                    bytes.extend(unit.to_le_bytes());
+                }
+            }
+            bytes
+        }
     }
 }
-/// `None` for anything that is not a well-formed request. Path lists are cut
-/// at the batch limit of their tool.
+/// Return `None` for malformed requests and unknown or retired tags.
 pub fn decode(bytes: &[u8]) -> Option<Request> {
     let (&tag, body) = bytes.split_first()?;
-    let paths = |limit: usize| -> Option<Vec<PathBuf>> {
-        let (units, rest) = body.as_chunks::<2>();
-        if !rest.is_empty() {
-            return None;
-        }
-        let units: Vec<u16> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
-        Some(
-            units
-                .split(|unit| *unit == 0)
-                .filter(|path| !path.is_empty())
-                .take(limit)
-                .map(|path| PathBuf::from(OsString::from_wide(path)))
-                .collect(),
-        )
-    };
     match tag {
         OPEN if body.is_empty() => Some(Request::Open),
         AWAKE => {
@@ -233,8 +219,21 @@ pub fn decode(bytes: &[u8]) -> Option<Request> {
             always_on_from_message(usize::from(kind), isize::try_from(value).ok()?)
                 .map(Request::AlwaysOn)
         }
-        RESIZE => paths(powerkit_core::image_resizer::MAX_BATCH).map(Request::Resize),
-        RENAME => paths(powerkit_core::media_renamer::MAX_BATCH).map(Request::Rename),
+        RENAME => {
+            let (units, rest) = body.as_chunks::<2>();
+            if !rest.is_empty() || (!body.is_empty() && !body.ends_with(&[0, 0])) {
+                return None;
+            }
+            let units: Vec<u16> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+            Some(Request::Rename(
+                units
+                    .split(|unit| *unit == 0)
+                    .filter(|path| !path.is_empty())
+                    .take(powerkit_core::media_renamer::MAX_BATCH)
+                    .map(|path| PathBuf::from(OsString::from_wide(path)))
+                    .collect(),
+            ))
+        }
         _ => None,
     }
 }
@@ -309,21 +308,36 @@ fn find_main() -> HWND {
     }
     null_mut()
 }
-/// Reads and deletes a path list the shell DLL wrote for a long selection. An
-/// unreadable list yields no paths.
-pub fn take_path_list(path: &Path, limit: usize) -> Vec<PathBuf> {
-    let paths = read_path_list(path, limit).unwrap_or_default();
-    let _ = std::fs::remove_file(path);
-    paths
-}
-/// A UTF-16LE (BOM) newline-separated path list.
+/// A named list always belongs to the caller. Explorer instead supplies `-`
+/// and a file opened delete-on-close, inherited as the child's standard input.
+/// No path from a command line is ever used for cleanup.
 pub fn read_path_list(path: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() > limit.saturating_mul(1_024).max(1_048_576) {
-        return Err(io::Error::other("path list is too large"));
+    let file = if path == Path::new("-") {
+        let input = io::stdin();
+        // SAFETY: borrow the process's standard input during startup. Never
+        // transfer its handle on to a child of the long-lived PowerKit process.
+        if unsafe { SetHandleInformation(input.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        File::from(input.as_handle().try_clone_to_owned()?)
+    } else {
+        File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Fault::InvalidFileList.into());
     }
-    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xFE {
-        return Err(io::Error::other("path list is not valid UTF-16"));
+    decode_path_list(file, limit)
+}
+
+/// Bounded UTF-16LE with a BOM and one path per line.
+fn decode_path_list(reader: impl Read, limit: usize) -> io::Result<Vec<PathBuf>> {
+    let cap = limit.saturating_mul(1_024).max(1_048_576);
+    let mut bytes = Vec::new();
+    reader
+        .take(cap.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > cap || !bytes.starts_with(&[0xFF, 0xFE]) || !bytes.len().is_multiple_of(2) {
+        return Err(Fault::InvalidFileList.into());
     }
     let (chunks, _) = bytes[2..].as_chunks::<2>();
     let units: Vec<u16> = chunks
@@ -331,9 +345,13 @@ pub fn read_path_list(path: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
         .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
     let mut files = Vec::new();
-    for line in units.split(|unit| *unit == u16::from(b'\n') || *unit == u16::from(b'\r')) {
-        if line.is_empty() || files.len() == limit {
-            continue;
+    for line in units
+        .split(|unit| *unit == u16::from(b'\n') || *unit == u16::from(b'\r'))
+        .filter(|line| !line.is_empty())
+        .take(limit)
+    {
+        if line.contains(&0) || line.len() > 32_767 {
+            return Err(Fault::InvalidFileList.into());
         }
         files.push(PathBuf::from(OsString::from_wide(line)));
     }
@@ -378,8 +396,6 @@ mod tests {
                 day: 0,
                 minute_of_day: 0,
             })),
-            Request::Resize(Vec::new()),
-            Request::Resize(vec![PathBuf::from(r"C:\photos\a b.jpg")]),
             Request::Rename(vec![
                 PathBuf::from(r"C:\medya\şömine.mov"),
                 PathBuf::from(r"D:\x"),
@@ -452,11 +468,14 @@ mod tests {
         assert_eq!(decode(&[AWAKE, UNTIL as u8, 0, 0, 0, 0]), None);
         assert_eq!(decode(&[AWAKE, 2, 1, 0, 0, 0, 0, 0, 0, 0]), None);
         // Half a UTF-16 unit.
-        assert_eq!(decode(&[RESIZE, b'a']), None);
+        assert_eq!(decode(&[RENAME, b'a']), None);
+        // A retired command must never become a rename request.
+        assert_eq!(decode(&[2, b'a', 0, 0, 0]), None);
     }
 
     #[test]
-    fn a_path_list_is_read_as_utf16_and_then_removed() {
+    fn a_caller_owned_list_is_read_as_utf16_and_never_deleted() {
+        use std::io::Write;
         let path =
             std::env::temp_dir().join(format!("powerkit-list-test-{}.txt", std::process::id()));
         let mut bytes = vec![0xFF, 0xFE];
@@ -470,7 +489,7 @@ mod tests {
                 bytes.extend(unit.to_le_bytes());
             }
         }
-        std::fs::write(&path, bytes).unwrap();
+        File::create_new(&path).unwrap().write_all(&bytes).unwrap();
         assert_eq!(
             read_path_list(&path, 2).unwrap(),
             [
@@ -478,12 +497,22 @@ mod tests {
                 PathBuf::from(r"C:\photos\b.png")
             ]
         );
-        assert_eq!(take_path_list(&path, 10).len(), 3);
-        assert!(!path.exists());
+        assert_eq!(read_path_list(&path, 10).unwrap().len(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::write(&path, b"not a list").unwrap();
+        assert!(read_path_list(&path, 10).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a list");
+        std::fs::remove_file(path).unwrap();
         assert!(read_path_list(Path::new("missing-powerkit-list.txt"), 10).is_err());
-        assert_eq!(
-            take_path_list(Path::new("missing-powerkit-list.txt"), 10),
-            Vec::<PathBuf>::new()
-        );
+    }
+
+    #[test]
+    fn malformed_or_oversized_lists_stop_before_unbounded_reads() {
+        for bytes in [&[0xff, 0xfe, 1][..], &[0xff, 0xfe, 0, 0]] {
+            assert!(decode_path_list(bytes, 5).is_err());
+        }
+        let mut bytes = io::repeat(0).take(2_000_000);
+        assert!(decode_path_list(&mut bytes, 5).is_err());
+        assert_eq!(bytes.limit(), 2_000_000 - 1_048_577);
     }
 }

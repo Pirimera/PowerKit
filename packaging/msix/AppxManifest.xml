@@ -44,7 +44,6 @@
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
             <desktop5:ItemType Type="*">
-              <desktop5:Verb Id="Resize" Clsid="{{SHELL_CLSID}}" />
               <desktop5:Verb Id="Rename" Clsid="{{RENAME_CLSID}}" />
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
@@ -55,7 +54,6 @@
         <com:Extension Category="windows.comServer">
           <com:ComServer>
             <com:SurrogateServer DisplayName="PowerKit Explorer commands">
-              <com:Class Id="{{SHELL_CLSID}}" Path="powerkit_shell.dll" ThreadingModel="STA" />
               <com:Class Id="{{RENAME_CLSID}}" Path="powerkit_shell.dll" ThreadingModel="STA" />
             </com:SurrogateServer>
           </com:ComServer>

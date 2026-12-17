@@ -13,7 +13,6 @@ use crate::controller::power_store::{
 };
 use powerkit_core::always_on::{LocalExpiry, Mode, PowerSource};
 use powerkit_core::hotkey::Hotkey;
-use powerkit_core::image_resizer::{PlannedWrite, ResizeSettings, SourceImage};
 use powerkit_core::media_renamer::{Kind, exif::ExifTag, history::Fingerprint, plan::Probe};
 use powerkit_core::power_mouse::hidpp::{PAYLOAD_LEN, Request};
 use powerkit_core::power_store::{
@@ -140,17 +139,6 @@ pub trait PinnableWindows {
     /// The window title; empty when it has none or closed.
     fn title(&self, window: WindowId) -> String;
     fn play(&mut self, cue: Cue);
-}
-
-/// Reads image files and writes resized ones. Created and used on one worker
-/// thread.
-pub trait ImageCodec {
-    /// Size, resolution and container of an image, without decoding its pixels.
-    fn probe(&self, path: &Path) -> io::Result<SourceImage>;
-    /// Carries out one planned write. A replacement must keep the original
-    /// restorable until the new file is in place, and a copy must not
-    /// overwrite a file that appeared since the preview.
-    fn write(&self, plan: &PlannedWrite, settings: &ResizeSettings) -> io::Result<()>;
 }
 
 /// The files MediaRenamer lists, reads and renames, and its history file.

@@ -8,7 +8,6 @@
 use crate::controller::hotkeys::Slot;
 use crate::controller::settings::{Edit, Tool};
 use powerkit_core::always_on::Choice;
-use powerkit_core::image_resizer::{FallbackEncoder, PngInterlace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -35,7 +34,6 @@ pub enum Command {
     OpacityUp,
     OpacityDown,
     ToggleMeasure,
-    ResizeOpen,
     CapturePinHotkey,
     CaptureOpacityUpHotkey,
     CaptureOpacityDownHotkey,
@@ -66,23 +64,6 @@ pub enum Command {
     RulerLineAutomatic,
     RulerLineOutline,
     ToggleRulerCopyFeedback,
-    ToggleResizeShrink,
-    ToggleResizeReplace,
-    ToggleResizeOrientation,
-    ToggleResizeMetadata,
-    ToggleResizeKeepDate,
-    ResizeJpegDown,
-    ResizeJpegUp,
-    ResizeEncoderJpeg,
-    ResizeEncoderPng,
-    ResizeEncoderBmp,
-    ResizeEncoderGif,
-    ResizeEncoderTiff,
-    ResizePngDefault,
-    ResizePngOn,
-    ResizePngOff,
-    ResizeTiffDown,
-    ResizeTiffUp,
     ToggleStartup,
     ToggleShowTray,
     ThemeSystem,
@@ -107,7 +88,6 @@ pub enum Command {
     ToggleModuleAlwaysOn,
     ToggleModuleAlwaysTop,
     ToggleModuleScreenRuler,
-    ToggleModuleImageResizer,
     ToggleModulePowerStore,
     ToggleModuleMediaRenamer,
     ResetGeneralSettings,
@@ -138,7 +118,6 @@ impl Command {
             | Self::ToggleModuleAlwaysOn
             | Self::ToggleModuleAlwaysTop
             | Self::ToggleModuleScreenRuler
-            | Self::ToggleModuleImageResizer
             | Self::ToggleModulePowerStore
             | Self::ToggleModuleMediaRenamer
             | Self::ResetGeneralSettings => return None,
@@ -196,24 +175,6 @@ impl Command {
             | Self::RulerLineAutomatic
             | Self::RulerLineOutline
             | Self::ToggleRulerCopyFeedback => Tool::ScreenRuler,
-            Self::ResizeOpen
-            | Self::ToggleResizeShrink
-            | Self::ToggleResizeReplace
-            | Self::ToggleResizeOrientation
-            | Self::ToggleResizeMetadata
-            | Self::ToggleResizeKeepDate
-            | Self::ResizeJpegDown
-            | Self::ResizeJpegUp
-            | Self::ResizeEncoderJpeg
-            | Self::ResizeEncoderPng
-            | Self::ResizeEncoderBmp
-            | Self::ResizeEncoderGif
-            | Self::ResizeEncoderTiff
-            | Self::ResizePngDefault
-            | Self::ResizePngOn
-            | Self::ResizePngOff
-            | Self::ResizeTiffDown
-            | Self::ResizeTiffUp => Tool::ImageResizer,
             Self::PowerStoreRefresh
             | Self::PowerStoreEnsureLoaded
             | Self::PowerStoreCancelPending
@@ -259,7 +220,6 @@ impl Command {
             Self::ToggleModuleAlwaysOn => Edit::ToggleTool(Tool::AlwaysOn),
             Self::ToggleModuleAlwaysTop => Edit::ToggleTool(Tool::AlwaysTop),
             Self::ToggleModuleScreenRuler => Edit::ToggleTool(Tool::ScreenRuler),
-            Self::ToggleModuleImageResizer => Edit::ToggleTool(Tool::ImageResizer),
             Self::ToggleModulePowerStore => Edit::ToggleTool(Tool::PowerStore),
             Self::ToggleModuleMediaRenamer => Edit::ToggleTool(Tool::MediaRenamer),
             Self::ToggleMouse => Edit::ToggleTool(Tool::PowerMouse),
@@ -279,15 +239,6 @@ impl Command {
             Self::ToggleRulerCopyFeedback => Edit::ToggleRulerCopyFeedback,
             Self::RulerToleranceDown => Edit::StepRulerTolerance(-1),
             Self::RulerToleranceUp => Edit::StepRulerTolerance(1),
-            Self::ToggleResizeShrink => Edit::ToggleResizeShrinkOnly,
-            Self::ToggleResizeReplace => Edit::ToggleResizeReplace,
-            Self::ToggleResizeOrientation => Edit::ToggleResizeIgnoreOrientation,
-            Self::ToggleResizeMetadata => Edit::ToggleResizeRemoveMetadata,
-            Self::ToggleResizeKeepDate => Edit::ToggleResizeKeepDate,
-            Self::ResizeJpegDown => Edit::StepResizeJpegQuality(-1),
-            Self::ResizeJpegUp => Edit::StepResizeJpegQuality(1),
-            Self::ResizeTiffDown => Edit::StepResizeTiff(-1),
-            Self::ResizeTiffUp => Edit::StepResizeTiff(1),
             command => {
                 if let Some(theme) = command.theme() {
                     Edit::Theme(theme)
@@ -297,12 +248,8 @@ impl Command {
                     Edit::RulerMode(mode)
                 } else if let Some(unit) = command.ruler_unit() {
                     Edit::RulerUnit(unit)
-                } else if let Some(style) = command.ruler_line_style() {
-                    Edit::RulerLineStyle(style)
-                } else if let Some(encoder) = command.resize_encoder() {
-                    Edit::ResizeEncoder(encoder)
                 } else {
-                    Edit::ResizePng(command.resize_png()?)
+                    Edit::RulerLineStyle(command.ruler_line_style()?)
                 }
             }
         })
@@ -371,26 +318,6 @@ impl Command {
             _ => return None,
         })
     }
-
-    pub fn resize_encoder(self) -> Option<FallbackEncoder> {
-        Some(match self {
-            Self::ResizeEncoderJpeg => FallbackEncoder::Jpeg,
-            Self::ResizeEncoderPng => FallbackEncoder::Png,
-            Self::ResizeEncoderBmp => FallbackEncoder::Bmp,
-            Self::ResizeEncoderGif => FallbackEncoder::Gif,
-            Self::ResizeEncoderTiff => FallbackEncoder::Tiff,
-            _ => return None,
-        })
-    }
-
-    pub fn resize_png(self) -> Option<PngInterlace> {
-        Some(match self {
-            Self::ResizePngDefault => PngInterlace::Default,
-            Self::ResizePngOn => PngInterlace::On,
-            Self::ResizePngOff => PngInterlace::Off,
-            _ => return None,
-        })
-    }
 }
 
 pub const MODE_ORDER: [Command; 6] = [
@@ -419,18 +346,6 @@ pub const RULER_LINE_ORDER: [Command; 3] = [
     Command::RulerLineFixed,
     Command::RulerLineAutomatic,
     Command::RulerLineOutline,
-];
-pub const RESIZE_ENCODER_ORDER: [Command; 5] = [
-    Command::ResizeEncoderJpeg,
-    Command::ResizeEncoderPng,
-    Command::ResizeEncoderBmp,
-    Command::ResizeEncoderGif,
-    Command::ResizeEncoderTiff,
-];
-pub const RESIZE_PNG_ORDER: [Command; 3] = [
-    Command::ResizePngDefault,
-    Command::ResizePngOn,
-    Command::ResizePngOff,
 ];
 pub const THEME_ORDER: [Command; 3] = [
     Command::ThemeSystem,
@@ -505,7 +420,6 @@ mod tests {
             Command::ToggleModuleAlwaysOn,
             Command::ToggleModuleAlwaysTop,
             Command::ToggleModuleScreenRuler,
-            Command::ToggleModuleImageResizer,
             Command::ToggleModulePowerStore,
             Command::ToggleModuleMediaRenamer,
             Command::ToggleMouse,
@@ -517,7 +431,6 @@ mod tests {
         for command in MODE_ORDER {
             assert_eq!(command.tool(), Some(Tool::AlwaysOn));
         }
-        assert_eq!(Command::ResizeOpen.tool(), Some(Tool::ImageResizer));
         assert_eq!(Command::PowerMouseRing.tool(), Some(Tool::PowerMouse));
     }
 
@@ -603,8 +516,6 @@ mod tests {
             .chain(RULER_MODE_ORDER)
             .chain(RULER_UNIT_ORDER)
             .chain(RULER_LINE_ORDER)
-            .chain(RESIZE_ENCODER_ORDER)
-            .chain(RESIZE_PNG_ORDER)
         {
             assert!(command.edit().is_some(), "{command:?}");
         }

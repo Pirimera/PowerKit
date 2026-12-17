@@ -12,7 +12,7 @@ PowerToys, not affiliated with Microsoft.
 
 ## Project status
 
-Early development: **AlwaysOn**, **AlwaysTop**, **ScreenRuler**, **ImageResizer**,
+Early development: **AlwaysOn**, **AlwaysTop**, **ScreenRuler**,
 **MediaRenamer**, **PowerStore** and **PowerMouse** are implemented. Product distribution is **Microsoft Store** (primary) with
 **winget** pointing at the Store package. The MSIX package template and local
 packaging script are in place; the Store listing is not published yet. GitHub
@@ -25,7 +25,6 @@ require physical acceptance testing.
 | AlwaysOn | Keep Windows awake, optionally keep the display on | Implemented |
 | AlwaysTop | Pin a window above other windows | Implemented |
 | ScreenRuler | Measure on-screen pixels with edge detection | Implemented |
-| ImageResizer | Resize images in batches | Implemented |
 | MediaRenamer | Rename photos and videos in place from capture-time templates, with preview and undo | Implemented; physical acceptance pending |
 | PowerStore | Install, update and remove packages from WinGet, Scoop, Chocolatey and developer package managers in one table | Implemented; interactive installer checks pending |
 | PowerMouse | Remap the buttons of any mouse, with an Actions Ring; for MX Master 4 over Bluetooth also its extra buttons, battery, DPI and wheel settings | Implemented |

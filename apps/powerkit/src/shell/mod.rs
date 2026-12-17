@@ -28,11 +28,11 @@ use powerkit_core::always_top::Pin;
 use powerkit_platform_windows::{
     Balloon, awake, clipboard, clock, color, command, events, fault, foreground, frame, hotkeys,
     icons, instance, intents, keys, language, media_renamer, menu, menu_hint, package, power,
-    power_mouse, power_store, recovery, resize, ruler, settings_file, startup, theme, top,
-    ui_strings, wide,
+    power_mouse, power_store, recovery, ruler, settings_file, startup, theme, top, ui_strings,
+    wide,
 };
 pub use powerkit_platform_windows::{report, report_error};
-use powerkit_ui_reactor::{resize_dialog, ruler as ruler_ui, window, winui_host};
+use powerkit_ui_reactor::{ruler as ruler_ui, window, winui_host};
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -202,7 +202,7 @@ fn commit_edit(hwnd: HWND, edit: Edit) -> io::Result<bool> {
         window::show_page(window::Page::General);
     }
     if change.language {
-        resize::register_context_menu();
+        media_renamer::handoff::register_context_menu();
     }
     if change.show_tray {
         apply_tray_preference(hwnd)?;
@@ -317,17 +317,11 @@ fn tooltip(view: &AlwaysOnView, pin: &Pin) -> String {
     let always_on = view.session.active().then(|| view.status(t));
     App::caption(t, always_on.as_deref(), pin, ruler::active())
 }
-fn current_resize() -> powerkit_core::image_resizer::ResizeSettings {
-    with_state(|s| s.app.prefs.resize.clone())
-}
 /// The app window as the settings UI's host.
 struct ShellHost(HWND);
 impl powerkit_app::ui::Host for ShellHost {
     fn send(&self, intent: Intent) {
         intents::send(self.0, intent);
-    }
-    fn start_resize(&self, job: powerkit_app::controller::image_resizer::Job) {
-        resize::spawn(self.0, job);
     }
     fn mouse_image(
         &self,
@@ -339,43 +333,6 @@ impl powerkit_app::ui::Host for ShellHost {
 }
 fn shell_host(hwnd: HWND) -> powerkit_app::ui::HostHandle {
     powerkit_app::ui::HostHandle::new(ShellHost(hwnd))
-}
-/// Shows the settings window, or explains why it cannot exist on this machine.
-/// After a tray/logon start the WinUI shell is not loaded yet: the first open
-/// wakes the Win32 pump so `window::run` can start.
-/// Opens the Image Resizer dialog for files another launch handed over.
-fn open_pending_resize(hwnd: HWND) {
-    if let Some(files) = resize::take_pending() {
-        open_resize(hwnd, files, current_resize());
-    }
-}
-/// Opens the WinUI dialog, asking for files first when none were given. Without the
-/// settings shell (missing Windows App Runtime) there is no dialog to open.
-fn open_resize(
-    hwnd: HWND,
-    mut files: Vec<PathBuf>,
-    settings: powerkit_core::image_resizer::ResizeSettings,
-) {
-    if files.is_empty() {
-        files = resize::pick(hwnd);
-        if files.is_empty() {
-            return;
-        }
-    }
-    if window::open_resize(shell_host(hwnd), files.clone(), settings.clone()) {
-        return;
-    }
-    // Tray/logon starts defer WinUI; queue the dialog and wake the shell.
-    if shell_is_deferred() {
-        resize_dialog::queue(resize_dialog::Seed {
-            host: shell_host(hwnd),
-            files,
-            settings,
-        });
-        request_shell(hwnd);
-        return;
-    }
-    report(ui_strings().settings_unavailable);
 }
 fn open_ruler_window() -> io::Result<()> {
     if window::open_ruler(ruler_ui::Seed {
@@ -964,7 +921,6 @@ fn on_event(hwnd: HWND, event: Event) {
                 update_view(hwnd, true);
             }
         }
-        Event::ResizeProgress => resize_dialog::on_job(),
         Event::Suspending => {
             RULER_REQUESTED.set(false);
             ruler::suspend();
@@ -1059,10 +1015,6 @@ fn run_tool(hwnd: HWND, request: ToolRequest) -> io::Result<()> {
             let result = toggle_ruler(hwnd);
             update_view(hwnd, true);
             result
-        }
-        ToolRequest::OpenResize => {
-            open_resize(hwnd, Vec::new(), current_resize());
-            Ok(())
         }
         ToolRequest::ToggleDisplay => toggle_display(hwnd),
         ToolRequest::ExtendAlwaysOn(minutes) => awake::extend(hwnd, minutes),
@@ -1226,19 +1178,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 0
             }
-            winui_host::DIALOG_CREATED => {
-                // Share the settings icons; do not replace IconSet ownership.
-                if let Some(settings) = winui_host::settings() {
-                    icons::copy_window_icons(settings, w as HWND);
-                }
-                // Defer activation: HCBT_CREATEWND fires before the window is shown.
-                PostMessageW(hwnd, winui_host::DIALOG_PRESENT, 0, 0);
-                0
-            }
-            winui_host::DIALOG_PRESENT => {
-                winui_host::present_dialog();
-                0
-            }
             winui_host::CAPTURED_KEY => {
                 if let Some(capturing) = with_state(|s| s.app.capturing()) {
                     let vk = w as u16;
@@ -1279,10 +1218,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         with_state_mut(|s| s.rename_handoff.get_or_insert_default().extend(paths));
                         PostMessageW(hwnd, media_renamer::handoff::HANDOFF, 0, 0);
                     }
-                    Some(instance::Request::Resize(files)) => {
-                        resize::queue(files);
-                        PostMessageW(hwnd, resize::SHOW, 0, 0);
-                    }
                     Some(instance::Request::AlwaysOn(request)) => {
                         if with_state(|s| s.app.check_always_on(request)).is_err() {
                             return instance::DISABLED;
@@ -1311,10 +1246,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if let Some(event) = events::from_wparam(w) {
                     on_event(hwnd, event);
                 }
-                0
-            }
-            resize::SHOW => {
-                open_pending_resize(hwnd);
                 0
             }
             top::CHANGED => {
@@ -1424,7 +1355,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 icons::release_all(icons);
                 // The reactor loop ends once every WinUI window closes; posting
                 // WM_QUIT while a WinUI window is alive crashes WinUI.
-                resize_dialog::close_for_exit();
                 ruler_ui::close_for_exit();
                 if !winui_host::close_for_exit() {
                     PostQuitMessage(0);
@@ -1488,10 +1418,7 @@ pub fn run() -> io::Result<()> {
         let launch = if smoke {
             instance::Request::Open
         } else {
-            instance::resolve_launch(
-                instance::Request::parse(&args, instance::take_path_list)
-                    .map_err(|_| fault::Fault::AlwaysOnInvalid)?,
-            )?
+            instance::resolve_launch(instance::Request::parse(&args, instance::read_path_list)?)?
         };
         if already_running {
             let forwarded = instance::forward(&launch);
@@ -1500,11 +1427,10 @@ pub fn run() -> io::Result<()> {
                 _ => forwarded,
             };
         }
-        let (resize_files, rename_paths, request) = match launch {
-            instance::Request::Resize(files) => (Some(files), None, None),
-            instance::Request::Rename(paths) => (None, Some(paths), None),
-            instance::Request::AlwaysOn(request) => (None, None, Some(request)),
-            instance::Request::Open => (None, None, None),
+        let (rename_paths, request) = match launch {
+            instance::Request::Rename(paths) => (Some(paths), None),
+            instance::Request::AlwaysOn(request) => (None, Some(request)),
+            instance::Request::Open => (None, None),
         };
         let _power = PowerGuard::default();
         let _pin = top::PinGuard::default();
@@ -1602,10 +1528,7 @@ pub fn run() -> io::Result<()> {
                 return Err(error);
             }
             recovery::arm();
-            if !package::is_packaged() {
-                resize::register_context_menu();
-                media_renamer::handoff::register_context_menu();
-            }
+            media_renamer::handoff::register_context_menu();
         }
         let tray_available = if smoke {
             false
@@ -1663,7 +1586,7 @@ pub fn run() -> io::Result<()> {
             // Logon/crash restarts stay in the tray when the icon is shown;
             // without a tray the settings shell must appear or the session is
             // unreachable. Explorer handoffs also start hidden until present.
-            let handoff = resize_files.is_some() || request.is_some() || rename_paths.is_some();
+            let handoff = request.is_some() || rename_paths.is_some();
             let start_hidden = (startup::start_in_tray(&args) && show_tray) || handoff;
             // Defer WinUI until the first settings open so logon only pays for
             // the tray, hotkeys and PowerMouse — not the App Runtime.
@@ -1678,14 +1601,6 @@ pub fn run() -> io::Result<()> {
                     run_settings_shell(hwnd, RULER_REQUESTED.get())?;
                 }
             } else {
-                if let Some(files) = resize_files {
-                    // Queue for the WinUI shell; falls back to Win32 if reactor fails.
-                    resize_dialog::queue(resize_dialog::Seed {
-                        host: shell_host(hwnd),
-                        files,
-                        settings: current_resize(),
-                    });
-                }
                 run_settings_shell(hwnd, start_hidden)?;
             }
         }
@@ -1716,7 +1631,7 @@ fn run_settings_shell(hwnd: HWND, start_hidden: bool) -> io::Result<()> {
     }
     // WinUI did not start (for example the runtime is missing) or ended
     // without app teardown. Tray-only is not a product mode: tell the
-    // user and exit. A pending --resize has no dialog without WinUI.
+    // user and exit.
     let warning = match settings {
         Ok(()) => ui_strings().settings_unavailable.to_string(),
         Err(error) => format!("{} ({error})", ui_strings().settings_unavailable),

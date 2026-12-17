@@ -3,7 +3,7 @@
 //! Each module gives one `powerkit_app` port (or a Windows-only service the
 //! application shell needs) its Windows form: power requests, global
 //! shortcuts, pinned windows, the screen ruler, the mouse hook and HID++
-//! transport, package managers, image and media files, the tray menu, the
+//! transport, package managers, media files, the tray menu, the
 //! settings file. Nothing here knows the settings UI; what a module needs
 //! from the application shell that hosts it (redrawing the tray and window,
 //! a tray notification, the icon of a tool) it asks through [`Shell`].
@@ -41,9 +41,6 @@ pub mod power;
 pub mod power_mouse;
 pub mod power_store;
 pub mod recovery;
-pub mod resize;
-pub mod resize_io;
-pub mod resize_wic;
 pub mod ruler;
 pub mod settings_file;
 pub mod shell_package;

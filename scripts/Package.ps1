@@ -97,7 +97,6 @@ try {
         '{{PUBLISHER}}' = [Security.SecurityElement]::Escape($Publisher)
         '{{VERSION}}' = $packageVersion
         '{{ARCHITECTURE}}' = $Architecture
-        '{{SHELL_CLSID}}' = (Get-Content packaging/msix/shell_clsid.txt -Raw).Trim()
         '{{RENAME_CLSID}}' = (Get-Content packaging/msix/shell_clsid_rename.txt -Raw).Trim()
     }
     $appx = Get-Content packaging/msix/AppxManifest.xml -Raw

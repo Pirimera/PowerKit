@@ -12,7 +12,6 @@ use crate::command::{Command, MODE_ORDER};
 use crate::controller::always_on::StopReason;
 use crate::intent::MouseSlot;
 use powerkit_core::always_on::{Choice, EXTEND_MINUTES, PRESET_MINUTES, PowerSource, Session};
-use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::locale::UiLanguage;
 use powerkit_core::primitives::Rgb;
 use powerkit_core::settings::Modules;
@@ -25,21 +24,19 @@ pub enum Page {
     AlwaysOn,
     AlwaysTop,
     ScreenRuler,
-    ImageResizer,
     PowerMouse,
     PowerStore,
     MediaRenamer,
     Settings,
 }
 impl Page {
-    pub const ALL: [Page; 9] = [
+    pub const ALL: [Page; 8] = [
         Page::General,
         Page::PowerStore,
         Page::MediaRenamer,
         Page::AlwaysOn,
         Page::AlwaysTop,
         Page::ScreenRuler,
-        Page::ImageResizer,
         Page::PowerMouse,
         Page::Settings,
     ];
@@ -51,7 +48,6 @@ impl Page {
             Page::AlwaysOn => Tool::AlwaysOn,
             Page::AlwaysTop => Tool::AlwaysTop,
             Page::ScreenRuler => Tool::ScreenRuler,
-            Page::ImageResizer => Tool::ImageResizer,
             Page::PowerStore => Tool::PowerStore,
             Page::MediaRenamer => Tool::MediaRenamer,
             Page::PowerMouse => Tool::PowerMouse,
@@ -64,7 +60,6 @@ impl Page {
             Page::AlwaysOn => modules.always_on,
             Page::AlwaysTop => modules.always_top,
             Page::ScreenRuler => modules.screen_ruler,
-            Page::ImageResizer => modules.image_resizer,
             Page::PowerStore => modules.power_store,
             Page::MediaRenamer => modules.media_renamer,
             Page::PowerMouse => mouse_on,
@@ -75,7 +70,6 @@ impl Page {
             Page::AlwaysOn => "always-on",
             Page::AlwaysTop => "always-top",
             Page::ScreenRuler => "screen-ruler",
-            Page::ImageResizer => "image-resizer",
             Page::PowerMouse => "power-mouse",
             Page::PowerStore => "power-store",
             Page::MediaRenamer => "media-renamer",
@@ -92,7 +86,6 @@ impl Page {
             Page::AlwaysOn => t.nav_always_on,
             Page::AlwaysTop => t.nav_always_top,
             Page::ScreenRuler => t.nav_screen_ruler,
-            Page::ImageResizer => t.nav_image_resizer,
             Page::PowerMouse => t.mouse.nav,
             Page::PowerStore => t.nav_power_store,
             Page::MediaRenamer => t.rename.nav,
@@ -108,7 +101,6 @@ pub fn tray_page(tool: TrayTool) -> Page {
         TrayTool::AlwaysOn => Page::AlwaysOn,
         TrayTool::AlwaysTop => Page::AlwaysTop,
         TrayTool::ScreenRuler => Page::ScreenRuler,
-        TrayTool::ImageResizer => Page::ImageResizer,
         TrayTool::PowerStore => Page::PowerStore,
         TrayTool::MediaRenamer => Page::MediaRenamer,
         TrayTool::PowerMouse => Page::PowerMouse,
@@ -163,7 +155,6 @@ pub struct Snapshot {
     pub ruler_color: Rgb,
     pub ruler_line_style: powerkit_core::screen_ruler::LineStyle,
     pub ruler_copy_feedback: bool,
-    pub resize: ResizeSettings,
     pub startup: bool,
     pub theme: powerkit_core::settings::AppTheme,
     pub language: powerkit_core::settings::AppLanguage,

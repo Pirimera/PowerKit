@@ -248,20 +248,18 @@ shows one card with status and an Open action.
 
 ## Input paths
 
-- **Explorer:** "PowerKit ile yeniden adlandır" on supported media files and on
-  folders, in both the Windows 11 compact menu and the classic menu. It reuses
-  the ImageResizer pattern: a second COM class in `powerkit_shell.dll`, the
-  per-user sparse package for the compact menu, a classic
-  `SystemFileAssociations` (and `Directory`) verb with
-  `MultiSelectModel=Player`, and
-  `powerkit.exe --rename <paths>` / `--rename-list <file>` forwarded to the
-  running instance as `WM_COPYDATA`. Explorer input replaces the current
-  workspace list after a confirmation if the list has unapplied rows. Without
-  the shell DLL the classic verb starts one process per item, so handoffs that
-  arrive within two seconds of the previous one extend that selection instead
-  of replacing it. The MSIX manifest declares the same command (files and
-  folders) through the package's file-explorer context-menu extension; packaged
-  builds skip the runtime registration and have no classic verb.
+- **Explorer** offers "Rename with MediaRenamer" on supported media files and
+  folders. The `powerkit_shell.dll` COM class handles both kinds of selection.
+  Unpackaged builds use a per-user sparse package for the compact menu and
+  classic `SystemFileAssociations` and `Directory` verbs with
+  `MultiSelectModel=Player`. The DLL launches `powerkit.exe --rename <paths>`
+  or passes a long selection on standard input with `--rename-list -`.
+  The new process forwards paths to the running instance as `WM_COPYDATA`.
+  If there are unapplied rows, PowerKit asks before replacing the current list.
+  Without the shell DLL the classic verb starts one process per item.
+  Handoffs that arrive within two seconds of the previous one extend the
+  selection. The MSIX manifest declares the command for files and folders.
+  Packaged builds skip runtime registration and have no classic verb.
 - **Drag and drop** onto the page adds to the current list.
 - **Pickers:** "Dosya ekle…" (multi-select, filtered to supported extensions)
   and "Klasör ekle…".

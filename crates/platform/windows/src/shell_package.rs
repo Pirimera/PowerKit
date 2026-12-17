@@ -1,4 +1,4 @@
-//! Per-user sparse package that exposes Image Resizer in the Windows 11 menu.
+//! Per-user sparse package that exposes MediaRenamer in the Windows 11 menu.
 //!
 //! PackageManager calls stay on the background thread that initialized WinRT.
 //! The WinRT apartment guard is created first so it is dropped after the
@@ -60,13 +60,18 @@ fn register(install_dir: &Path) -> io::Result<Registration> {
     )?;
     write_asset(&install_dir.join("Assets/Shell/StoreLogo.png"), LOGO_STORE)?;
     let manifest = manifest_path()?;
-    std::fs::write(&manifest, appx_manifest())?;
+    let xml = appx_manifest();
     // The apartment must outlive every WinRT object created below.
     let _apartment = WinRt::new()?;
     let manager = PackageManager::new().map_err(step("PackageManager"))?;
-    if package_matches(&manager, install_dir).map_err(step("FindPackages"))? {
+    // Development builds keep the same version across Explorer command changes.
+    // Only a successfully registered manifest can be reused on the next launch.
+    if manifest_is_current(&manifest, &xml)
+        && package_matches(&manager, install_dir).map_err(step("FindPackages"))?
+    {
         return Ok(Registration::Current);
     }
+    stage_manifest(&manifest, &xml)?;
     let options = RegisterPackageOptions::new().map_err(step("RegisterOptions"))?;
     options
         .SetAllowUnsigned(true)
@@ -86,6 +91,7 @@ fn register(install_dir: &Path) -> io::Result<Registration> {
         .map_err(step("RegisterPackage"))?;
     let result = operation.join().map_err(step("Deployment"))?;
     deployment_error(&result)?;
+    let _ = std::fs::write(manifest.with_extension("registered"), &xml);
     // SAFETY: no item identifiers. This asks Explorer to reload associations.
     unsafe {
         windows::Win32::UI::Shell::SHChangeNotify(
@@ -167,8 +173,18 @@ fn deployment_error(result: &DeploymentResult) -> io::Result<()> {
     )))
 }
 
+fn manifest_is_current(manifest: &Path, xml: &str) -> bool {
+    let matches = |path: &Path| std::fs::read_to_string(path).is_ok_and(|saved| saved == xml);
+    matches(manifest) && matches(&manifest.with_extension("registered"))
+}
+
+fn stage_manifest(manifest: &Path, xml: &str) -> io::Result<()> {
+    // An older build may have replaced the XML without updating the marker.
+    std::fs::write(manifest.with_extension("registered"), "")?;
+    std::fs::write(manifest, xml)
+}
+
 fn appx_manifest() -> String {
-    let clsid = include_str!("../../../../packaging/msix/shell_clsid.txt").trim();
     let rename = include_str!("../../../../packaging/msix/shell_clsid_rename.txt").trim();
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -183,7 +199,7 @@ fn appx_manifest() -> String {
   IgnorableNamespaces="uap uap10 rescap desktop4 desktop5 com">
   <Identity Name="{PACKAGE_NAME}" ProcessorArchitecture="{arch}" Publisher="{PUBLISHER}" Version="{version}" />
   <Properties>
-    <DisplayName>PowerKit Image Resizer</DisplayName>
+    <DisplayName>PowerKit MediaRenamer</DisplayName>
     <PublisherDisplayName>Pirimera</PublisherDisplayName>
     <Logo>Assets\Shell\StoreLogo.png</Logo>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
@@ -199,13 +215,12 @@ fn appx_manifest() -> String {
     <rescap:Capability Name="unvirtualizedResources" />
   </Capabilities>
   <Applications>
-    <Application Id="ImageResizer" Executable="powerkit.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
-      <uap:VisualElements AppListEntry="none" DisplayName="PowerKit Image Resizer" Description="Image Resizer" BackgroundColor="transparent" Square150x150Logo="Assets\Shell\Square150x150Logo.png" Square44x44Logo="Assets\Shell\Square44x44Logo.png" />
+    <Application Id="MediaRenamer" Executable="powerkit.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements AppListEntry="none" DisplayName="PowerKit MediaRenamer" Description="MediaRenamer" BackgroundColor="transparent" Square150x150Logo="Assets\Shell\Square150x150Logo.png" Square44x44Logo="Assets\Shell\Square44x44Logo.png" />
       <Extensions>
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
             <desktop5:ItemType Type="*">
-              <desktop5:Verb Id="Resize" Clsid="{clsid}" />
               <desktop5:Verb Id="Rename" Clsid="{rename}" />
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
@@ -215,8 +230,7 @@ fn appx_manifest() -> String {
         </desktop4:Extension>
         <com:Extension Category="windows.comServer" uap10:RuntimeBehavior="packagedClassicApp">
           <com:ComServer>
-            <com:SurrogateServer DisplayName="PowerKit Image Resizer">
-              <com:Class Id="{clsid}" Path="powerkit_shell.dll" ThreadingModel="STA" />
+            <com:SurrogateServer DisplayName="PowerKit MediaRenamer">
               <com:Class Id="{rename}" Path="powerkit_shell.dll" ThreadingModel="STA" />
             </com:SurrogateServer>
           </com:ComServer>
@@ -318,9 +332,12 @@ mod tests {
     #[test]
     fn manifest_points_at_the_shell_server() {
         let xml = appx_manifest();
-        assert!(xml.contains(include_str!("../../../../packaging/msix/shell_clsid.txt").trim()));
         let rename = include_str!("../../../../packaging/msix/shell_clsid_rename.txt").trim();
         assert_eq!(xml.matches(rename).count(), 3);
+        assert_eq!(xml.matches("<desktop5:Verb ").count(), 2);
+        assert_eq!(xml.matches("<com:Class ").count(), 1);
+        assert!(xml.contains(r#"<Application Id="MediaRenamer""#));
+        assert!(xml.contains(r#"<desktop5:ItemType Type="*">"#));
         assert!(xml.contains(r#"<desktop5:ItemType Type="Directory">"#));
         assert!(xml.contains(PACKAGE_NAME));
         assert!(xml.contains("powerkit_shell.dll"));
@@ -330,7 +347,26 @@ mod tests {
             "ProcessorArchitecture=\"{}\"",
             package_architecture()
         )));
-        assert!(!xml.contains("8F491918-259F-451A-950F-8C3EBF4864AF"));
+    }
+
+    #[test]
+    fn sparse_manifest_change_is_retried_until_registered() {
+        let dir = std::env::temp_dir().join(format!("powerkit-manifest-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let manifest = dir.join("AppxManifest.xml");
+        let registered = manifest.with_extension("registered");
+        let xml = appx_manifest();
+        stage_manifest(&manifest, &xml).unwrap();
+        assert!(!manifest_is_current(&manifest, &xml));
+        std::fs::write(&registered, &xml).unwrap();
+        assert!(manifest_is_current(&manifest, &xml));
+        std::fs::write(&manifest, "previous").unwrap();
+        assert!(!manifest_is_current(&manifest, &xml));
+        stage_manifest(&manifest, &xml).unwrap();
+        assert!(!manifest_is_current(&manifest, &xml));
+        std::fs::remove_file(manifest).unwrap();
+        std::fs::remove_file(registered).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

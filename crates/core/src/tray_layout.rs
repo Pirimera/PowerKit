@@ -6,14 +6,13 @@ pub enum TrayTool {
     AlwaysOn,
     AlwaysTop,
     ScreenRuler,
-    ImageResizer,
     PowerStore,
     MediaRenamer,
     PowerMouse,
 }
 impl TrayTool {
     /// Number of tray tools; the layout always holds each exactly once.
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 6;
     /// Default menu order. PowerMouse is last so layouts saved before it
     /// existed keep their order and gain it at the end.
     pub const ALL: [Self; Self::COUNT] = [
@@ -22,13 +21,11 @@ impl TrayTool {
         Self::AlwaysTop,
         Self::ScreenRuler,
         Self::MediaRenamer,
-        Self::ImageResizer,
         Self::PowerMouse,
     ];
-    /// Whether a fresh layout lists the tool. The file-driven tools work mostly
-    /// from Explorer, so the tray leaves them out until the user adds them.
+    /// MediaRenamer works mostly from Explorer and is hidden in the tray by default.
     pub fn shown_by_default(self) -> bool {
-        !matches!(self, Self::MediaRenamer | Self::ImageResizer)
+        !matches!(self, Self::MediaRenamer)
     }
     /// Stable name used in the settings file and as a UI row key.
     pub fn key(self) -> &'static str {
@@ -36,7 +33,6 @@ impl TrayTool {
             Self::AlwaysOn => "always_on",
             Self::AlwaysTop => "always_top",
             Self::ScreenRuler => "screen_ruler",
-            Self::ImageResizer => "image_resizer",
             Self::PowerStore => "power_store",
             Self::MediaRenamer => "media_renamer",
             Self::PowerMouse => "power_mouse",
@@ -199,7 +195,6 @@ mod tests {
                 TrayTool::AlwaysTop,
                 TrayTool::ScreenRuler,
                 TrayTool::MediaRenamer,
-                TrayTool::ImageResizer,
                 TrayTool::PowerMouse,
             ]
         );
@@ -207,7 +202,6 @@ mod tests {
         assert!(layout.shown(TrayTool::ScreenRuler));
         assert!(layout.shown(TrayTool::PowerMouse));
         assert!(!layout.shown(TrayTool::MediaRenamer));
-        assert!(!layout.shown(TrayTool::ImageResizer));
         assert!(!layout.apply(TrayEdit::MoveUp(TrayTool::PowerStore)));
         assert!(!layout.apply(TrayEdit::MoveDown(TrayTool::PowerMouse)));
         assert_eq!(layout, TrayLayout::default());
@@ -221,7 +215,6 @@ mod tests {
                 TrayTool::ScreenRuler,
                 TrayTool::AlwaysTop,
                 TrayTool::MediaRenamer,
-                TrayTool::ImageResizer,
                 TrayTool::PowerMouse,
             ]
         );
@@ -229,8 +222,8 @@ mod tests {
         assert!(!layout.shown(TrayTool::ScreenRuler));
         assert!(layout.apply(TrayEdit::Toggle(TrayTool::ScreenRuler)));
         assert!(layout.shown(TrayTool::ScreenRuler));
-        assert!(layout.apply(TrayEdit::Toggle(TrayTool::ImageResizer)));
-        assert!(layout.shown(TrayTool::ImageResizer));
+        assert!(layout.apply(TrayEdit::Toggle(TrayTool::MediaRenamer)));
+        assert!(layout.shown(TrayTool::MediaRenamer));
     }
     #[test]
     fn settings_line_round_trips_and_tolerates_other_versions() {
@@ -244,17 +237,16 @@ mod tests {
         layout.append_settings(&mut line);
         assert_eq!(
             line,
-            "tray_tools=power_store:1,always_on:1,always_top:0,media_renamer:0,screen_ruler:1,image_resizer:0,power_mouse:1,shortcuts:0\n"
+            "tray_tools=power_store:1,always_on:1,always_top:0,media_renamer:0,screen_ruler:1,power_mouse:1,shortcuts:0\n"
         );
         let value = line.trim_end().strip_prefix("tray_tools=").unwrap();
         assert_eq!(TrayLayout::parse(value), Some(layout));
         // A shorter line keeps its order; missing tools follow with their
         // default visibility.
-        let partial = TrayLayout::parse("image_resizer:1,future_tool:1,power_store:0").unwrap();
+        let partial = TrayLayout::parse("future_tool:1,power_store:0").unwrap();
         assert_eq!(
             order(&partial),
             [
-                TrayTool::ImageResizer,
                 TrayTool::PowerStore,
                 TrayTool::AlwaysOn,
                 TrayTool::AlwaysTop,
@@ -263,7 +255,6 @@ mod tests {
                 TrayTool::PowerMouse,
             ]
         );
-        assert!(partial.shown(TrayTool::ImageResizer));
         assert!(!partial.shown(TrayTool::PowerStore));
         assert!(partial.shown(TrayTool::ScreenRuler));
         assert!(!partial.shown(TrayTool::MediaRenamer));

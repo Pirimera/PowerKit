@@ -45,7 +45,6 @@ const USER_GUIDE_PAGES: &[&str] = &[
     "always-on.md",
     "always-top.md",
     "screen-ruler.md",
-    "image-resizer.md",
     "media-renamer.md",
     "power-store.md",
     "power-mouse.md",
@@ -345,10 +344,16 @@ fn metadata_errors(root: &Path) -> Vec<String> {
         r#"Version="{{VERSION}}""#,
         r#"<PackageDependency Name="Microsoft.WindowsAppRuntime.2" MinVersion="2.4.0.0""#,
         r#"TaskId="PowerKitStartup""#,
+        r#"<desktop5:Verb Id="Rename" Clsid="{{RENAME_CLSID}}""#,
+        r#"<desktop5:Verb Id="RenameFolder" Clsid="{{RENAME_CLSID}}""#,
+        r#"<com:Class Id="{{RENAME_CLSID}}" Path="powerkit_shell.dll" ThreadingModel="STA""#,
     ] {
         if !appx.contains(required) {
             errors.push(format!("MSIX manifest must contain {required}"));
         }
+    }
+    if appx.matches("<desktop5:Verb ").count() != 2 || appx.matches("<com:Class ").count() != 1 {
+        errors.push("MSIX manifest must declare only the MediaRenamer file and folder commands and their single COM class".into());
     }
     errors.extend(layering_errors(root));
     // Pull requests run code from forks, so the workflow they start gets no
@@ -891,6 +896,23 @@ fn write_access_and_github_release_publication_are_rejected() {
             .iter()
             .any(|error| error.starts_with(CI_WORKFLOW) && error.contains("read-only"))
     );
+}
+
+#[test]
+fn msix_rejects_extra_explorer_commands_and_classes() {
+    let scratch = Scratch::new();
+    copy_metadata_fixture(&scratch.path);
+    let path = scratch.path.join("packaging/msix/AppxManifest.xml");
+    let xml = fs::read_to_string(&path).unwrap();
+    for element in ["desktop5:Verb", "com:Class"] {
+        let entry = xml.lines().find(|line| line.contains(element)).unwrap();
+        fs::write(&path, xml.replace(entry, &entry.repeat(2))).unwrap();
+        assert!(
+            metadata_errors(&scratch.path)
+                .iter()
+                .any(|error| error.contains("MediaRenamer"))
+        );
+    }
 }
 
 #[test]

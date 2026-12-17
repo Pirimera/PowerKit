@@ -1,6 +1,6 @@
 # PowerKit
 
-Native Windows 11 utilities: AlwaysOn, AlwaysTop, ScreenRuler, ImageResizer,
+Native Windows 11 utilities: AlwaysOn, AlwaysTop, ScreenRuler,
 MediaRenamer, PowerStore and PowerMouse. The interface is available in Turkish, English
 and Arabic.
 

@@ -5,6 +5,8 @@ publication; a source version is not proof of a published release.
 
 ## Unreleased
 
+- Removed Image Resizer from PowerKit, including its Explorer command and
+  command-line options. Existing settings for the other tools are preserved.
 - ScreenRuler restores the compact toolbar's rounded corners. The bar follows
   the pointer while you drag the dotted grip and stops when you release it.
   The grip tooltip stays hidden during the drag.

@@ -190,9 +190,6 @@ mod tests {
                 self.0.borrow_mut().push(action);
             }
         }
-        fn start_resize(&self, _: powerkit_app::controller::image_resizer::Job) {
-            unreachable!()
-        }
         fn mouse_image(&self, _: &'static str, _: MouseImageKind) -> Option<DeviceImage> {
             None
         }

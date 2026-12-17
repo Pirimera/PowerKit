@@ -19,10 +19,10 @@ mod store_page;
 mod store_render_tests;
 mod view_helpers;
 
-use super::{resize_dialog, settings_ui};
+use super::settings_ui;
 pub use powerkit_app::command::{
-    Command, LANG_ORDER, MODE_ORDER, RESIZE_ENCODER_ORDER, RESIZE_PNG_ORDER, RULER_LINE_ORDER,
-    RULER_MODE_ORDER, RULER_UNIT_ORDER, THEME_ORDER,
+    Command, LANG_ORDER, MODE_ORDER, RULER_LINE_ORDER, RULER_MODE_ORDER, RULER_UNIT_ORDER,
+    THEME_ORDER,
 };
 use powerkit_app::controller::always_top::PinAction;
 use powerkit_app::controller::media_renamer::Action as MediaRenamerAction;
@@ -30,10 +30,9 @@ use powerkit_app::controller::power_store::{Action as PowerStoreAction, DrawerVi
 pub use powerkit_app::intent::{ExpiryPick, Intent, MouseAction as PowerMouseAction, MouseSlot};
 use powerkit_app::ui::{DeviceImage, HostHandle, MouseImageKind};
 pub use powerkit_app::view::{CaptureTarget, Page, Snapshot, tray_page};
-use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::primitives::{Rgb, UtcTicks};
 use powerkit_core::tray_layout::{TrayEdit, TrayTool};
-use std::{cell::RefCell, io, path::PathBuf};
+use std::{cell::RefCell, io};
 use windows_reactor::*;
 
 const CLIENT_WIDTH: f64 = 980.0;
@@ -55,7 +54,6 @@ impl PageGlyph for Page {
             Page::AlwaysOn => "\u{E7E8}",
             Page::AlwaysTop => "\u{E718}",
             Page::ScreenRuler => "\u{ED5E}",
-            Page::ImageResizer => "\u{E91B}",
             Page::PowerMouse => "\u{E962}",
             Page::PowerStore => "\u{E71B}",
             Page::MediaRenamer => "\u{E8AC}",
@@ -74,16 +72,9 @@ impl PageGlyph for Page {
 }
 /// Primary rail pages (Settings sits in the rail footer, not here).
 /// Workspaces follow General; utilities come next.
-const RAIL_PAGES: [Page; 8] = [
-    Page::General,
-    Page::PowerStore,
-    Page::MediaRenamer,
-    Page::AlwaysOn,
-    Page::AlwaysTop,
-    Page::ScreenRuler,
-    Page::ImageResizer,
-    Page::PowerMouse,
-];
+fn rail_pages() -> impl Iterator<Item = Page> {
+    Page::ALL.into_iter().filter(|page| *page != Page::Settings)
+}
 /// PowerStore install option edited in the options card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionsField {
@@ -112,30 +103,6 @@ pub fn open_ruler(seed: super::ruler::Seed) -> bool {
     };
     sender.send(Message::OpenRuler(Box::new(seed)))
 }
-/// Opens the WinUI Image Resizer dialog when the settings shell is running.
-/// Returns false when WinUI is unavailable (smoke test or missing runtime); there is
-/// no other resize UI.
-pub fn open_resize(host: HostHandle, files: Vec<PathBuf>, settings: ResizeSettings) -> bool {
-    let seed = resize_dialog::Seed {
-        host,
-        files,
-        settings,
-    };
-    BRIDGE.with(|bridge| {
-        let bridge = bridge.borrow();
-        let Some(sender) = bridge.sender.clone() else {
-            return false;
-        };
-        drop(bridge);
-        if resize_dialog::reload(seed.clone()) {
-            let _ = super::winui_host::present_dialog();
-            return true;
-        }
-        resize_dialog::queue(seed);
-        sender.send(Message::OpenResize);
-        true
-    })
-}
 thread_local! {
     static BRIDGE: RefCell<Bridge> = RefCell::new(Bridge::default());
 }
@@ -153,7 +120,7 @@ pub fn publish(snapshot: Snapshot) {
         sender.send(Message::Refresh(Box::new(snapshot)));
     }
 }
-/// Re-sends the current snapshot, discarding an applied draft the app rejected.
+/// Re-sends the current snapshot even when the underlying settings have not changed.
 pub fn refresh() {
     let pending = BRIDGE.with(|bridge| {
         let bridge = bridge.borrow();
@@ -210,18 +177,6 @@ pub fn run(host: HostHandle) -> io::Result<()> {
     App::run_component::<Shell>(AppWindow(host))
         .map_err(|error| io::Error::other(error.to_string()))
 }
-fn open_resize_window(context: &ComponentContext<Shell>, seed: resize_dialog::Seed) {
-    super::winui_host::expect(super::winui_host::WindowRole::Dialog);
-    let _ = context.open_window(View::component::<resize_dialog::Dialog>(seed));
-}
-/// The latest resize settings and UI strings for the resize dialog, which
-/// shares this module's snapshot rather than asking the platform.
-pub fn latest_resize() -> ResizeSettings {
-    BRIDGE.with(|bridge| bridge.borrow().latest.resize.clone())
-}
-pub fn strings() -> &'static powerkit_core::locale::Strings {
-    BRIDGE.with(|bridge| bridge.borrow().latest.ui_language.strings())
-}
 #[derive(Clone, PartialEq)]
 struct AppWindow(HostHandle);
 impl AppWindow {
@@ -266,8 +221,6 @@ enum Message {
     PinAction(PinAction),
     Toggle(Command, bool),
     Choose(&'static [Command], Option<usize>),
-    EditFilename(String),
-    ApplyFilename,
     PowerStore(PowerStoreAction),
     PowerStoreFilterText(String),
     MediaRenamer(MediaRenamerAction),
@@ -296,7 +249,6 @@ enum Message {
     ApplyColor(ColorTarget, Rgb),
     ApplyShellOpacity(i32),
     CaptureHotkey(Command),
-    OpenResize,
     OpenRuler(Box<super::ruler::Seed>),
     IntervalHours(Option<f64>),
     IntervalMinutes(Option<f64>),
@@ -310,8 +262,6 @@ struct Shell {
     app: AppWindow,
     page: Page,
     snapshot: Snapshot,
-    filename_draft: Option<String>,
-    applying_filename: bool,
     /// Text typed into a PowerMouse "Type text" action but not applied yet.
     mouse_text_draft: Option<(MouseSlot, String)>,
     /// PowerMouse page: the tab showing, and the trigger and ring slot whose
@@ -343,15 +293,10 @@ impl Component for Shell {
         });
         #[cfg(debug_assertions)]
         let (page, debug_mouse_tab) = debug_start(page);
-        if let Some(seed) = resize_dialog::take_pending() {
-            open_resize_window(context, seed);
-        }
         Self {
             app: input.clone(),
             page,
             snapshot,
-            filename_draft: None,
-            applying_filename: false,
             mouse_text_draft: None,
             #[cfg(debug_assertions)]
             mouse_tab: debug_mouse_tab,
@@ -384,10 +329,6 @@ impl Component for Shell {
                     self.power_store_options_draft = None;
                 }
                 self.snapshot = *snapshot;
-                if self.applying_filename {
-                    self.applying_filename = false;
-                    self.filename_draft = None;
-                }
             }
             Message::Navigate(page) => {
                 let page = if self.snapshot.shows(page) {
@@ -448,7 +389,6 @@ impl Component for Shell {
                     self.app.post(command);
                 }
             }
-            Message::EditFilename(text) => self.filename_draft = Some(text),
             Message::PowerStore(action) => {
                 if matches!(action, PowerStoreAction::ClearHistory)
                     || (matches!(action, PowerStoreAction::ShowHistory)
@@ -588,12 +528,6 @@ impl Component for Shell {
                     ));
                 }
             }
-            Message::ApplyFilename => {
-                if let Some(text) = self.filename_draft.clone() {
-                    self.applying_filename = true;
-                    self.app.send(Intent::ResizeFilename(text));
-                }
-            }
             Message::ApplyColor(target, color) => {
                 self.app.send(match target {
                     ColorTarget::Frame => Intent::FrameColor(color),
@@ -608,11 +542,6 @@ impl Component for Shell {
                 super::winui_host::expect(super::winui_host::WindowRole::Ruler);
                 if !context.open_window(View::component::<super::ruler::Toolbar>(*seed)) {
                     super::winui_host::ruler_creation_failed();
-                }
-            }
-            Message::OpenResize => {
-                if let Some(seed) = resize_dialog::take_pending() {
-                    open_resize_window(context, seed);
                 }
             }
         }
@@ -650,8 +579,7 @@ impl Component for Shell {
                 Button::new().on_click(context.message(Message::Navigate(page))),
             )
         };
-        let rail_items: Vec<KeyedView> = RAIL_PAGES
-            .into_iter()
+        let rail_items: Vec<KeyedView> = rail_pages()
             .filter(|page| self.snapshot.shows(*page))
             .map(|page| KeyedView::new(page.tag(), rail_item(page)))
             .collect();
@@ -818,16 +746,10 @@ impl Shell {
             Command::ToggleRulerChannel => s.ruler_per_channel,
             Command::ToggleRulerFeet => s.ruler_feet,
             Command::ToggleRulerCopyFeedback => s.ruler_copy_feedback,
-            Command::ToggleResizeShrink => s.resize.shrink_only,
-            Command::ToggleResizeReplace => s.resize.replace,
-            Command::ToggleResizeOrientation => s.resize.ignore_orientation,
-            Command::ToggleResizeMetadata => s.resize.remove_metadata,
-            Command::ToggleResizeKeepDate => s.resize.keep_date,
             Command::ToggleMouse => s.mouse.enabled,
             Command::ToggleModuleAlwaysOn => s.modules.always_on,
             Command::ToggleModuleAlwaysTop => s.modules.always_top,
             Command::ToggleModuleScreenRuler => s.modules.screen_ruler,
-            Command::ToggleModuleImageResizer => s.modules.image_resizer,
             Command::ToggleModulePowerStore => s.modules.power_store,
             Command::ToggleModuleMediaRenamer => s.modules.media_renamer,
             _ => false,
@@ -843,8 +765,6 @@ impl Shell {
             item.ruler_mode() == Some(s.ruler_mode)
                 || item.ruler_unit() == Some(s.ruler_unit)
                 || item.ruler_line_style() == Some(s.ruler_line_style)
-                || item.resize_encoder() == Some(s.resize.fallback)
-                || item.resize_png() == Some(s.resize.png)
                 || item.theme() == Some(s.theme)
                 || item.language() == Some(s.language)
         })
@@ -857,7 +777,6 @@ fn page_copy(page: Page, lang: powerkit_core::locale::UiLanguage) -> (&'static s
         Page::AlwaysOn => (t.always_on_title, t.always_on_lead),
         Page::AlwaysTop => (t.always_top_title, t.always_top_lead),
         Page::ScreenRuler => (t.ruler_title, t.ruler_page_lead),
-        Page::ImageResizer => (t.resize_title, t.resize_lead),
         Page::PowerMouse => (t.mouse.title, t.mouse.lead),
         Page::PowerStore => (t.power_store_title, t.power_store_lead),
         Page::MediaRenamer => (t.rename.title, t.rename.lead),
@@ -927,8 +846,21 @@ mod tests {
         }
         assert_eq!(Page::from_tag("settings"), Some(Page::Settings));
         assert_eq!(Page::default(), Page::General);
-        assert_eq!(RAIL_PAGES[0], Page::General);
-        assert!(!RAIL_PAGES.contains(&Page::Settings));
+    }
+    #[test]
+    fn primary_rail_lists_home_then_workspaces_then_utilities() {
+        assert_eq!(
+            rail_pages().collect::<Vec<_>>(),
+            [
+                Page::General,
+                Page::PowerStore,
+                Page::MediaRenamer,
+                Page::AlwaysOn,
+                Page::AlwaysTop,
+                Page::ScreenRuler,
+                Page::PowerMouse,
+            ]
+        );
     }
     #[test]
     fn page_copy_follows_language_catalog() {
@@ -941,7 +873,6 @@ mod tests {
         assert_eq!(page_copy(Page::AlwaysOn, tr).0, "AlwaysOn");
         assert_eq!(page_copy(Page::AlwaysTop, tr).0, "AlwaysTop");
         assert_eq!(page_copy(Page::ScreenRuler, tr).0, "ScreenRuler");
-        assert_eq!(page_copy(Page::ImageResizer, tr).0, "ImageResizer");
         assert_eq!(page_copy(Page::PowerMouse, tr).0, "PowerMouse");
         assert_eq!(page_copy(Page::PowerStore, tr).0, "PowerStore");
         assert_eq!(page_copy(Page::PowerStore, en).0, "PowerStore");
@@ -953,8 +884,6 @@ mod tests {
         assert_eq!(page_copy(Page::MediaRenamer, tr).0, "MediaRenamer");
         assert_eq!(page_copy(Page::MediaRenamer, en).0, "MediaRenamer");
         assert_eq!(Page::MediaRenamer.label(en), "Media Renamer");
-        assert_eq!(RAIL_PAGES[2], Page::MediaRenamer);
-        assert_eq!(RAIL_PAGES[7], Page::PowerMouse);
     }
 
     #[test]

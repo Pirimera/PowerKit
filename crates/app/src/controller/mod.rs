@@ -9,7 +9,6 @@ pub mod always_on;
 pub mod always_top;
 pub mod application;
 pub mod hotkeys;
-pub mod image_resizer;
 pub mod media_renamer;
 pub mod power_mouse;
 pub mod power_store;

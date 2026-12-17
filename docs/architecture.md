@@ -131,13 +131,12 @@ What a second platform or UI kit meets first:
 | crates/platform/windows/src/menu_icon.rs | Segoe Fluent glyphs rendered to 32-bit bitmaps for tray menu items |
 | crates/core/src/tray_layout.rs | Pure tray menu layout: tool order, per-tool visibility and the `tray_tools` settings line |
 | crates/platform/windows/src/power.rs | Execution-state flags, named power request, battery status and RAII cleanup |
-| crates/app/src/ports.rs | Port traits a platform implements: clocks, keep-awake request, power status, watched processes, wake-up timer, settings store, start with the system, shortcut registration, pinnable windows, image codec, media files and their metadata reader, package catalog, HID++ channel |
+| crates/app/src/ports.rs | Port traits a platform implements: clocks, keep-awake request, power status, watched processes, wake-up timer, settings store, start with the system, shortcut registration, pinnable windows, media files and their metadata reader, package catalog, HID++ channel |
 | crates/app/src/controller/always_on.rs | AlwaysOn controller: session, deadline, end notice, battery policy and bound process over those ports |
 | crates/app/src/controller/settings.rs | Typed preference edits (`Edit`), the Home tool switches (`Tool`) and `commit`: startup registration, then the settings write, undone together on failure |
 | crates/app/src/controller/always_top.rs | AlwaysTop controller: the remembered target, pin or unpin, opacity steps, cues, over a window port with opaque window ids |
-| crates/app/src/event.rs | `Event`: what the platform reports, from its background work (device list, rename progress, resize progress) and from the operating system (sleep and resume, power source, clock, session lock, hardware, theme) |
+| crates/app/src/event.rs | `Event`: what the platform reports, from its background work (device list, rename progress) and from the operating system (sleep and resume, power source, clock, session lock, hardware, theme) |
 | crates/app/src/fault.rs | Typed user-facing failures carried in `io::Error` and worded in the UI language only when shown |
-| crates/app/src/controller/image_resizer.rs | Image Resizer preview and write jobs over an image codec port: plan lines, progress, cancel, the rule that nothing is written without a complete preview |
 | crates/app/src/controller/media_renamer/ | MediaRenamer workspace: listed files, preview rows, filters, details drawer, history and the worker coordination, over the media file ports; `commit.rs` holds the order of an apply and an undo (revalidate, journal first, group rollback); `view.rs` holds the render-ready views |
 | crates/app/src/controller/power_mouse/ | The Logitech HID++ conversation above the transport: identity, battery and control queries (`logitech.rs`), device settings and actions (`device_settings.rs`) and the connected device's diversions, events and status (`link.rs`), over the HID++ channel port |
 | crates/app/src/controller/power_store/ | PowerStore session: Installed and Discover lists, serial operation queue, update checks, drawers, history, export/import and the logo loader, over the package catalog port |
@@ -145,7 +144,7 @@ What a second platform or UI kit meets first:
 | crates/app/src/view/tray.rs | Tray menu as data: entries, order, labels, marks and typed commands for every tool, the shortcuts submenu, Open and Exit |
 | crates/app/src/controller/application.rs | `App`: owns the preferences, the PowerStore and MediaRenamer sessions and the key-recording state; decides what every intent, page action, recorded key or incoming selection means and returns the `Step` only the shell can carry out (store, ask, have a tool act); builds the snapshot from the platform's `Readings` |
 | crates/app/src/command.rs | Command vocabulary shared by the settings UI, tray and shortcuts: each command's tool, the preference edit or AlwaysOn session it stands for, and the exclusive groups |
-| crates/app/src/instance.rs | `Request`: what a launch asks for (open, AlwaysOn, resize files, rename paths) and the one command-line parser |
+| crates/app/src/instance.rs | `Request`: what a launch asks for (open, AlwaysOn, rename paths) and the one command-line parser |
 | crates/app/src/intent.rs | `Intent`: a UI request with its value (colors, interval, expiry, filename, page actions, tray edits) or a plain command, and the tool that gates it |
 | crates/app/src/view/mod.rs | What a UI renders: `Snapshot` (everything a settings UI shows), `Page` and `CaptureTarget` |
 | crates/app/src/ui.rs | The UI contract: `Host`, the UI's only way to the platform, and its handle |
@@ -161,7 +160,6 @@ What a second platform or UI kit meets first:
 | crates/app/src/view/ruler.rs, crates/ui/reactor/src/ruler.rs, crates/ui/reactor/src/ruler/ | Toolbar model, localized list actions, WinUI toolbar, scrolling results and transient feedback |
 | crates/platform/windows/src/clipboard.rs | Plain-text clipboard writes. ScreenRuler uses a single attempt per timer tick and PowerStore retries briefly in the call |
 | crates/platform/windows/src/ruler/ | Native lifecycle in `session.rs`, monitor discovery and GDI capture in `capture.rs`, owned DIBs in `surface.rs`, layered updates in `paint.rs`, ink and labels in `paint/ink.rs`, pointer and keyboard input in `input.rs` and `input/keys.rs`, clipboard recovery in `copy.rs`, toolbar host in `toolbar.rs` and session view updates in `display_list.rs` |
-| crates/core/src/image_resizer.rs | Pure Image Resizer sizes, names and batch plan |
 | crates/core/src/power_store.rs | Pure PowerStore package model, update filters, queue and export extras |
 | crates/core/src/json.rs | Bounded-depth JSON reader and string encoder shared by PowerStore parsers, export/import and the icon database |
 | crates/platform/windows/src/power_store/ | The package catalog port on Windows (`port.rs`): the WinGet worker child and Packaged COM adapter as the native package service (`catalog.rs`), the process runner behind the `Programs` port (`cli_process.rs`: PATH lookup, Job Object, bounded waits), logo cache and export/import dialogs |
@@ -176,12 +174,8 @@ What a second platform or UI kit meets first:
 | crates/core/src/media_extensions.rs | MediaRenamer extension lists shared by the app and the shell DLL |
 | crates/platform/windows/src/media_renamer/ | The media file ports on Windows: folder scan, WIC/Property System probe, the rename and history-file primitives (`commit.rs`); plus the pickers and the Explorer handoff |
 | third_party/winget/ | Vendored `Microsoft.Management.Deployment.winmd` for WinGet marshaling |
-| crates/platform/windows/src/resize.rs | Image Resizer Explorer verb, second-instance handoff, file picker and the worker thread that runs the `powerkit_app` job (the dialog is WinUI only) |
-| crates/ui/reactor/src/resize_dialog.rs | WinUI 3 Image Resizer dialog (windows-reactor), opened beside the settings shell |
 | crates/platform/windows/src/shell_package.rs | Per-user sparse package for the Windows 11 menu (unpackaged builds only) |
-| apps/shell-ext/ | `powerkit-shell-ext`: the Explorer command DLL (`powerkit_shell.dll`) for the compact menu and classic multi-select. Depends on `powerkit-core` only; its class ids are the text files in `packaging/msix` |
-| crates/platform/windows/src/resize_wic.rs | WIC decode, scale, crop and encode on a worker thread; implements the image codec port |
-| crates/platform/windows/src/resize_io.rs | Temp-file commit, replace backup and recycle |
+| apps/shell-ext/ | `powerkit-shell-ext`: the Explorer command DLL (`powerkit_shell.dll`) for the compact menu and classic multi-select. Depends on `powerkit-core` only; its COM class ID is in `packaging/msix/shell_clsid_rename.txt` |
 | apps/powerkit/src/shell/smoke.rs | Isolated native message-loop checks |
 | crates/core/src/settings.rs | Preferences and the bounded settings text codec (`decode`/`encode`); no file access |
 | crates/platform/windows/src/settings_file.rs | Size-bounded settings read and atomic replacement (`MoveFileExW`) |
@@ -225,8 +219,7 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   running session, an expiry target, a bound process or the last mode), AlwaysTop
   sound, activation/opacity hotkeys and frame color/opacity/thickness, and
   ScreenRuler activation, default mode, capture, edge detection, units, line
-  style, color and copy confirmation, Image Resizer presets, custom size, filename, encoder and quality
-  options, PowerStore update-check interval, update notification,
+  style, color and copy confirmation, PowerStore update-check interval, update notification,
   table display preferences, ignored/skipped packages and per-package install options, and MediaRenamer
   default template, subfolder, modified-date fallback and lowercase-extension
   defaults, and PowerMouse enable plus per-trigger bindings (absent triggers
@@ -245,7 +238,7 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   uses a radio group for mode and a check for display sleep. AlwaysTop uses a
   check to pin the last eligible foreground window and a check for pin/opacity
   sound. ScreenRuler is a root item whose label and check show whether it is
-  measuring. ImageResizer is a root "Resize images" item.
+  measuring.
   PowerStore's submenu shows the update count in its label, a disabled status
   row, "Update all", "Check for updates" and "Open PowerStore". MediaRenamer's
   submenu shows the ready count in its label, a disabled status row and
@@ -267,7 +260,7 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   The settings window is WinUI 3, rendered by windows-reactor: Desktop Acrylic
   with an extended `TitleBar` so chrome and content share one backdrop,   a fixed
   icon-over-label navigation rail (Home, PowerStore, MediaRenamer,
-  AlwaysOn, AlwaysTop, ScreenRuler, ImageResizer, PowerMouse) with Settings pinned at the rail foot, and card
+  AlwaysOn, AlwaysTop, ScreenRuler, PowerMouse) with Settings pinned at the rail foot, and card
   rows with ToggleSwitch (title on the left, no On/Off text on the track),
   full-width Accent/Subtle choice rows for exclusive options, shared HotkeyField
   capture buttons and WinUI ColorPicker flyouts that follow the Windows app theme.
@@ -313,8 +306,7 @@ empty modules for planned tools. Prefer narrow visibility over shared mutable st
   Win32/Direct2D. Unpackaged developer builds still need an installed runtime
   2.4+. The smoke test uses a plain Win32 loop and does not exercise WinUI. If
   WinUI fails to start (missing runtime or reactor error), PowerKit reports that
-  and exits rather than continuing as a tray-only product session. Image
-  Resizer has no Win32 dialog, so a pending `--resize` ends with that report.
+  and exits rather than continuing as a tray-only product session.
 - A tool that edits the user's files requires preview, deterministic collision
   handling and recoverable changes before touching original files.
 
@@ -341,7 +333,7 @@ helper crashes in `combase.dll`). A logon start (StartupTask activation or the
 unpackaged Run key's `--background`) and a crash restart keep the settings
 shell hidden while the tray icon is shown; a Start menu or tray open still
 presents it. Those tray starts also defer WinUI entirely until the first
-settings or Image Resizer open (a plain Win32 pump runs meanwhile) and defer
+settings window opens (a plain Win32 pump runs meanwhile) and defer
 PowerStore manager PATH probes until the store is opened, so logon only pays
 for the tray, hotkeys and PowerMouse. Prefer WinUI 3 for settings, dialogs and
 on-screen toolbars; keep tray, hotkeys, measurement overlays and the AlwaysTop
@@ -510,29 +502,19 @@ share a pending 16 ms paint timer.
 Unchanged crosses with fixed or outlined ink are skipped. A moving mark restores its previous strips
 and label before drawing. UpdateLayeredWindow still presents the whole surface.
 
-Image Resizer follows the PowerToys resize contract: Small 854×480, Medium
-1366×768, Large 1920×1080 and Phone 320×568, plus a custom size. Fit, Fill and
-Stretch, pixel/percent/inch/centimetre units, shrink-only, replace, ignore
-orientation, metadata removal, JPEG quality, PNG interlace, TIFF compression,
-filename tokens and the JPEG/PNG/BMP/GIF/TIFF fallback encoder match that
-contract. PowerKit still requires a complete preview before any write. Copy
-mode never overwrites the source. Replace writes a same-directory temp file,
-renames the original to `.bak`, then moves the temp into place and tries to
-recycle the backup. WIC runs on a worker thread and encodes the first frame
-only. An unpackaged build registers the classic Explorer verb under
-`HKCU\Software\Classes\SystemFileAssociations\image\shell\PowerKit.ImageResizer`
-with `MultiSelectModel=Document`. When `powerkit_shell.dll` is beside the
-executable, that verb's `DelegateExecute` class receives every selected file in
-one call. Windows 11's compact menu loads the same DLL from the per-user sparse
-package `Pirimera.PowerKit.Shell`, whose external location is the install
-directory. The command stays hidden unless the first selected item is an image,
-then launches `powerkit.exe --resize` with the selected image paths. A command
-line that would exceed the process limit is passed with `--resize-list`.
-Registration runs off the UI thread and uses an unsigned sparse package.
-Windows accepts that package when Developer Mode is on. If registration is
-rejected, the classic verb remains. Uninstall of an unpackaged build does not
-remove the per-user verb or the sparse package. The MSIX instead declares the
-same DLL classes as `windows.fileExplorerContextMenus` with a COM surrogate, so
-installing and removing the package adds and removes the Windows 11 commands;
-it has no classic verb. AI upscaling, multi-frame GIF/TIFF and a preset editor
-are not implemented.
+### MediaRenamer in Explorer
+
+The Explorer DLL handles selections of supported files and folders. It starts
+`powerkit.exe --rename` with the selected paths. If the paths exceed the command
+line limit, the DLL uses `--rename-list -` and passes a delete-on-close file as
+standard input. This file is the only inherited handle. Named input lists are
+read-only. The process forwards requests to a running instance with
+`WM_COPYDATA`. The receiver posts the confirmation to its own message loop.
+
+Unpackaged builds register per-user classic verbs and, when the DLL is present,
+request a sparse package for the Windows 11 compact menu off the UI thread.
+The classic commands still work if Windows rejects the sparse package.
+Deleting a development build leaves these registrations behind.
+The MSIX manifest owns the file and folder commands and their COM class for
+the lifetime of the package. Packaged builds skip runtime registration even
+when the UI language changes.

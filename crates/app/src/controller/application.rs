@@ -24,7 +24,6 @@ use crate::view::{AlwaysOnView, CaptureTarget, Page, PinnedWindow, Snapshot};
 use powerkit_core::always_on::{Choice, IntervalOrigin, Request, Session};
 use powerkit_core::always_top::{OPACITY_STEP, Pin};
 use powerkit_core::hotkey::Hotkey;
-use powerkit_core::image_resizer::ResizeSettings;
 use powerkit_core::locale::{Strings, UiLanguage};
 use powerkit_core::power_mouse::{self, device};
 use powerkit_core::power_store::{
@@ -110,8 +109,6 @@ pub enum ToolRequest {
     ToggleAlwaysOn,
     /// Start or stop measuring.
     ToggleRuler,
-    /// Ask for images and open the resize dialog.
-    OpenResize,
     /// Keep the display on, or stop doing so, and store the choice.
     ToggleDisplay,
     ExtendAlwaysOn(u32),
@@ -403,16 +400,11 @@ impl App {
                 Step::Tool(ToolRequest::ExtendAlwaysOn(minutes)).into()
             }
             Intent::Expiry(pick) => Step::Tool(ToolRequest::StartExpiry(pick)).into(),
-            Intent::ResizeFilename(text) => match ResizeSettings::parse_filename(&text) {
-                Some(filename) => Step::CommitDraft(Edit::ResizeFilename(filename)).into(),
-                None => Step::Refresh.into(),
-            },
             Intent::PowerStore(action) => refreshed(self.power_store(action)),
             Intent::MediaRenamer(action) => refreshed(self.media_renamer(action)),
             Intent::PowerMouse(action) => self.power_mouse(action).into(),
             Intent::Tray(edit) => Step::Commit(Edit::Tray(vec![edit])).into(),
             Intent::ShowPage(page) => Step::ShowPage(page).into(),
-            Intent::RememberResize(last) => Step::Commit(Edit::RememberResize(last)).into(),
         }
     }
     fn command(&mut self, command: Command) -> Reply {
@@ -437,7 +429,6 @@ impl App {
             Command::OpacityUp => tool(ToolRequest::StepOpacity(step)),
             Command::OpacityDown => tool(ToolRequest::StepOpacity(-step)),
             Command::ToggleMeasure => tool(ToolRequest::ToggleRuler),
-            Command::ResizeOpen => tool(ToolRequest::OpenResize),
             Command::ToggleDisplay => tool(ToolRequest::ToggleDisplay),
             Command::AlwaysOnExtend => tool(ToolRequest::ExtendAlwaysOn(
                 self.prefs.always_on_extend_minutes,
@@ -1019,7 +1010,6 @@ impl App {
             ruler_color: prefs.ruler_color,
             ruler_line_style: prefs.ruler_line_style,
             ruler_copy_feedback: prefs.ruler_copy_feedback,
-            resize: prefs.resize.clone(),
             startup: prefs.startup,
             theme: prefs.theme,
             language: prefs.language,
@@ -1282,16 +1272,6 @@ mod tests {
         assert_eq!(
             app.intent(Intent::ShellOpacity(80)).step,
             Step::Commit(Edit::ShellOpacity(80))
-        );
-        // A filename pattern that does not parse drops the UI's draft.
-        let valid = app.prefs.resize.filename.clone();
-        assert!(matches!(
-            app.intent(Intent::ResizeFilename(valid)).step,
-            Step::CommitDraft(Edit::ResizeFilename(_))
-        ));
-        assert_eq!(
-            app.intent(Intent::ResizeFilename(String::new())).step,
-            Step::Refresh
         );
         // Page actions always redraw, whatever they led to.
         assert!(
